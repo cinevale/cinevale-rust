@@ -42,7 +42,7 @@ futures-lite = "2"
 # rustls deprecated its ring provider (no post-quantum key exchange), and librqbit (torrents) uses aws-lc already.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # The async runtime the network (and later torrents and rooms) runs on, owned by the app. MIT.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal"] }
 # Web addresses (cv-net checks hosts). Already in the tree through reqwest; MIT/Apache-2.0.
 url = "2"
 # JSON (the test hooks' commands and state). Already in the tree through GPUI; MIT/Apache-2.0.

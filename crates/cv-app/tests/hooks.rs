@@ -180,3 +180,45 @@ fn after_a_crash_the_next_start_replaces_the_hooks_files() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+/// Sends `signal` (`TERM`, `INT`) to the app and checks it quit in order: a clean exit, the quit logged, the hooks
+/// files removed and the database closed (its write-ahead log folded back in).
+fn quits_in_order_on(signal: &str) {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let socket = Client::connect(home.path(), START).unwrap().file.socket;
+    let pid = app.0.as_ref().unwrap().id().to_string();
+    assert!(
+        Command::new("kill")
+            .args([&format!("-{signal}"), &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = app.wait_exit(Duration::from_secs(20));
+    let log = std::fs::read_to_string(home.path().join("logs").join("cinevale.log")).unwrap();
+    assert!(status.success(), "{status:?}\n{log}");
+    assert!(
+        log.contains(&format!("SIG{signal}: quitting")) && log.contains("Cinevale quitting"),
+        "{log}"
+    );
+    assert!(!home.path().join("hooks.json").exists());
+    assert!(!socket.exists());
+    assert!(
+        !home.path().join("library.db-wal").exists(),
+        "the database wasn't closed"
+    );
+}
+
+#[test]
+fn sigterm_runs_the_quit_order() {
+    quits_in_order_on("TERM");
+}
+
+#[test]
+fn sigint_runs_the_quit_order() {
+    quits_in_order_on("INT");
+}

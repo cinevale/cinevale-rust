@@ -13,6 +13,8 @@ mod instance;
 mod logging;
 mod settings_page;
 mod shell;
+#[cfg(unix)]
+mod signals;
 
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -31,6 +33,9 @@ use crate::shell::{Quit, Shell};
 
 /// What the app owns for its whole run, taken out and dropped first at quit.
 struct AppState {
+    /// Quitting when the system asks (SIGTERM, SIGINT, SIGHUP); stopped first at quit.
+    #[cfg(unix)]
+    _signals: Option<signals::Signals>,
     /// Opening the window, then bringing it forward when a later start asks.
     _startup: Task<()>,
     /// Quit when the last window closes; run the quit order.
@@ -235,7 +240,13 @@ fn run_app(boot: Boot, cx: &mut App) {
     );
 
     let subscriptions = quit_hooks(cx);
+    #[cfg(unix)]
+    let signals = signals::listen(runtime.handle(), cx)
+        .inspect_err(|e| log::warn!("quitting on signals isn't set up ({e}); kill ends the app without its quit order"))
+        .ok();
     cx.set_global(AppState {
+        #[cfg(unix)]
+        _signals: signals,
         _startup: startup,
         _subscriptions: subscriptions,
         _instance: listener,
