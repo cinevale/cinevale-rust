@@ -1960,3 +1960,35 @@ fn media_information_and_keyboard_shortcuts_show_and_close() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn g_and_h_move_the_subtitles_and_a_new_open_puts_them_back() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("hover", &["player"]).unwrap();
+    for _ in 0..3 {
+        client.ok("key", &["h"]).unwrap();
+    }
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 150);
+    toast_until(&mut client, "Subtitles 150 ms later", Duration::from_secs(5));
+    client.ok("key", &["g"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 100);
+    client.ok("menu", &["Subtitles/Subtitle Delay/Reset"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 0);
+    client.ok("key", &["h"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 50);
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["title"] == "testsrc-4s.mp4" && p["subtitle_delay_ms"] == 0
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

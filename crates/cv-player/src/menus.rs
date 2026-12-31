@@ -14,8 +14,8 @@ use cv_player_rules::shape::{ASPECTS, CROPS};
 use gpui::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
 use crate::PlayerHandle;
-use crate::core::PlayerCore;
 use crate::core::ViewFlags;
+use crate::core::{PlayerCore, SUBTITLE_DELAY_STEP};
 use crate::extras::AbLoop;
 use crate::lists::speed_text;
 use crate::playlist::{Playlist, Repeat};
@@ -108,6 +108,14 @@ pub struct SetSpeed {
 pub struct VideoSize {
     /// 50, 100 or 200.
     pub percent: u32,
+}
+
+/// Subtitles ▸ Subtitle Delay ▸ later by `by_ms` (earlier when negative; 0 resets it).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SubtitleDelay {
+    /// How much later, in ms; 0 is back in time.
+    pub by_ms: i64,
 }
 
 /// Audio ▸ Audio Device ▸ one, by its id (`None`: System Default).
@@ -334,6 +342,46 @@ fn video_menu(view: &MenuView) -> Menu {
     ])
 }
 
+/// Subtitles: add a file, the tracks, and the delay.
+fn subtitles_menu(view: &MenuView) -> Menu {
+    let open = view.open;
+    let subtitle_tracks = MenuItem::submenu(
+        Menu::new("Subtitle Track").items(
+            std::iter::once(
+                MenuItem::action("Off", SelectSubtitle { id: None })
+                    .checked(!view.subtitles.iter().any(|(_, _, s)| *s))
+                    .disabled(!open),
+            )
+            .chain(view.subtitles.iter().map(|(id, label, selected)| {
+                MenuItem::action(label.clone(), SelectSubtitle { id: Some(*id) }).checked(*selected)
+            })),
+        ),
+    );
+    Menu::new("Subtitles").items([
+        MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
+        subtitle_tracks,
+        MenuItem::submenu(
+            Menu::new("Subtitle Delay").items([
+                MenuItem::action(
+                    "Earlier (G)",
+                    SubtitleDelay {
+                        by_ms: -SUBTITLE_DELAY_STEP,
+                    },
+                )
+                .disabled(!open),
+                MenuItem::action(
+                    "Later (H)",
+                    SubtitleDelay {
+                        by_ms: SUBTITLE_DELAY_STEP,
+                    },
+                )
+                .disabled(!open),
+                MenuItem::action("Reset", SubtitleDelay { by_ms: 0 }).disabled(!open),
+            ]),
+        ),
+    ])
+}
+
 /// The player's menus for the menu bar.
 #[must_use]
 pub fn menus(view: &MenuView) -> Vec<Menu> {
@@ -360,18 +408,6 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
                 MenuItem::action(label.clone(), SelectAudio { id: *id }).checked(*selected)
             }))
             .disabled(view.audio.is_empty()),
-    );
-    let subtitle_tracks = MenuItem::submenu(
-        Menu::new("Subtitle Track").items(
-            std::iter::once(
-                MenuItem::action("Off", SelectSubtitle { id: None })
-                    .checked(!view.subtitles.iter().any(|(_, _, s)| *s))
-                    .disabled(!open),
-            )
-            .chain(view.subtitles.iter().map(|(id, label, selected)| {
-                MenuItem::action(label.clone(), SelectSubtitle { id: Some(*id) }).checked(*selected)
-            })),
-        ),
     );
     vec![
         Menu::new("File").items([
@@ -429,10 +465,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             device_menu(view),
         ]),
         video_menu(view),
-        Menu::new("Subtitles").items([
-            MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
-            subtitle_tracks,
-        ]),
+        subtitles_menu(view),
     ]
 }
 
@@ -587,6 +620,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
         .show_info(crate::dialogs::InfoKind::Media, cx)));
     on!(KeyboardShortcuts, |h, a, cx| h.with_core(cx, |core, cx| core
         .show_info(crate::dialogs::InfoKind::Shortcuts, cx)));
+    on!(SubtitleDelay, |h, a, cx| {
+        let by = a.by_ms;
+        h.with_core(cx, move |core, cx| core.nudge_subtitle_delay(by, cx));
+    });
     on!(SetAudioDevice, |h, a, cx| {
         let id = a.id.clone();
         h.with_core(cx, move |core, cx| core.set_audio_device(id, cx));

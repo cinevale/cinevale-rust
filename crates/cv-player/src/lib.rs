@@ -472,6 +472,7 @@ impl Feature for PlayerFeature {
         let (devices, device) = core.audio_devices();
         state["audio_devices"] = devices.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().into();
         state["audio_device"] = device.into();
+        state["subtitle_delay_ms"] = core.subtitle_delay().into();
         Some(state)
     }
 

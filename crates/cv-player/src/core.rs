@@ -65,6 +65,10 @@ actions!(
         ToggleRecord,
         /// Shows the next frame, paused (VLC's E).
         StepFrame,
+        /// Subtitles 50 ms earlier (VLC's G).
+        SubtitlesEarlier,
+        /// Subtitles 50 ms later (VLC's H).
+        SubtitlesLater,
         /// Esc: closes the player's dialog or the list open over the bar, or lets Esc go on to the window.
         CloseList
     ]
@@ -85,6 +89,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f", ToggleFullscreen, context),
         KeyBinding::new("r", ToggleRecord, context),
         KeyBinding::new("e", StepFrame, context),
+        KeyBinding::new("g", SubtitlesEarlier, context),
+        KeyBinding::new("h", SubtitlesLater, context),
         KeyBinding::new("escape", CloseList, Some("Player")),
     ]);
 }
@@ -281,6 +287,8 @@ pub struct PlayerCore {
     /// The open's chapters (read with its tracks) and its A→B loop.
     chapters: Vec<Chapter>,
     ab: AbLoop,
+    /// How much later subtitles show, in ms (for this open only, as VLC's).
+    subtitle_delay: i64,
     /// A snapshot being saved (owned: dropped with the core).
     snapshot_task: Option<Task<()>>,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
@@ -313,6 +321,19 @@ struct MiniPress {
 const DRAG_DISTANCE: f32 = 10.0;
 /// How often a player that isn't drawn is polled.
 const HIDDEN_POLL: Duration = Duration::from_millis(100);
+
+/// One press of G or H: 50 ms, as VLC's.
+pub const SUBTITLE_DELAY_STEP: i64 = 50;
+
+/// "Subtitles 150 ms later", "… earlier", or "Subtitles in time".
+#[must_use]
+pub fn subtitle_delay_text(delay_ms: i64) -> String {
+    match delay_ms {
+        0 => "Subtitles in time".to_owned(),
+        d if d > 0 => format!("Subtitles {d} ms later"),
+        d => format!("Subtitles {} ms earlier", d.unsigned_abs()),
+    }
+}
 
 /// Where a user's open goes in the playlist.
 #[derive(Debug, Clone, Copy)]
@@ -407,6 +428,7 @@ impl PlayerCore {
             chapters: Vec::new(),
             ab: AbLoop::default(),
             snapshot_task: None,
+            subtitle_delay: 0,
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -981,6 +1003,7 @@ impl PlayerCore {
         self.ended = false;
         self.chapters.clear();
         self.ab = AbLoop::default();
+        self.subtitle_delay = 0;
         if let Some(id) = self.state.open.take() {
             self.events.push(PlayerEvent::Closed { id });
         }
@@ -1513,6 +1536,28 @@ impl PlayerCore {
                 }
             });
         }));
+    }
+
+    /// Subtitles ▸ Subtitle Delay: later by `by_ms` (earlier when negative), or back to none with `None`; a notice
+    /// says where it is.
+    pub(crate) fn nudge_subtitle_delay(&mut self, by_ms: i64, cx: &mut Context<Self>) {
+        if self.state.open.is_none() {
+            return;
+        }
+        let delay = if by_ms == 0 {
+            0
+        } else {
+            self.subtitle_delay.saturating_add(by_ms)
+        }
+        .clamp(-gpui_video::MAX_SUBTITLE_DELAY_MS, gpui_video::MAX_SUBTITLE_DELAY_MS);
+        self.subtitle_delay = delay;
+        self.with_player(cx, |p| p.set_subtitle_delay(delay));
+        cv_app_api::notify_user(subtitle_delay_text(delay), cx);
+    }
+
+    /// The subtitle delay, in ms.
+    pub(crate) fn subtitle_delay(&self) -> i64 {
+        self.subtitle_delay
     }
 
     /// Playback ▸ A→B Loop: sets A, then B, then clears.
@@ -2582,6 +2627,12 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleRecord, w, cx| core.run(Control::Record, w, cx)))
             .on_action(cx.listener(|core, _: &StepFrame, _, cx| core.step_frame(cx)))
+            .on_action(cx.listener(|core, _: &SubtitlesEarlier, _, cx| {
+                core.nudge_subtitle_delay(-SUBTITLE_DELAY_STEP, cx);
+            }))
+            .on_action(cx.listener(|core, _: &SubtitlesLater, _, cx| {
+                core.nudge_subtitle_delay(SUBTITLE_DELAY_STEP, cx);
+            }))
             .on_action(cx.listener(|core, _: &CloseList, window, cx| core.escape(window, cx)))
             .on_mouse_move(cx.listener(|core, e: &MouseMoveEvent, _, cx| core.pointer_moved(e, cx)))
             .on_mouse_down(
@@ -2610,5 +2661,15 @@ impl Render for PlayerCore {
             .children(list)
             .children(dialog)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod delay_tests {
+    #[test]
+    fn the_subtitle_delay_notice_says_which_way() {
+        assert_eq!(super::subtitle_delay_text(150), "Subtitles 150 ms later");
+        assert_eq!(super::subtitle_delay_text(-50), "Subtitles 50 ms earlier");
+        assert_eq!(super::subtitle_delay_text(0), "Subtitles in time");
     }
 }
