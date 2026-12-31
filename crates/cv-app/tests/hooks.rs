@@ -2077,3 +2077,29 @@ fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn the_subtitle_text_size_applies_and_is_kept_for_the_next_start() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("menu", &["Subtitles/Text Size/Large"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_size"] == 125);
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("subtitle_size = 125"))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["subtitle_size"] == 125);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

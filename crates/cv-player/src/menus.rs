@@ -118,6 +118,14 @@ pub struct SubtitleDelay {
     pub by_ms: i64,
 }
 
+/// Subtitles ▸ Text Size ▸ one, in percent.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SubtitleSize {
+    /// One of `SUBTITLE_SIZES`.
+    pub percent: u16,
+}
+
 /// Audio ▸ Audio Device ▸ one, by its id (`None`: System Default).
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -191,6 +199,7 @@ pub struct MenuView {
     sized: bool,
     devices: Vec<(String, String)>,
     device: Option<String>,
+    subtitle_size: u16,
 }
 
 impl MenuView {
@@ -224,6 +233,7 @@ impl MenuView {
             sized: state.video_size.is_some() && state.error.is_none(),
             devices: Vec::new(),
             device: None,
+            subtitle_size: 100,
         }
     }
 
@@ -232,6 +242,13 @@ impl MenuView {
     pub fn with_devices(mut self, devices: &[(String, String)], chosen: Option<&str>) -> Self {
         self.devices = devices.to_vec();
         self.device = chosen.map(str::to_owned);
+        self
+    }
+
+    /// With the subtitle size chosen (percent).
+    #[must_use]
+    pub fn with_subtitle_size(mut self, percent: u16) -> Self {
+        self.subtitle_size = percent;
         self
     }
 
@@ -360,6 +377,11 @@ fn subtitles_menu(view: &MenuView) -> Menu {
     Menu::new("Subtitles").items([
         MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
         subtitle_tracks,
+        MenuItem::submenu(Menu::new("Text Size").items(crate::settings::SUBTITLE_SIZES.iter().map(
+            |(percent, name)| {
+                MenuItem::action(*name, SubtitleSize { percent: *percent }).checked(view.subtitle_size == *percent)
+            },
+        ))),
         MenuItem::submenu(
             Menu::new("Subtitle Delay").items([
                 MenuItem::action(
@@ -617,6 +639,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
         .show_info(crate::dialogs::InfoKind::Media, cx)));
     on!(KeyboardShortcuts, |h, a, cx| h.with_core(cx, |core, cx| core
         .show_info(crate::dialogs::InfoKind::Shortcuts, cx)));
+    on!(SubtitleSize, |h, a, cx| {
+        let percent = a.percent;
+        h.with_core(cx, move |core, cx| core.set_subtitle_size(percent, cx));
+    });
     on!(SubtitleDelay, |h, a, cx| {
         let by = a.by_ms;
         h.with_core(cx, move |core, cx| core.nudge_subtitle_delay(by, cx));

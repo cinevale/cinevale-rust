@@ -39,7 +39,18 @@ pub struct PlayerSettings {
     /// The audio output device (its id, from Audio ▸ Audio Device); not written: the system's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_device: Option<String>,
+    /// Text subtitles' size, in percent of their styled size (Subtitles ▸ Text Size): one of [`SUBTITLE_SIZES`].
+    pub subtitle_size: u16,
 }
+
+/// Subtitles ▸ Text Size: VLC's five, in percent, with their names.
+pub const SUBTITLE_SIZES: [(u16, &str); 5] = [
+    (75, "Smaller"),
+    (90, "Small"),
+    (100, "Normal"),
+    (125, "Large"),
+    (150, "Larger"),
+];
 
 impl Default for PlayerSettings {
     fn default() -> Self {
@@ -49,6 +60,7 @@ impl Default for PlayerSettings {
             pause_screen_delay: 7,
             hardware_decoding: HardwareDecoding::Auto,
             audio_device: None,
+            subtitle_size: 100,
         }
     }
 }
@@ -64,6 +76,10 @@ impl SettingsSection for PlayerSettings {
         if !PAUSE_SCREEN_DELAYS.contains(&self.pause_screen_delay) {
             self.pause_screen_delay = 7;
             fixes.push(Fix::default_used(Self::NAME, "pause_screen_delay"));
+        }
+        if !SUBTITLE_SIZES.iter().any(|(size, _)| *size == self.subtitle_size) {
+            self.subtitle_size = 100;
+            fixes.push(Fix::default_used(Self::NAME, "subtitle_size"));
         }
         // A device id is short, one line: anything else wasn't written by the app.
         if self
@@ -222,6 +238,10 @@ mod tests {
         assert_eq!(s.pause_screen_delay, 7);
         assert!(s.pause_screen, "a key not written keeps its default");
         assert_eq!(s.audio_device, None);
+        assert_eq!(s.subtitle_size, 100);
+        let mut s: PlayerSettings = toml::from_str("subtitle_size = 333\n").expect("parses");
+        assert_eq!(s.validate().len(), 1);
+        assert_eq!(s.subtitle_size, 100, "a size not offered");
     }
 
     #[test]

@@ -135,6 +135,7 @@ impl PlayerHandle {
         let (devices, device) = core.audio_devices();
         menus::MenuView::of(&core.state(), core.playlist(), core.view())
             .with_devices(devices, device)
+            .with_subtitle_size(core.settings().subtitle_size)
             .with_extras(core.chapters(), core.state().position, core.ab())
     }
 
@@ -491,6 +492,7 @@ impl Feature for PlayerFeature {
         state["audio_device"] = device.into();
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
         state["pause_screen"] = core.pause_showing().into();
+        state["subtitle_size"] = core.settings().subtitle_size.into();
         Some(state)
     }
 

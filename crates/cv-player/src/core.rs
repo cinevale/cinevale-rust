@@ -207,7 +207,7 @@ pub struct PlayerCore {
     /// The audio output devices (id, name), listed off the UI thread, and that listing.
     devices: Vec<(String, String)>,
     devices_task: Option<Task<()>>,
-    /// The audio device choice being saved.
+    /// A choice from the menus (audio device, subtitle size) being saved; a newer one replaces it.
     device_save: Option<Task<()>>,
     last: OpenId,
     decoding: DecodingChoice,
@@ -681,6 +681,7 @@ impl PlayerCore {
     fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
         let menus = MenuView::of(&self.state, &self.playlist, self.view)
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
+            .with_subtitle_size(self.settings.subtitle_size)
             .with_extras(&self.chapters, self.state.position, self.ab);
         if self.menu_view.as_ref() != Some(&menus) {
             self.menu_view = Some(menus);
@@ -720,6 +721,36 @@ impl PlayerCore {
         }));
     }
 
+    /// Subtitles ▸ Text Size ▸ one (`percent`, one of `SUBTITLE_SIZES`): at once, and kept in the settings.
+    pub(crate) fn set_subtitle_size(&mut self, percent: u16, cx: &mut Context<Self>) {
+        if self.settings.subtitle_size == percent
+            || !crate::settings::SUBTITLE_SIZES.iter().any(|(size, _)| *size == percent)
+        {
+            return;
+        }
+        self.settings.subtitle_size = percent;
+        self.with_player(cx, |p| p.set_subtitle_scale(f64::from(percent) / 100.0));
+        self.save_player_settings("the subtitle size", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Saves `[player]` in the background; a failure says `what` wasn't saved.
+    fn save_player_settings(&mut self, what: &'static str, cx: &mut Context<Self>) {
+        let save = cv_app_api::save_settings(self.settings.clone(), cx);
+        self.device_save = Some(cx.spawn(async move |_, cx| {
+            if let Err(e) = save.await {
+                log::warn!("player: {what} not saved: {e}");
+                cx.update(|cx| {
+                    cv_app_api::notify_user(
+                        format!("Couldn't save {what}. Check the home folder can be written."),
+                        cx,
+                    );
+                });
+            }
+        }));
+    }
+
     /// Audio ▸ Audio Device ▸ one (`None`: the system's default): kept in the settings, and what's playing opens
     /// again on it where it was.
     pub(crate) fn set_audio_device(&mut self, id: Option<String>, cx: &mut Context<Self>) {
@@ -728,18 +759,7 @@ impl PlayerCore {
         }
         self.settings.audio_device = id;
         gpui_video::set_preferred_output_device(self.settings.audio_device.clone());
-        let save = cv_app_api::save_settings(self.settings.clone(), cx);
-        self.device_save = Some(cx.spawn(async move |_, cx| {
-            if let Err(e) = save.await {
-                log::warn!("player: audio device not saved: {e}");
-                cx.update(|cx| {
-                    cv_app_api::notify_user(
-                        "Couldn't save the audio device. Check the home folder can be written.",
-                        cx,
-                    );
-                });
-            }
-        }));
+        self.save_player_settings("the audio device", cx);
         self.reopen_here(cx);
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
@@ -1215,6 +1235,7 @@ impl PlayerCore {
             Ok(mut player) => {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
+                player.set_subtitle_scale(f64::from(self.settings.subtitle_size) / 100.0);
                 apply_speed(&mut player, self.state.speed * self.nudge);
                 if options.play_when_open {
                     player.play();
