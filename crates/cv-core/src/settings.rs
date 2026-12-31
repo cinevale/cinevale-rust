@@ -5,6 +5,8 @@
 //! - `secrets.toml` holds keys and passwords only, apart from settings so settings can be shown or shared; values
 //!   come back as [`Secret`].
 //!
+//! Saving keeps the file's comments and layout: only the values that changed are rewritten, each in its place.
+//!
 //! Rules: a value that fails to parse falls back to its default and is reported as a [`Fix`], **without rewriting the
 //! file** (a bad hand edit isn't erased until the user saves). Sections and keys this build doesn't know (another
 //! feature's, a newer version's) are kept and written back unchanged. A file from a newer version, or one that can't
@@ -32,7 +34,7 @@ pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 const SETTINGS_FILE: &str = "settings.toml";
 const SECRETS_FILE: &str = "secrets.toml";
-const HEADER: &str = "# Cinevale's settings, written by the app. Comments are not kept when it saves.\n";
+const HEADER: &str = "# Cinevale's settings. You can edit this file while Cinevale isn't running; comments are kept.\n";
 
 /// One feature's section of `settings.toml`, as a typed struct.
 ///
@@ -132,12 +134,27 @@ pub enum SettingsError {
 }
 
 /// Reads a file whole if it's there, at most [`MAX_FILE_BYTES`]. `Ok(None)`: no file yet.
+///
+/// Only a regular file is read: something else at the path (a FIFO, a device, a folder) would block or never end, so
+/// it's refused. The file is opened without blocking and checked through the open handle, so it can't be swapped in
+/// between a check and the open.
 fn read_capped(path: &Path) -> Result<Option<String>, String> {
-    let file = match std::fs::File::open(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A regular file ignores O_NONBLOCK; a FIFO with no writer would otherwise block the open forever.
+        options.custom_flags(i32::try_from(rustix::fs::OFlags::NONBLOCK.bits()).unwrap_or(0));
+    }
+    let file = match options.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("it isn't a regular file".to_owned());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -150,16 +167,29 @@ fn read_capped(path: &Path) -> Result<Option<String>, String> {
         .map_err(|_| "it isn't text".to_owned())
 }
 
-/// Parses a file's text into its table, checking its version.
-fn parse_file(text: Option<String>) -> (toml::Table, Option<ReadOnly>) {
+/// What a file held: its values, its text as an editable document (to save back with its comments), and why it's
+/// read-only, if it is.
+struct Loaded {
+    table: toml::Table,
+    doc: toml_edit::DocumentMut,
+    read_only: Option<ReadOnly>,
+}
+
+/// Parses a file's text into its table and document, checking its version.
+fn parse_file(text: Option<String>) -> Loaded {
+    let empty = |read_only| Loaded {
+        table: toml::Table::new(),
+        doc: toml_edit::DocumentMut::new(),
+        read_only,
+    };
     let Some(text) = text else {
-        return (toml::Table::new(), None);
+        return empty(None);
     };
     let table = match text.parse::<toml::Table>() {
         Ok(t) => t,
         Err(e) => {
             let reason = format!("it isn't valid TOML: {}", e.message());
-            return (toml::Table::new(), Some(ReadOnly::Damaged { reason }));
+            return empty(Some(ReadOnly::Damaged { reason }));
         }
     };
     let read_only = match table.get("version") {
@@ -170,24 +200,76 @@ fn parse_file(text: Option<String>) -> (toml::Table, Option<ReadOnly>) {
             reason: "its version isn't a number".to_owned(),
         }),
     };
-    (table, read_only)
+    // The same text as an editable document. Both parsers follow TOML 1.1; should they ever disagree, saving falls
+    // back to writing the values without the old layout.
+    let doc = text.parse::<toml_edit::DocumentMut>().unwrap_or_default();
+    Loaded { table, doc, read_only }
 }
 
-fn load_table(path: &Path) -> (toml::Table, Option<ReadOnly>) {
+fn load_table(path: &Path) -> Loaded {
     match read_capped(path) {
         Ok(text) => parse_file(text),
-        Err(reason) => (toml::Table::new(), Some(ReadOnly::Damaged { reason })),
+        Err(reason) => Loaded {
+            table: toml::Table::new(),
+            doc: toml_edit::DocumentMut::new(),
+            read_only: Some(ReadOnly::Damaged { reason }),
+        },
     }
 }
 
-fn write_table(path: &Path, table: &toml::Table) -> Result<(), SettingsError> {
+/// `value` as an editable TOML value.
+fn edit_value(value: &toml::Value) -> Result<toml_edit::Value, String> {
+    value.to_string().parse::<toml_edit::Value>().map_err(|e| e.to_string())
+}
+
+/// Whether the document's `old` value means `value`.
+fn same_value(old: &toml_edit::Value, value: &toml::Value) -> bool {
+    format!("v = {}", old.clone().decorated("", ""))
+        .parse::<toml::Table>()
+        .is_ok_and(|t| t.get("v") == Some(value))
+}
+
+/// Makes `doc` hold exactly `table`'s values, touching only what differs: an unchanged value keeps its text and
+/// comments; a changed one is replaced in its place, keeping the comments around it; keys `table` doesn't have are
+/// removed; new ones are added (sections as `[section]`).
+fn merge(doc: &mut toml_edit::Table, table: &toml::Table) -> Result<(), String> {
+    doc.retain(|key, _| table.contains_key(key));
+    for (key, value) in table {
+        match (doc.get_mut(key), value) {
+            (Some(toml_edit::Item::Table(section)), toml::Value::Table(values)) => merge(section, values)?,
+            (None, toml::Value::Table(values)) => {
+                let mut section = toml_edit::Table::new();
+                merge(&mut section, values)?;
+                doc.insert(key, toml_edit::Item::Table(section));
+            }
+            // Unchanged (by value, not by spelling: 'x' and "x" are the same): left exactly as written.
+            (Some(toml_edit::Item::Value(old)), _) if same_value(old, value) => {}
+            (Some(toml_edit::Item::Value(old)), _) => {
+                let mut new = edit_value(value)?;
+                *new.decor_mut() = old.decor().clone();
+                *old = new;
+            }
+            _ => {
+                doc.insert(key, toml_edit::Item::Value(edit_value(value)?));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_table(path: &Path, doc: &toml_edit::DocumentMut, table: &toml::Table) -> Result<(), SettingsError> {
     let mut out = table.clone();
     out.insert("version".to_owned(), toml::Value::Integer(VERSION));
-    let body = toml::to_string(&out).map_err(|e| SettingsError::Serialize {
+    let mut doc = doc.clone();
+    let fresh = doc.is_empty();
+    merge(doc.as_table_mut(), &out).map_err(|reason| SettingsError::Serialize {
         section: String::new(),
-        reason: e.to_string(),
+        reason,
     })?;
-    write_atomic(path, format!("{HEADER}{body}").as_bytes())?;
+    if fresh {
+        doc.decor_mut().set_prefix(HEADER);
+    }
+    write_atomic(path, doc.to_string().as_bytes())?;
     Ok(())
 }
 
@@ -201,6 +283,8 @@ fn home_file(home: &AppHome, name: &str) -> PathBuf {
 pub struct Settings {
     path: PathBuf,
     table: toml::Table,
+    /// The file as loaded, to save back with its comments.
+    doc: toml_edit::DocumentMut,
     read_only: Option<ReadOnly>,
 }
 
@@ -215,8 +299,13 @@ impl Settings {
     /// Loads the settings file at `path` (tests and tools).
     #[must_use]
     pub fn load_from(path: PathBuf) -> Self {
-        let (table, read_only) = load_table(&path);
-        Self { path, table, read_only }
+        let Loaded { table, doc, read_only } = load_table(&path);
+        Self {
+            path,
+            table,
+            doc,
+            read_only,
+        }
     }
 
     /// Why the file is read-only, if it is: show it in Settings.
@@ -293,7 +382,7 @@ impl Settings {
         if let Some(why) = &self.read_only {
             return Err(SettingsError::ReadOnly(why.clone()));
         }
-        write_table(&self.path, &self.table)
+        write_table(&self.path, &self.doc, &self.table)
     }
 
     /// [`Settings::set`] then [`Settings::save`]: for a change saved at once (a pill the user picked).
@@ -308,12 +397,24 @@ impl Settings {
 
 /// `secrets.toml`: API keys and passwords by name (`tmdb.key`, `torrents.qbittorrent.password`...). Values are
 /// [`Secret`]s: never logged or shown.
-#[derive(Debug)]
 pub struct Secrets {
     path: PathBuf,
     values: BTreeMap<String, Secret>,
     other: toml::Table,
+    /// The file as loaded, to save back with its comments.
+    doc: toml_edit::DocumentMut,
     read_only: Option<ReadOnly>,
+}
+
+// Not derived: the loaded document holds the file's text, secrets included, and must never be printed.
+impl fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Secrets")
+            .field("path", &self.path)
+            .field("keys", &self.values.keys().collect::<Vec<_>>())
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Checks a secret's name: a lowercase letter or digit, then up to 63 lowercase letters, digits, `.`, `_` or `-`.
@@ -336,7 +437,11 @@ impl Secrets {
     /// Loads the secrets file at `path` (tests and tools).
     #[must_use]
     pub fn load_from(path: PathBuf) -> Self {
-        let (mut table, mut read_only) = load_table(&path);
+        let Loaded {
+            mut table,
+            doc,
+            mut read_only,
+        } = load_table(&path);
         let mut values = BTreeMap::new();
         match table.remove("secrets") {
             None => {}
@@ -365,6 +470,7 @@ impl Secrets {
             path,
             values,
             other: table,
+            doc,
             read_only,
         }
     }
@@ -417,7 +523,7 @@ impl Secrets {
             .map(|(k, v)| (k.clone(), toml::Value::String(v.expose().to_owned())))
             .collect();
         table.insert("secrets".to_owned(), toml::Value::Table(entries));
-        write_table(&self.path, &table)
+        write_table(&self.path, &self.doc, &table)
     }
 }
 
@@ -461,6 +567,116 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
         (dir, path)
+    }
+
+    #[test]
+    fn saving_keeps_comments_layout_and_unknown_sections() {
+        let (_dir, path) = scratch();
+        let original = "# my notes about Cinevale\nversion = 1\n\n# how the player behaves\n[player]\ncushion = false # off for now\npause_screen_delay_s = 10   # aligned by hand\nname = 'Cinevale' # literal string\n\n[other-feature] # a feature this build doesn't have\nanswer = 42\n";
+        std::fs::write(&path, original).unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        let (mut player, fixes) = settings.section::<Player>();
+        assert!(fixes.is_empty(), "{fixes:?}");
+        player.cushion = true;
+        settings.save_section(&player).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        // Only the changed value differs; its comment, every other line and the unknown section stay as written.
+        assert_eq!(
+            saved,
+            original.replace("cushion = false # off for now", "cushion = true # off for now")
+        );
+        assert!(Settings::load_from(path).section::<Player>().0.cushion);
+    }
+
+    #[test]
+    fn secrets_keep_comments_and_removed_keys_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        std::fs::write(
+            &path,
+            "# keys\n[secrets]\n# TMDB, from my account page\n\"tmdb.key\" = \"old\"\n\"torrents.password\" = \"pw\"\n",
+        )
+        .unwrap();
+        let mut secrets = Secrets::load_from(path.clone());
+        secrets.set("tmdb.key", Secret::new("new")).unwrap();
+        secrets.set("torrents.password", Secret::new("")).unwrap();
+        secrets.save().unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("# TMDB, from my account page\n\"tmdb.key\" = \"new\""),
+            "{saved}"
+        );
+        // `version` is added (above the first section: TOML puts top-level keys first); the comment stays.
+        assert!(saved.contains("# keys\n[secrets]"), "{saved}");
+        assert!(!saved.contains("torrents.password"), "{saved}");
+    }
+
+    /// Loads `path` on another thread, failing (not hanging) if that takes longer than a few seconds.
+    fn load_bounded(path: PathBuf) -> Settings {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Settings::load_from(path));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loading blocked on something that isn't a regular file")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_path_is_refused_without_blocking() {
+        let (_dir, path) = scratch();
+        let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let mut settings = load_bounded(path.clone());
+        assert!(matches!(settings.read_only(), Some(ReadOnly::Damaged { reason }) if reason.contains("regular")));
+        // Read-only, so it's never written over by mistake.
+        assert!(matches!(
+            settings.save_section(&Player::default()),
+            Err(SettingsError::ReadOnly(_))
+        ));
+    }
+
+    #[test]
+    fn a_folder_at_the_path_is_refused() {
+        let (_dir, path) = scratch();
+        std::fs::create_dir(&path).unwrap();
+        let settings = load_bounded(path);
+        assert!(matches!(settings.read_only(), Some(ReadOnly::Damaged { .. })));
+    }
+
+    fn toml_value() -> impl Strategy<Value = toml::Value> {
+        let leaf = prop_oneof![
+            any::<i64>().prop_map(toml::Value::Integer),
+            any::<bool>().prop_map(toml::Value::Boolean),
+            ".{0,24}".prop_map(toml::Value::String),
+            (-1e9f64..1e9).prop_map(toml::Value::Float),
+        ];
+        leaf.prop_recursive(2, 12, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(toml::Value::Array),
+                prop::collection::btree_map("[a-z_-]{1,8}", inner, 0..4)
+                    .prop_map(|m| toml::Value::Table(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        // Whatever the values (odd strings, nested arrays and tables), saving over a file with comments writes
+        // exactly those values back.
+        #[test]
+        fn saved_values_read_back_exactly(
+            section in prop::collection::btree_map("[a-z_]{1,8}", toml_value(), 0..6),
+        ) {
+            let (_dir, path) = scratch();
+            std::fs::write(&path, "# a comment\n[x]\nold = 1 # gone\nkept = 'yes'\n").unwrap();
+            let mut settings = Settings::load_from(path.clone());
+            let section: toml::Table = section.into_iter().collect();
+            settings.table.insert("x".to_owned(), toml::Value::Table(section.clone()));
+            settings.save().unwrap();
+            let again = Settings::load_from(path);
+            prop_assert!(again.read_only().is_none());
+            prop_assert_eq!(again.table.get("x"), Some(&toml::Value::Table(section)));
+        }
     }
 
     #[test]

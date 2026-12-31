@@ -16,6 +16,7 @@ getrandom.workspace = true
 # settings.toml and secrets.toml (the settings module).
 serde.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The current user id, to refuse a home folder someone else owns, without `unsafe` here. Already in the tree through

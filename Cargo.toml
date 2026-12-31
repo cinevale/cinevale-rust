@@ -47,6 +47,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"]
 url = "2"
 # JSON (the test hooks' commands and state). Already in the tree through GPUI; MIT/Apache-2.0.
 serde_json = "1"
+# Saving settings.toml without losing the user's comments and layout (cv-core). Same project as toml; MIT/Apache-2.0,
+# pure Rust.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 # PNG files (the test hooks' screenshots). Already in the tree through GPUI; MIT/Apache-2.0.
 png = "0.18"
 
