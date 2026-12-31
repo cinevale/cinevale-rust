@@ -21,6 +21,7 @@ serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+serde = { workspace = true }
 
 [features]
 # The test hooks' part of the contract (never in a build for users).

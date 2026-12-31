@@ -15,14 +15,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cv_app_api::player::{
-    FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent,
-    PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape, Source,
-    StreamSource, StreamUrl, Track,
+    CachePolicy, FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError,
+    PlayerEvent, PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape,
+    Source, StreamSource, StreamUrl, Track,
 };
 use cv_app_api::{StageCover, StagePage};
 use cv_core::error::UserMessage;
 use cv_core::time::{Clock as _, SystemClock, UnixMillis};
-use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, VOLUME_MAX, VOLUME_STEP};
+use cv_player_rules::limits::{
+    CONTROLS_HIDE, LIVE_CUSHION, POSITION_STEPS, SKIP, SPEED_RANGE, TORRENT_READY, VOLUME_MAX, VOLUME_STEP,
+};
+
+use crate::settings::{HardwareDecoding, PlayerSettings};
 use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, mini_frame, track_label};
 
 use crate::bar::{self, Area};
@@ -237,6 +241,8 @@ pub struct PlayerCore {
     cleanup: Option<Task<()>>,
     /// The open the user chose to open anyway (unchecked TLS): that one only, never remembered.
     unchecked: Option<OpenId>,
+    /// Settings → Playback (`[player]`).
+    settings: PlayerSettings,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
     live: Option<LiveClock>,
     /// The live clock's zero.
@@ -325,6 +331,7 @@ impl PlayerCore {
             recordings: None,
             cleanup: None,
             unchecked: None,
+            settings: PlayerSettings::default(),
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -508,6 +515,11 @@ impl PlayerCore {
             .into_any_element()
     }
 
+    /// Settings → Playback changed (or were read at start): they apply to the next open.
+    pub(crate) fn set_settings(&mut self, settings: PlayerSettings) {
+        self.settings = settings;
+    }
+
     /// Now, on the live clock.
     fn clock(&self) -> Duration {
         self.epoch.elapsed()
@@ -518,8 +530,8 @@ impl PlayerCore {
     pub(crate) fn go_live(&mut self, cx: &mut Context<Self>) {
         let now = self.clock();
         let has_duration = self.state.duration.is_some();
-        // shortcut: nothing is cached ahead until gpui-video's cache (G2); then `ahead` comes from it.
-        let Some(choice) = self.live.as_mut().map(|clock| clock.go_live(0.0, has_duration, now)) else {
+        let ahead = self.cached(cx).1;
+        let Some(choice) = self.live.as_mut().map(|clock| clock.go_live(ahead, has_duration, now)) else {
             return;
         };
         match choice {
@@ -927,7 +939,19 @@ impl PlayerCore {
             user_agent: options.user_agent.as_ref().map(|h| h.as_str().to_owned()),
             verify_tls: self.unchecked != Some(id),
         };
-        match gpui_video::Player::open_with_network(source, options.start, None, decoding, network) {
+        // Settings → Playback: software only when hardware decoding is off.
+        let decoding = if self.settings.hardware_decoding == HardwareDecoding::Software {
+            Decoding::Software
+        } else {
+            decoding
+        };
+        // How long playback waits for what's cached ahead, at the start and after running dry (`PLAN.md` §3.4).
+        let cushion = match options.cache {
+            CachePolicy::Live if self.settings.live_cushion => LIVE_CUSHION,
+            CachePolicy::Torrent => TORRENT_READY,
+            CachePolicy::Live | CachePolicy::Default | CachePolicy::Backdrop => Duration::ZERO,
+        };
+        match gpui_video::Player::open_with_network(source, options.start, None, decoding, network, cushion) {
             Ok(mut player) => {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
@@ -1099,6 +1123,9 @@ impl PlayerCore {
         let link = classify_link(&url);
         let mut options = OpenOptions::new(cv_app_api::player::MediaIdentity::Link, link.title);
         options.live = link.live;
+        if link.live {
+            options.cache = CachePolicy::Live;
+        }
         options.play_when_open = true;
         self.open(&Source::Url(url), options, cx)
             .map(|_| ())
@@ -1335,11 +1362,45 @@ impl PlayerCore {
 
     /// Skips by `seconds`: a clamped seek on a file. Live skips need gpui-video's cache (G2): nothing until then.
     pub(crate) fn skip(&mut self, seconds: f64, cx: &mut Context<Self>) {
-        if self.state.live.is_some() || !seconds.is_finite() {
+        if !seconds.is_finite() {
             return;
         }
+        // Live: within what's cached behind, and forward no further than live (`PlayerView.qml:144-152`).
+        let seconds = if self.live.is_some() {
+            let (now, back) = (self.clock(), self.cached(cx).0);
+            match self.live.as_mut().and_then(|clock| clock.skip(seconds, back, now)) {
+                Some(step) => step,
+                None => return,
+            }
+        } else {
+            seconds
+        };
         let to = (self.state.position.as_secs_f64() + seconds).max(0.0);
         self.seek(Duration::try_from_secs_f64(to).unwrap_or_default(), SeekMode::Exact, cx);
+    }
+
+    /// The live minute bar was set to `at` (0 is a minute behind, 1 is live): there, within what's cached.
+    pub(crate) fn live_bar_from(&mut self, at: f32, cx: &mut Context<Self>) {
+        let (now, back) = (self.clock(), self.cached(cx).0);
+        let value = f64::from(at.clamp(0.0, 1.0)) * cv_player_rules::limits::LIVE_REWIND;
+        if let Some(step) = self.live.as_mut().and_then(|clock| clock.bar_seek(value, back, now)) {
+            let to = (self.state.position.as_secs_f64() + step).max(0.0);
+            self.seek(Duration::try_from_secs_f64(to).unwrap_or_default(), SeekMode::Exact, cx);
+            self.send_later(cx);
+        }
+    }
+
+    /// Seconds cached behind (at most a minute) and ahead of playback (gpui-video's cache, G2).
+    fn cached(&self, cx: &App) -> (f64, f64) {
+        self.video
+            .as_ref()
+            .and_then(|v| v.read(cx).player().cache_state())
+            .map_or((0.0, 0.0), |c| {
+                (
+                    c.back.as_secs_f64().min(cv_player_rules::limits::LIVE_REWIND),
+                    c.ahead.as_secs_f64(),
+                )
+            })
     }
 
     /// Shows or hides the player.
@@ -1698,12 +1759,13 @@ impl PlayerCore {
         self.state.buffering = state == State::Buffering;
         let now = self.clock();
         let paused = self.state.paused;
+        let (back, ahead) = self.cached(cx);
         self.state.live = self.live.as_mut().map(|clock| {
             clock.set_stopped(paused, now);
             LiveState {
                 behind: Duration::try_from_secs_f64(clock.behind(now)).unwrap_or_default(),
-                back: Duration::ZERO,
-                ahead: Duration::ZERO,
+                back: Duration::try_from_secs_f64(back).unwrap_or_default(),
+                ahead: Duration::try_from_secs_f64(ahead).unwrap_or_default(),
                 at_live: clock.at_live(now),
             }
         });

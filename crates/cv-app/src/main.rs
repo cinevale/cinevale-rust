@@ -198,6 +198,8 @@ fn run_app(boot: Boot, cx: &mut App) {
         cx,
     );
     problems.extend(started.problems);
+    // Features read and save their own sections from here on (their Settings tabs).
+    cx.set_global(cv_app_api::AppSettings::new(settings));
     let ui = started.ui;
     let home_text: SharedString = home.root().display().to_string().into();
     let settings_page = cx.new(|_| SettingsPage::new(home_text, ui.settings_tabs, problems));

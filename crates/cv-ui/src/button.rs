@@ -135,6 +135,48 @@ pub fn bar_button(
         .named(label)
 }
 
+/// A switch (on or off) with its label beside it, for Settings: the whole row is the click target. The caller adds
+/// `.on_click(...)` to flip it. Screen readers get a switch named `label`, saying whether it's on.
+#[must_use]
+pub fn switch(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let t = Theme::get(cx);
+    let label = label.into();
+    let (track, knob_at) = if on { (t.accent, px(18.)) } else { (t.divider, px(2.)) };
+    tracked_div(id)
+        .role(Role::Switch)
+        .aria_label(label.clone())
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .cursor_pointer()
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .w(px(36.))
+                .h(px(20.))
+                .rounded_full()
+                .bg(track)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(knob_at)
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(if on { t.on_accent } else { t.text_primary }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(t.font_body)
+                .text_color(t.text_primary)
+                .font_family(FONT_FAMILY)
+                .child(label),
+        )
+}
+
 /// A flat control over the video showing `text` (a speed, "1.5×") instead of an icon, as tall as a [`bar_button`]
 /// with a `glyph`-sized icon. `label` as for [`icon_button`].
 #[must_use]

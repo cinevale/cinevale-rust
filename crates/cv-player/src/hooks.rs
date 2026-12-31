@@ -35,7 +35,12 @@ pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
         "recording": s.recording.is_some(),
-        "live": s.live.as_ref().map(|l| json!({ "behind_ms": ms(l.behind), "at_live": l.at_live })),
+        "live": s.live.as_ref().map(|l| json!({
+            "behind_ms": ms(l.behind),
+            "at_live": l.at_live,
+            "back_ms": ms(l.back),
+            "ahead_ms": ms(l.ahead),
+        })),
         "finishing": ui.finishing,
         "dialog": ui.dialog,
         "dialog_error": ui.dialog_error,

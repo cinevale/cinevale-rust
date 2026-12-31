@@ -1320,11 +1320,24 @@ fn a_live_link_shows_live_falls_behind_while_paused_and_goes_back() {
     assert!(on_screen(&mut client, "player-live"), "LIVE in place of the seek bar");
     assert!(!on_screen(&mut client, "player-seekbar") && !on_screen(&mut client, "player-time"));
     assert!(!on_screen(&mut client, "player-speed-button"), "no speed on live");
-    // Nothing cached to skip in (until gpui-video's cache): the skip keys do nothing.
+    // At live, nothing is cached behind yet, and forward has nowhere to go.
     let at = ms(&player(&mut client), "position_ms");
     client.ok("key", &["right"]).unwrap();
-    client.ok("key", &["left"]).unwrap();
     assert_eq!(ms(&player(&mut client), "position_ms"), at);
+    // What played stays cached: with a second and more behind, the minute bar shows and ← goes back within it.
+    client.ok("player.play", &[]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| {
+        ms(&p["live"], "back_ms") >= 1500
+    });
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("hover", &["player"]).unwrap();
+    assert!(on_screen(&mut client, "player-live-bar"), "the minute bar");
+    let at = ms(&player(&mut client), "position_ms");
+    client.ok("key", &["left"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        ms(p, "position_ms") + 1000 <= at
+    });
+    assert_eq!(p["live"]["at_live"], false, "back from the edge: {p}");
     // Paused, it falls behind; LIVE says how far, and a click goes back.
     let p = player_until(&mut client, Duration::from_secs(10), |p| p["live"]["at_live"] == false);
     assert!(ms(&p["live"], "behind_ms") >= 3000, "{p}");
@@ -1579,6 +1592,49 @@ fn a_certificate_that_doesnt_check_out_says_so_and_opens_anyway_when_asked() {
         p["dialog"] == "error" && !p["error"].as_str().unwrap_or_default().contains("certificate")
     });
     assert!(!on_screen(&mut client, "error-anyway"));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn the_playback_tab_saves_the_live_cushion_and_keeps_it() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("click", &["header-settings"]).unwrap();
+    assert_eq!(page(&mut client), "settings");
+    // The Playback tab is first; its switches show.
+    assert!(on_screen(&mut client, "settings-live-cushion") && on_screen(&mut client, "settings-hardware-decoding"));
+    client.ok("click", &["settings-live-cushion"]).unwrap();
+    let settings = home.path().join("settings.toml");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&settings).is_ok_and(|s| s.contains("live_cushion = true")) {
+        assert!(
+            Instant::now() < deadline,
+            "saved: {:?}",
+            std::fs::read_to_string(&settings)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    // Kept after a restart: the file says so, and the switch is on (a second click turns it off).
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("click", &["header-settings"]).unwrap();
+    client.ok("click", &["settings-live-cushion"]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(&settings).is_ok_and(|s| s.contains("live_cushion = false")) {
+        assert!(
+            Instant::now() < deadline,
+            "turned off: {:?}",
+            std::fs::read_to_string(&settings)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

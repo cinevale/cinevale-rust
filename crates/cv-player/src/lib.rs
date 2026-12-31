@@ -12,6 +12,9 @@ mod core;
 mod dialogs;
 mod lists;
 mod record;
+mod settings;
+
+pub use crate::settings::{HardwareDecoding, PlayerSettings};
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -84,6 +87,11 @@ impl PlayerHandle {
             core.dismiss_error(cx);
             core.dismiss_open_dialog(cx);
         });
+    }
+
+    /// Settings → Playback changed: they apply to the next open.
+    pub fn set_settings(&self, settings: PlayerSettings, cx: &mut App) {
+        self.core.update(cx, |core, _| core.set_settings(settings));
     }
 
     /// Loads a subtitle file as "Load from file…" does once a file is chosen.
@@ -285,6 +293,11 @@ impl Feature for PlayerFeature {
     fn init(&self, ctx: &mut InitContext<'_>, cx: &mut App) -> Result<(), InitError> {
         crate::core::bind_keys(cx);
         let handle = Rc::new(PlayerHandle::new(cx));
+        let (settings, fixes) = ctx.settings.section::<PlayerSettings>();
+        for fix in fixes {
+            log::warn!("settings: {}", fix.message);
+        }
+        handle.set_settings(settings, cx);
         let recordings = ctx.home.root().join(crate::record::DIR);
         handle
             .core
@@ -301,8 +314,20 @@ impl Feature for PlayerFeature {
             return UiContributions::default();
         };
         *handle.link_handlers.borrow_mut() = services.all::<dyn LinkHandler>();
+        let pause_screen = !services.all::<dyn cv_app_api::player::PauseScreenSource>().is_empty();
+        let tab_player = Rc::clone(&handle);
         UiContributions {
             overlays: vec![Rc::new(move |_, cx| handle.view(cx))],
+            settings_tabs: vec![cv_app_api::SettingsTabSpec {
+                title: "Playback".into(),
+                order: 100,
+                view: Rc::new(move |_, cx| {
+                    let settings = cv_app_api::read_settings::<PlayerSettings>(cx);
+                    let player = Rc::clone(&tab_player);
+                    cx.new(|_| settings::PlaybackTab::new(settings, player, pause_screen))
+                        .into()
+                }),
+            }],
             ..UiContributions::default()
         }
     }

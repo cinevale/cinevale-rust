@@ -10,6 +10,7 @@
 
 pub mod player;
 mod services;
+pub mod settings;
 mod ui;
 
 use std::rc::Rc;
@@ -23,6 +24,7 @@ pub use cv_db::{Db, DbError, Migration};
 #[cfg(feature = "test-hooks")]
 pub use serde_json;
 pub use services::{ServiceError, Services};
+pub use settings::{AppSettings, read_settings, save_settings};
 pub use ui::{
     HeaderButton, Notices, PageId, PageSpec, SettingsTabSpec, ShowHome, StageCover, StagePage, UiContributions,
     ViewBuilder, notify_user, notify_user_with, show_home,

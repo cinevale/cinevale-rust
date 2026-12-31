@@ -109,8 +109,8 @@ fn control(
         .into_any_element()
 }
 
-/// Back or forward: greyed on live, which has nothing cached to skip in until gpui-video's cache (G2,
-/// `PlayerView.qml:546`).
+/// Back or forward: on live, back only with a second or more cached behind, forward only when behind live
+/// (`PlayerView.qml:546`).
 fn skip_control(
     look: &Look<'_>,
     id: &'static str,
@@ -120,7 +120,11 @@ fn skip_control(
     run: Control,
     cx: &mut Context<PlayerCore>,
 ) -> AnyElement {
-    if look.state.live.is_some() {
+    let greyed = look.state.live.as_ref().is_some_and(|live| match run {
+        Control::Back => live.back < std::time::Duration::from_secs(1),
+        _ => live.at_live,
+    });
+    if greyed {
         bar_button(ElementId::from(id), icon, px(size), label, cx)
             .opacity(0.35)
             .cursor_default()
@@ -129,6 +133,30 @@ fn skip_control(
     } else {
         control(id, icon, size, label, run, cx)
     }
+}
+
+/// The live minute bar (`PlayerView.qml:564-605`): the last minute, the playhead where playback is in it; a press
+/// goes there (within what's cached). Shown once something is cached behind.
+fn minute_bar(look: &Look<'_>, live: &LiveState, cx: &mut Context<PlayerCore>) -> Option<AnyElement> {
+    if live.back < std::time::Duration::from_secs(1) {
+        return None;
+    }
+    let rewind = cv_player_rules::limits::LIVE_REWIND;
+    #[allow(clippy::cast_possible_truncation, reason = "a share between 0 and 1")]
+    let at = ((rewind - live.behind.as_secs_f64().min(rewind)) / rewind) as f32;
+    Some(
+        div()
+            .w(px(160.))
+            .child(slider(
+                "player-live-bar",
+                at,
+                true,
+                look.seek_area,
+                PlayerCore::live_bar_from,
+                cx,
+            ))
+            .into_any_element(),
+    )
 }
 
 /// The LIVE mark (`PlayerView.qml:564-605`): a red dot and LIVE at the edge; behind it, grey with how far, and a click
@@ -347,6 +375,7 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             cx,
         ))
         .children(look.state.live.as_ref().map(|live| live_mark(live, cx)))
+        .children(look.state.live.as_ref().and_then(|live| minute_bar(look, live, cx)))
         .child(
             div()
                 .flex_1()

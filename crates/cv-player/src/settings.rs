@@ -1,0 +1,210 @@
+//! The player's settings (`[player]`, `PLAN.md` §3.6) and its Settings tab, Playback: the live TV cushion and
+//! hardware decoding always; the pause screen's switch and delay when a feature gives the pause screen its card.
+
+use std::rc::Rc;
+
+use cv_core::settings::{Fix, SettingsSection};
+use cv_ui::{FONT_FAMILY, Theme, switch};
+use gpui::{
+    Context, FontWeight, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Task, Window, div, px,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::PlayerHandle;
+
+/// How the player decodes video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HardwareDecoding {
+    /// On the graphics card where it can, in software otherwise.
+    #[default]
+    Auto,
+    /// Always in software (for a card or driver that shows video wrongly).
+    Software,
+}
+
+/// `[player]` in `settings.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerSettings {
+    /// Play live TV about 10 s behind its edge, with those seconds read ahead (`Main.qml:279`).
+    pub live_cushion: bool,
+    /// Show the pause screen when paused and untouched (with a card from a feature, `Main.qml:292`).
+    pub pause_screen: bool,
+    /// After how many seconds: 5, 7, 10 or 20 (`SettingsPage.qml:208`).
+    pub pause_screen_delay: u8,
+    /// How video is decoded.
+    pub hardware_decoding: HardwareDecoding,
+}
+
+impl Default for PlayerSettings {
+    fn default() -> Self {
+        Self {
+            live_cushion: false,
+            pause_screen: true,
+            pause_screen_delay: 7,
+            hardware_decoding: HardwareDecoding::Auto,
+        }
+    }
+}
+
+/// The pause screen delays offered.
+pub const PAUSE_SCREEN_DELAYS: [u8; 4] = [5, 7, 10, 20];
+
+impl SettingsSection for PlayerSettings {
+    const NAME: &'static str = "player";
+
+    fn validate(&mut self) -> Vec<Fix> {
+        if PAUSE_SCREEN_DELAYS.contains(&self.pause_screen_delay) {
+            Vec::new()
+        } else {
+            self.pause_screen_delay = 7;
+            vec![Fix::default_used(Self::NAME, "pause_screen_delay")]
+        }
+    }
+}
+
+/// The Playback tab.
+pub struct PlaybackTab {
+    settings: PlayerSettings,
+    player: Rc<PlayerHandle>,
+    /// Whether a feature gives the pause screen its card (its switch and delay show only then).
+    pause_screen: bool,
+    /// The save running; a newer one replaces it (the last one asked for is what's written).
+    saving: Option<Task<()>>,
+}
+
+impl PlaybackTab {
+    /// The tab for `player`, showing `settings`.
+    pub fn new(settings: PlayerSettings, player: Rc<PlayerHandle>, pause_screen: bool) -> Self {
+        Self {
+            settings,
+            player,
+            pause_screen,
+            saving: None,
+        }
+    }
+
+    /// Changes the settings, tells the player, and saves them; a save that fails says so.
+    fn change(&mut self, change: impl FnOnce(&mut PlayerSettings), cx: &mut Context<Self>) {
+        change(&mut self.settings);
+        self.player.set_settings(self.settings.clone(), cx);
+        let save = cv_app_api::save_settings(self.settings.clone(), cx);
+        self.saving = Some(cx.spawn(async move |_, cx| {
+            if let Err(e) = save.await {
+                log::warn!("player: settings not saved: {e}");
+                cx.update(|cx| {
+                    cv_app_api::notify_user("Couldn't save the setting. Check the home folder can be written.", cx);
+                });
+            }
+        }));
+        cx.notify();
+    }
+}
+
+/// A setting's switch and the line explaining it.
+fn row(control: impl IntoElement, about: &'static str, cx: &Context<PlaybackTab>) -> gpui::Div {
+    let t = Theme::get(cx);
+    div().flex().flex_col().gap(px(4.)).child(control).child(
+        div()
+            .pl(px(46.))
+            .max_w(px(560.))
+            .text_size(t.font_small)
+            .text_color(t.text_secondary)
+            .child(about),
+    )
+}
+
+impl Render for PlaybackTab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = *Theme::get(cx);
+        let s = self.settings.clone();
+        let mut tab = div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .font_family(FONT_FAMILY)
+            .child(
+                div()
+                    .text_size(t.font_title)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child("Playback"),
+            )
+            .child(row(
+                switch("settings-live-cushion", s.live_cushion, "Live TV cushion", cx)
+                    .on_click(cx.listener(|tab, _, _, cx| tab.change(|s| s.live_cushion = !s.live_cushion, cx))),
+                "Plays live TV about 10 seconds behind its edge, with those seconds downloaded, so a slow \
+                 connection doesn't stop it. Applies to the next channel.",
+                cx,
+            ))
+            .child(row(
+                switch(
+                    "settings-hardware-decoding",
+                    s.hardware_decoding == HardwareDecoding::Auto,
+                    "Hardware decoding",
+                    cx,
+                )
+                .on_click(cx.listener(|tab, _, _, cx| {
+                    tab.change(
+                        |s| {
+                            s.hardware_decoding = match s.hardware_decoding {
+                                HardwareDecoding::Auto => HardwareDecoding::Software,
+                                HardwareDecoding::Software => HardwareDecoding::Auto,
+                            };
+                        },
+                        cx,
+                    );
+                })),
+                "Decodes video on the graphics card when it can. Turn it off if video shows wrongly. Applies to \
+                 the next video.",
+                cx,
+            ));
+        if self.pause_screen {
+            tab = tab.child(row(
+                switch("settings-pause-screen", s.pause_screen, "Pause screen", cx)
+                    .on_click(cx.listener(|tab, _, _, cx| tab.change(|s| s.pause_screen = !s.pause_screen, cx))),
+                "When the video is paused and left alone, the picture darkens and what's playing shows.",
+                cx,
+            ));
+            let mut delays = div().flex().gap(px(8.)).pl(px(46.));
+            for delay in PAUSE_SCREEN_DELAYS {
+                let chosen = s.pause_screen_delay == delay;
+                delays = delays.child(
+                    cv_ui::button(
+                        SharedString::from(format!("settings-pause-delay-{delay}")),
+                        format!("{delay} s"),
+                        None,
+                        if chosen {
+                            cv_ui::ButtonKind::Primary
+                        } else {
+                            cv_ui::ButtonKind::Secondary
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(move |tab, _, _, cx| tab.change(|s| s.pause_screen_delay = delay, cx))),
+                );
+            }
+            tab = tab.child(delays);
+        }
+        tab
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_section_reads_its_keys_and_fixes_a_delay_not_offered() {
+        let mut s: PlayerSettings =
+            toml::from_str("live_cushion = true\nhardware_decoding = \"software\"\npause_screen_delay = 9\n")
+                .expect("parses");
+        assert!(s.live_cushion);
+        assert_eq!(s.hardware_decoding, HardwareDecoding::Software);
+        assert_eq!(s.validate().len(), 1);
+        assert_eq!(s.pause_screen_delay, 7);
+        assert!(s.pause_screen, "a key not written keeps its default");
+    }
+}
