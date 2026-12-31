@@ -1,0 +1,30 @@
+# `cargo deny check`. Cinevale is GPL-3.0-only: allow only GPL-3.0-compatible licences that the tree actually uses.
+# An exception is per crate, with the reason; one that stops matching is removed (cargo deny warns about it).
+[graph]
+# Check the Mac, Linux and Windows dependencies, with every feature on.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc"]
+all-features = true
+
+[licenses]
+allow = ["GPL-3.0-only", "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0"]
+exceptions = [
+    # CC0-1.0 (public domain dedication; GPL-compatible per the FSF). A build-time macro dependency of GPUI's Linux
+    # input-method support (zed-xim → ahash → const-random-macro).
+    { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+]
+
+[bans]
+# Duplicate versions come from GPUI's own tree today; reported, not failed, until we can do something about them.
+multiple-versions = "warn"
+
+[sources]
+# Our forks (gpui, and later gpui-video, lumina-video, hwmedia, rqbit, peeroxide) are pinned git deps under
+# github.com/cinevale.
+allow-org = { github = ["cinevale"] }
+# GPUI's own git dependencies (pinned by rev in its tree).
+allow-git = [
+    "https://github.com/Veykril/async-task",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/xim-rs.git",
+]
