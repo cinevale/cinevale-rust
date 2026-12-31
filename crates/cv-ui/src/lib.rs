@@ -11,8 +11,8 @@ mod text_field;
 mod theme;
 mod toast;
 
-pub use assets::{Assets, FONT_FAMILY, Icon, register_fonts};
-pub use button::{ButtonKind, IconButtonSize, button, icon, icon_button, player_button, progress_bar};
+pub use assets::{Assets, FONT_FAMILY, Icon, LOGO_PATH, register_fonts};
+pub use button::{ButtonKind, IconButtonSize, button, icon, icon_button, logo, player_button, progress_bar};
 pub use dialog::{CloseReason, Dialog, DialogEvent, DialogState};
 pub use text_buffer::{DEFAULT_MAX_CHARS, SECRET_DOT, TextBuffer};
 pub use text_field::{TextField, TextFieldEvent};

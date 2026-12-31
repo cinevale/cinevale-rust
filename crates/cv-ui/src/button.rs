@@ -152,6 +152,16 @@ pub fn progress_bar(played: f32, buffered: f32, cx: &App) -> Div {
         )
 }
 
+/// Cinevale's mark at `size`, in the text colour.
+#[must_use]
+pub fn logo(size: Pixels, cx: &App) -> Svg {
+    svg()
+        .path(crate::assets::LOGO_PATH)
+        .size(size)
+        .flex_none()
+        .text_color(Theme::get(cx).text_primary)
+}
+
 /// An icon at `size`, drawn in `color`.
 #[must_use]
 pub fn icon(which: Icon, size: Pixels, color: impl Into<gpui::Hsla>) -> Svg {

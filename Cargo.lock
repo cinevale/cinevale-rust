@@ -767,9 +767,13 @@ dependencies = [
 name = "cv-app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "cv-core",
  "cv-ui",
  "gpui",
  "gpui_platform",
+ "log",
+ "tempfile",
 ]
 
 [[package]]
