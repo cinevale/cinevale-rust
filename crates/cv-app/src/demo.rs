@@ -130,6 +130,7 @@ impl Feature for Demo {
                     .into()
                 }),
             }],
+            overlays: Vec::new(),
         }
     }
 

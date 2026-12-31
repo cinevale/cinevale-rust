@@ -14,6 +14,8 @@ use gpui::{App, SharedString};
 #[must_use]
 pub fn built() -> Vec<Rc<dyn Feature>> {
     vec![
+        // The player is always built, and first: the others find it as a service.
+        Rc::new(cv_player::PlayerFeature::default()),
         #[cfg(feature = "demo")]
         Rc::new(crate::demo::Demo::default()),
     ]
@@ -76,6 +78,7 @@ pub fn start(
         ui.pages.extend(more.pages);
         ui.header_buttons.extend(more.header_buttons);
         ui.settings_tabs.extend(more.settings_tabs);
+        ui.overlays.extend(more.overlays);
     }
     for p in &problems {
         log::warn!("{p}");

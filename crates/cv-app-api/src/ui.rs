@@ -1,4 +1,5 @@
-//! What a feature adds to the window: pages on the stage, buttons in the header that open them, and Settings tabs.
+//! What a feature adds to the window: pages on the stage, buttons in the header that open them, Settings tabs, and
+//! views over the stage.
 //! The shell lays them out; features never touch the shell's views.
 //!
 //! More kinds (header tabs, the `<` drawer, player buttons, the dock) are added with the features that need them.
@@ -56,4 +57,7 @@ pub struct UiContributions {
     pub header_buttons: Vec<HeaderButton>,
     /// Tabs in Settings.
     pub settings_tabs: Vec<SettingsTabSpec>,
+    /// Views drawn over the stage, filling it (the player). One draws nothing, and so takes no clicks, while it has
+    /// nothing to show.
+    pub overlays: Vec<ViewBuilder>,
 }

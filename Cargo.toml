@@ -19,6 +19,11 @@ gpui = { git = "https://github.com/cinevale/gpui", rev = "c710f7b7308229309633b4
 # GPUI draws no text at all on macOS (it only logs a warning).
 gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "c710f7b7308229309633b494bdec03b1f7e62ca9", default-features = false, features = ["font-kit"] }
 
+# Our video playback crate (GPL-3.0): lumina-video's decoding, sound and sync drawn through our GPUI fork, at the
+# rev that pins the same GPUI. **C code**: FFmpeg (LGPL/GPL) and libass (ISC), linked from the system; `hwdec` adds
+# hardware decoding (VideoToolbox, VA-API, NVDEC), loaded at run time.
+gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "71cc425b25e7ce50b287e486485b29526a0556b9", features = ["hwdec"] }
+
 # Small crates, each already in the tree through GPUI (so no new code is built), at the versions it uses.
 thiserror = "2"
 getrandom = "0.3"

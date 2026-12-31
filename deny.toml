@@ -12,6 +12,13 @@ exceptions = [
     # CC0-1.0 (public domain dedication; GPL-compatible per the FSF). A build-time macro dependency of GPUI's Linux
     # input-method support (zed-xim → ahash → const-random-macro).
     { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+    # From the player (gpui-video), with the same exceptions gpui-video's deny.toml makes:
+    # WTFPL: no conditions at all, GPL-compatible per the FSF; only the FFmpeg bindings use it.
+    { allow = ["WTFPL"], crate = "ffmpeg-next" },
+    { allow = ["WTFPL"], crate = "ffmpeg-sys-next" },
+    # CDLA-Permissive-2.0: only the bundled Mozilla root-certificate data (lumina's HTTP, via hyper-rustls);
+    # attribution only.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 
 [bans]

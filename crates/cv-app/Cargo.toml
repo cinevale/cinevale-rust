@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 cv-app-api = { path = "../cv-app-api" }
+cv-player = { path = "../cv-player" }
 cv-core = { path = "../cv-core" }
 cv-db = { path = "../cv-db" }
 tokio.workspace = true
@@ -63,6 +64,7 @@ test-hooks = [
     "dep:png",
     "dep:futures-lite",
     "cv-app-api/test-hooks",
+    "cv-player/test-hooks",
     "cv-ui/test-hooks",
     "gpui_platform/test-support",
 ]

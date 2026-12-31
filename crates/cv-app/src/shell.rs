@@ -1,7 +1,7 @@
 //! The main window: the header (logo, title, the features' buttons, Settings) over the stage, which shows the current
-//! page, and the toasts over everything. Esc goes back; Cmd+Q (Ctrl+Q elsewhere) quits.
+//! page with the features' overlays (the player) over it, and the toasts over everything. Esc goes back; Cmd+Q (Ctrl+Q elsewhere) quits.
 
-use cv_app_api::{HeaderButton, PageId, PageSpec};
+use cv_app_api::{HeaderButton, PageId, PageSpec, ViewBuilder};
 use cv_ui::{FONT_FAMILY, Icon, IconButtonSize, Theme, Toasts, icon_button, logo};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -48,17 +48,20 @@ pub struct Shell {
     settings: Entity<SettingsPage>,
     pages: Vec<FeaturePage>,
     buttons: Vec<HeaderButton>,
+    /// Over the stage, each built the first time the shell draws.
+    overlays: Vec<(ViewBuilder, Option<AnyView>)>,
     toasts: Entity<Toasts>,
     focus: FocusHandle,
 }
 
 impl Shell {
     /// The window's root, showing the start page, with the features' `pages` and header `buttons` (any order:
-    /// sorted here). A button whose page no feature provides is dropped.
+    /// sorted here) and the `overlays` over the stage. A button whose page no feature provides is dropped.
     pub fn new(
         settings: Entity<SettingsPage>,
         pages: Vec<PageSpec>,
         mut buttons: Vec<HeaderButton>,
+        overlays: Vec<ViewBuilder>,
         cx: &mut Context<Self>,
     ) -> Self {
         buttons.retain(|b| pages.iter().any(|p| p.id == b.opens));
@@ -68,6 +71,7 @@ impl Shell {
             settings,
             pages: pages.into_iter().map(|spec| FeaturePage { spec, view: None }).collect(),
             buttons,
+            overlays: overlays.into_iter().map(|b| (b, None)).collect(),
             toasts: cx.new(Toasts::new),
             focus: cx.focus_handle(),
         }
@@ -178,6 +182,11 @@ impl Render for Shell {
         cv_ui::test_ids::begin_frame(cx);
         let t = *Theme::get(cx);
         let stage = self.stage(window, cx);
+        let overlays: Vec<AnyView> = self
+            .overlays
+            .iter_mut()
+            .map(|(build, view)| view.get_or_insert_with(|| build(window, cx)).clone())
+            .collect();
         div()
             .id("shell")
             .key_context("Shell")
@@ -191,7 +200,14 @@ impl Render for Shell {
             .font_family(FONT_FAMILY)
             .text_color(t.text_primary)
             .child(self.header(window, cx))
-            .child(div().flex_1().min_h_0().child(stage))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(stage)
+                    .children(overlays.into_iter().map(|v| div().absolute().inset_0().child(v))),
+            )
             .child(self.toasts.clone())
     }
 }

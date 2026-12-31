@@ -329,3 +329,229 @@ fn a_stuck_database_call_cant_hold_up_quitting() {
     // The database's close bound (5 s) and the runtime's (2 s), plus a little.
     assert!(took < Duration::from_secs(12), "{took:?}\n{log}");
 }
+
+/// The test clips in `tests/media`.
+fn media(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/media")
+        .join(name)
+        .display()
+        .to_string()
+}
+
+/// `features.player`, now.
+fn player(client: &mut Client) -> Value {
+    client.ok("state", &[]).unwrap()["features"]["player"].clone()
+}
+
+/// Waits until `check` holds for the player's state, asking as it goes, up to `limit`.
+fn player_until(client: &mut Client, limit: Duration, check: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + limit;
+    loop {
+        let p = player(client);
+        if check(&p) {
+            return p;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the player didn't get there in {limit:?}: {p}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn ms(p: &Value, key: &str) -> u64 {
+    p[key].as_u64().unwrap_or(0)
+}
+
+#[test]
+fn a_file_opens_paused_plays_seeks_and_stops() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    assert_eq!(player(&mut client)["open"], Value::Null);
+
+    let opened = client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    assert_eq!(opened["open"], 1);
+    let p = player_until(&mut client, Duration::from_secs(20), |p| p["opening"] == false);
+    assert_eq!(p["error"], Value::Null, "{p}");
+    assert_eq!(p["paused"], true, "opens paused, as from the Open dialog");
+    assert_eq!(p["mode"], "full");
+    assert_eq!(p["video_size"], "320x180");
+    assert_eq!(p["title"], "testsrc-4s.mp4");
+    assert!((3900..=4100).contains(&ms(&p, "duration_ms")), "{p}");
+    assert!(p["decode_path"].is_string(), "{p}");
+    // Read from the file by gpui-video's probe thread, just after the open: shown within a moment, even paused.
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        p["audio_tracks"].as_array().is_some_and(|a| !a.is_empty())
+    });
+    // lumina gives the language as "en" and doesn't read an MP4 track's title.
+    assert_eq!(p["audio_tracks"], serde_json::json!(["en"]));
+
+    client.ok("player.play", &[]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(10), |p| ms(p, "position_ms") >= 1000);
+    assert_eq!(p["paused"], false);
+
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["0.5"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(10), |p| ms(p, "position_ms") < 1000);
+    assert_eq!(p["paused"], true);
+    // A seek past the end lands at the end.
+    client.ok("player.seek", &["99"]).unwrap();
+    assert!(ms(&player(&mut client), "position_ms") <= 4100);
+
+    client.ok("player.stop", &[]).unwrap();
+    let p = player(&mut client);
+    assert_eq!((p["open"].clone(), p["title"].clone()), (Value::Null, Value::Null));
+
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn what_isnt_a_video_says_so_and_a_missing_file_is_refused() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+
+    client.ok("player.file", &[&media("not-a-video.mp4")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| p["error"].is_string());
+    let error = p["error"].as_str().unwrap();
+    assert!(error.starts_with("Couldn't play not-a-video.mp4: "), "{error}");
+    assert_eq!(p["opening"], false);
+
+    let err = client
+        .call("player.file", &[&media("missing.mp4")])
+        .unwrap()
+        .unwrap_err();
+    assert!(err.contains("missing.mp4"), "{err}");
+    let err = client.call("player.file", &["relative.mp4"]).unwrap().unwrap_err();
+    assert!(err.contains("absolute"), "{err}");
+
+    // A good file after a bad one plays: the error is gone.
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| p["opening"] == false);
+    assert_eq!(p["error"], Value::Null, "{p}");
+
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// A 1080p reference clip (gpui-video's `scripts/fetch-media.sh`, in `$CINEVALE_MEDIA`) decodes in hardware and
+/// plays. Without `$CINEVALE_MEDIA` it says so and skips, unless `CV_REQUIRE_MEDIA` is set.
+#[test]
+fn a_reference_clip_plays_with_hardware_decoding() {
+    if !has_display() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("CINEVALE_MEDIA") else {
+        assert!(
+            std::env::var_os("CV_REQUIRE_MEDIA").is_none(),
+            "CV_REQUIRE_MEDIA is set but CINEVALE_MEDIA isn't"
+        );
+        eprintln!("skipped: set CINEVALE_MEDIA to gpui-video's reference media to run it");
+        return;
+    };
+    let clip = Path::new(&dir).join("bbb-1080p-h264-30s.mp4");
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+
+    client.ok("player.file", &[clip.to_str().unwrap()]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(30), |p| p["opening"] == false);
+    assert_eq!(p["video_size"], "1920x1080", "{p}");
+    client.ok("player.play", &[]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(15), |p| ms(p, "position_ms") >= 2000);
+    let path = p["decode_path"].as_str().unwrap_or_default().to_owned();
+    assert!(path.starts_with("hardware"), "decoded by {path}");
+    eprintln!("decoded by {path}");
+
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// The app's resident memory, in KiB.
+fn resident_kib(pid: u32) -> u64 {
+    let out = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
+/// The app's threads and open files, as the system counts them.
+fn threads_and_files(pid: u32) -> (usize, usize) {
+    if cfg!(target_os = "linux") {
+        let count = |what: &str| std::fs::read_dir(format!("/proc/{pid}/{what}")).unwrap().count();
+        return (count("task"), count("fd"));
+    }
+    let lines = |cmd: &str, args: &[&str]| {
+        let out = Command::new(cmd).args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    };
+    // `ps -M` prints a header, then a line per thread; `lsof` a header, then a line per open file.
+    let pid = pid.to_string();
+    (lines("ps", &["-M", "-p", &pid]) - 1, lines("lsof", &["-p", &pid]) - 1)
+}
+
+/// Opens and stops a clip `CV_CYCLES` times (1,000 by default), each open played to its first frame: the app's
+/// threads and open files end where they started, and its memory doesn't grow with the count. Slow: run it on its own,
+/// `cargo test -p cv-app --features test-hooks --test hooks -- --ignored opens_and_stops`.
+#[test]
+#[ignore = "about two minutes: run on purpose"]
+fn many_opens_and_stops_leave_no_threads_or_files_behind() {
+    if !has_display() {
+        return;
+    }
+    let cycles: usize = std::env::var("CV_CYCLES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1000);
+    let clip = media("testsrc-4s.mp4");
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let pid = app.0.as_ref().unwrap().id();
+    let mut client = Client::connect(home.path(), START).unwrap();
+    let cycle = |client: &mut Client| {
+        client.ok("player.file", &[&clip]).unwrap();
+        player_until(client, Duration::from_secs(20), |p| {
+            p["opening"] == false && p["error"].is_null()
+        });
+        client.ok("player.stop", &[]).unwrap();
+    };
+    // Warm: the first open starts what stays for the app's life (the decoder's setup, the audio output).
+    cycle(&mut client);
+    let (threads, files) = threads_and_files(pid);
+    let rss = resident_kib(pid);
+    let started = Instant::now();
+    for _ in 0..cycles {
+        cycle(&mut client);
+    }
+    let took = started.elapsed();
+    // Threads of a stopped player end a moment after its drop; wait for them, bounded.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut threads_after, mut files_after) = threads_and_files(pid);
+    while (threads_after > threads || files_after > files) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        (threads_after, files_after) = threads_and_files(pid);
+    }
+    let rss_after = resident_kib(pid);
+    eprintln!(
+        "{cycles} opens in {took:.1?} ({:.0?} each): threads {threads} -> {threads_after}, files {files} -> \
+         {files_after}, memory {rss} -> {rss_after} KiB",
+        took / u32::try_from(cycles).unwrap()
+    );
+    // Allocators keep some of what was freed; a leak of a frame or a decoder per open would be far more.
+    assert!(rss_after < rss + 64 * 1024, "memory {rss} -> {rss_after} KiB");
+    assert!(threads_after <= threads, "threads {threads} -> {threads_after}");
+    assert!(files_after <= files, "open files {files} -> {files_after}");
+
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

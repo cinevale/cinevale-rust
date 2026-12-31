@@ -3,7 +3,9 @@
 A video player. Everything beyond the player is a build feature you choose when you build it; a part you leave out
 isn't in the program at all. Free software under the GPL-3.0; source only, you build it yourself.
 
-**Status: early.** This is a new program written in Rust. Today it opens an empty window; the parts arrive one by one.
+**Status: early.** This is a new program written in Rust. Today it plays a video file, with hardware decoding,
+through its test hooks (`player.file <path>`); the player's controls and menus come next, then the other parts one by
+one. Building it needs FFmpeg and libass: see `docs/build.md`.
 
 ## Building
 

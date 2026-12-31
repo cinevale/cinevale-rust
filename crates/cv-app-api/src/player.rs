@@ -394,6 +394,9 @@ pub enum PlayerError {
     /// A subtitle file couldn't be loaded.
     #[error("{}", .0.what)]
     File(UserMessage),
+    /// Something this version of the player can't do yet (picture and sound from separate sources).
+    #[error("This kind of video can't be played yet.")]
+    NotSupported,
 }
 
 /// Why an open couldn't go ahead.

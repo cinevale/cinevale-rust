@@ -1,0 +1,24 @@
+[package]
+name = "cv-player"
+description = "Cinevale's player: the one video player in the window, behind the PlayerApi every feature uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cv-app-api = { path = "../cv-app-api" }
+cv-core = { path = "../cv-core" }
+cv-player-rules = { path = "../cv-player-rules" }
+gpui.workspace = true
+gpui-video.workspace = true
+log.workspace = true
+
+[features]
+# The player's hook commands and state (never in a build for users).
+test-hooks = ["cv-app-api/test-hooks"]
+
+[lints]
+workspace = true

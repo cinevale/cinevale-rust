@@ -1,0 +1,652 @@
+//! The player itself: one [`PlayerCore`] view, drawn over the stage, which owns gpui-video's `VideoView` for what's
+//! open and keeps [`PlayerState`] in step with it.
+//!
+//! Owner: the `player` feature, through [`crate::PlayerHandle`]; main thread only. The `VideoView` (and the decoder
+//! threads its player starts) is dropped on close, on the next open and at quit. How to decode is asked of the window
+//! once, the first time the view draws; an open that comes before the answer waits for it (never on the UI thread).
+//!
+//! Events are queued while the core is being updated and sent after the update ends ([`emit`]), so a listener that
+//! calls the player back can't meet it mid-update.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use cv_app_api::player::{
+    FailureKind, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent, PlayerFailure, PlayerListener,
+    PlayerMode, PlayerState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
+};
+use cv_core::error::UserMessage;
+use cv_player_rules::limits::{POSITION_STEPS, SPEED_RANGE, VOLUME_MAX};
+use cv_player_rules::track_label;
+use gpui::{App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window, div};
+use gpui_video::{DecodePath, Decoding, State, VideoView};
+
+/// How often the track lists are read again.
+const TRACKS_EVERY: Duration = Duration::from_millis(500);
+
+/// The listeners of one player, shared by the core and its handle.
+pub(crate) type Listeners = Rc<RefCell<Vec<(u64, Rc<RefCell<PlayerListener>>)>>>;
+
+/// Sends `events` to every listener still subscribed. Called outside any update of the core.
+pub(crate) fn emit(listeners: &Listeners, events: Vec<PlayerEvent>, cx: &mut App) {
+    for event in events {
+        let now: Vec<(u64, Rc<RefCell<PlayerListener>>)> = listeners.borrow().clone();
+        for (key, listener) in now {
+            // Dropped by an earlier listener of this event: not called.
+            if !listeners.borrow().iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            // A listener that makes the player send an event to itself doesn't hear it again.
+            if let Ok(mut f) = listener.try_borrow_mut() {
+                f(&event, cx);
+            }
+        }
+    }
+}
+
+/// How the window's renderer wants frames decoded.
+enum DecodingChoice {
+    /// Not asked yet: asked the first time the view draws.
+    Unknown,
+    /// Being worked out (it may probe the decoder).
+    Asking(#[allow(dead_code, reason = "owned so it's cancelled with the core")] Task<()>),
+    /// Known.
+    Known(Decoding),
+}
+
+/// An open waiting for the decoding choice.
+struct Queued {
+    id: OpenId,
+    source: gpui_video::Source,
+    options: OpenOptions,
+}
+
+/// The one player. See the module's notes.
+pub struct PlayerCore {
+    state: PlayerState,
+    video: Option<Entity<VideoView>>,
+    /// How what's open was opened (its title and identity, for `Opened` and the failure message).
+    options: Option<OpenOptions>,
+    /// Where a stream comes from, for casting.
+    url: Option<(StreamUrl, bool)>,
+    last: OpenId,
+    decoding: DecodingChoice,
+    prepared: Option<Task<()>>,
+    queued: Option<Queued>,
+    nudge: f64,
+    /// `Ended` sent for this open.
+    ended: bool,
+    /// The position last reported with `Changed`.
+    reported: Duration,
+    /// When the track lists were last read: again every [`TRACKS_EVERY`] (they arrive from gpui-video's probe
+    /// thread), not every frame. `None`: read them at the next look.
+    tracks_read: Option<Instant>,
+    pub(crate) events: Vec<PlayerEvent>,
+    pub(crate) listeners: Listeners,
+}
+
+impl PlayerCore {
+    /// A player with nothing open. Starts warming the hardware decoder at once.
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            state: PlayerState::default(),
+            video: None,
+            options: None,
+            url: None,
+            last: OpenId::new(0),
+            decoding: DecodingChoice::Unknown,
+            prepared: Some(gpui_video::element::prepare_hardware_decoding(cx)),
+            queued: None,
+            nudge: 1.0,
+            ended: false,
+            reported: Duration::ZERO,
+            tracks_read: None,
+            events: Vec::new(),
+            listeners: Listeners::default(),
+        }
+    }
+
+    /// The state now.
+    pub(crate) fn state(&self) -> PlayerState {
+        self.state.clone()
+    }
+
+    fn fresh_id(&mut self) -> OpenId {
+        self.last = self.last.next();
+        self.last
+    }
+
+    fn is_latest(&self, id: OpenId) -> Result<(), OpenError> {
+        if id == self.last {
+            Ok(())
+        } else {
+            Err(OpenError::Overtaken)
+        }
+    }
+
+    /// Ends what's open: its recording, its decoder (the view is dropped), and says so.
+    pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        self.queued = None;
+        self.video = None;
+        self.options = None;
+        self.url = None;
+        self.ended = false;
+        if let Some(id) = self.state.open.take() {
+            self.events.push(PlayerEvent::Closed { id });
+        }
+        let kept = PlayerState {
+            volume: self.state.volume,
+            muted: self.state.muted,
+            speed: self.state.speed,
+            mode: self.state.mode,
+            ..PlayerState::default()
+        };
+        self.state = kept;
+        cx.notify();
+    }
+
+    /// Checks a source and turns it into gpui-video's, before anything is stopped for it.
+    fn convert(source: &Source) -> Result<(gpui_video::Source, Option<StreamUrl>), OpenError> {
+        match source {
+            Source::File(path) => Ok((gpui_video::Source::Path(path.clone()), None)),
+            Source::Url(url) => Ok((gpui_video::Source::Url(url.as_str().to_owned()), Some(url.clone()))),
+            Source::Split { .. } => Err(OpenError::Player(PlayerError::NotSupported)),
+        }
+    }
+
+    /// Starts an open: ends what was open, takes a new id, shows the player.
+    fn begin(&mut self, identity: cv_app_api::player::MediaIdentity, cx: &mut Context<Self>) -> OpenId {
+        self.close(cx);
+        let id = self.fresh_id();
+        self.state.opening = true;
+        self.state.pending = Some(identity.clone());
+        self.state.mode = PlayerMode::Full;
+        self.events.push(PlayerEvent::Opening { id, identity });
+        id
+    }
+
+    /// Opens `source`.
+    pub(crate) fn open(
+        &mut self,
+        source: &Source,
+        options: OpenOptions,
+        cx: &mut Context<Self>,
+    ) -> Result<OpenId, OpenError> {
+        let (source, url) = Self::convert(source)?;
+        let id = self.begin(options.identity.clone(), cx);
+        self.url = url.map(|u| (u, options.live));
+        self.start_or_queue(id, source, options, cx);
+        Ok(id)
+    }
+
+    /// Reserves an open whose source comes later.
+    pub(crate) fn reserve(&mut self, identity: cv_app_api::player::MediaIdentity, cx: &mut Context<Self>) -> OpenId {
+        self.begin(identity, cx)
+    }
+
+    /// Opens `source` for the reservation `id`.
+    pub(crate) fn open_reserved(
+        &mut self,
+        id: OpenId,
+        source: &Source,
+        options: OpenOptions,
+        cx: &mut Context<Self>,
+    ) -> Result<(), OpenError> {
+        self.is_latest(id)?;
+        let (source, url) = Self::convert(source)?;
+        self.url = url.map(|u| (u, options.live));
+        self.start_or_queue(id, source, options, cx);
+        Ok(())
+    }
+
+    /// Ends the reservation `id` with `failure`.
+    pub(crate) fn fail_reserved(
+        &mut self,
+        id: OpenId,
+        failure: PlayerFailure,
+        cx: &mut Context<Self>,
+    ) -> Result<(), OpenError> {
+        self.is_latest(id)?;
+        let (kind, while_opening) = (failure.kind, failure.while_opening);
+        self.state.opening = false;
+        self.state.error = Some(failure);
+        self.events.push(PlayerEvent::Failed {
+            id,
+            kind,
+            while_opening,
+        });
+        cx.notify();
+        Ok(())
+    }
+
+    /// The same media from another source, where it was and as it was, with no opening events.
+    pub(crate) fn replace_source(
+        &mut self,
+        id: OpenId,
+        source: &Source,
+        cx: &mut Context<Self>,
+    ) -> Result<(), OpenError> {
+        self.is_latest(id)?;
+        let (source, url) = Self::convert(source)?;
+        let Some(mut options) = self.options.clone() else {
+            return Err(OpenError::Player(PlayerError::NothingOpen));
+        };
+        options.start = Some(self.state.position);
+        options.play_when_open = !self.state.paused;
+        self.url = url.map(|u| (u, options.live));
+        let opening = self.state.opening;
+        self.video = None;
+        // Not a new open: keep the id, and don't announce an opening.
+        self.start_or_queue(id, source, options, cx);
+        self.state.opening = opening;
+        Ok(())
+    }
+
+    /// The source went away under the player.
+    pub(crate) fn source_gone(&mut self, id: OpenId, message: UserMessage, cx: &mut Context<Self>) {
+        if id != self.last || self.state.open != Some(id) {
+            return;
+        }
+        self.close(cx);
+        self.state.error = Some(PlayerFailure {
+            message,
+            kind: FailureKind::SourceGone,
+            page: None,
+            while_opening: false,
+        });
+        self.events.push(PlayerEvent::Failed {
+            id,
+            kind: FailureKind::SourceGone,
+            while_opening: false,
+        });
+    }
+
+    fn start_or_queue(&mut self, id: OpenId, source: gpui_video::Source, options: OpenOptions, cx: &mut Context<Self>) {
+        self.state.open = Some(id);
+        match self.decoding {
+            DecodingChoice::Known(decoding) => self.start(id, &source, options, decoding, cx),
+            // Opened as soon as the window says how to decode (`render` asks).
+            DecodingChoice::Unknown | DecodingChoice::Asking(_) => {
+                self.queued = Some(Queued { id, source, options });
+                cx.notify();
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        id: OpenId,
+        source: &gpui_video::Source,
+        options: OpenOptions,
+        decoding: Decoding,
+        cx: &mut Context<Self>,
+    ) {
+        match gpui_video::Player::open_with(source, options.start, None, decoding) {
+            Ok(mut player) => {
+                player.set_volume(u32::from(self.state.volume));
+                player.set_muted(self.state.muted);
+                apply_speed(&mut player, self.state.speed * self.nudge);
+                if options.play_when_open {
+                    player.play();
+                }
+                if let Some(start) = options.start {
+                    self.state.position = start;
+                }
+                self.options = Some(options);
+                self.tracks_read = None;
+                self.video = Some(cx.new(|_| VideoView::new(player)));
+            }
+            Err(e) => {
+                self.options = Some(options);
+                self.fail(id, &e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn fail(&mut self, id: OpenId, why: &str) {
+        let title = self.options.as_ref().map_or("this", |o| o.title.as_str());
+        let while_opening = self.state.opening;
+        self.state.opening = false;
+        self.state.error = Some(PlayerFailure {
+            message: UserMessage::just(format!("Couldn't play {title}: {why}")),
+            kind: FailureKind::Open,
+            page: None,
+            while_opening,
+        });
+        self.events.push(PlayerEvent::Failed {
+            id,
+            kind: FailureKind::Open,
+            while_opening,
+        });
+    }
+
+    /// Runs `f` on gpui-video's player, if one is open, and redraws.
+    fn with_player<R>(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut gpui_video::Player) -> R) -> Option<R> {
+        let video = self.video.clone()?;
+        Some(video.update(cx, |video, cx| {
+            cx.notify();
+            f(video.player_mut())
+        }))
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.events.push(PlayerEvent::Changed);
+        cx.notify();
+    }
+
+    /// Plays.
+    pub(crate) fn play(&mut self, cx: &mut Context<Self>) {
+        self.with_player(cx, gpui_video::Player::play);
+        self.state.paused = false;
+        self.changed(cx);
+    }
+
+    /// Pauses.
+    pub(crate) fn pause(&mut self, cx: &mut Context<Self>) {
+        self.with_player(cx, gpui_video::Player::pause);
+        self.state.paused = true;
+        self.changed(cx);
+    }
+
+    /// Seeks, clamped to the media. (Keyframe-only seeks need gpui-video G5; until then every seek is exact.)
+    pub(crate) fn seek(&mut self, to: Duration, _mode: SeekMode, cx: &mut Context<Self>) {
+        let to = self.state.duration.map_or(to, |d| to.min(d));
+        self.with_player(cx, |p| p.seek(to));
+        self.state.position = to;
+        self.reported = to;
+        self.changed(cx);
+    }
+
+    /// Sets the speed.
+    pub(crate) fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) -> Result<(), PlayerError> {
+        if !(SPEED_RANGE.0..=SPEED_RANGE.1).contains(&speed) {
+            return Err(PlayerError::OutOfRange);
+        }
+        self.state.speed = speed;
+        let rate = speed * self.nudge;
+        self.with_player(cx, |p| apply_speed(p, rate));
+        self.changed(cx);
+        Ok(())
+    }
+
+    /// Plays at speed × `factor` for sync, without changing the speed shown.
+    pub(crate) fn set_rate_nudge(&mut self, factor: f64, cx: &mut Context<Self>) {
+        self.nudge = if factor.is_finite() {
+            factor.clamp(0.9, 1.1)
+        } else {
+            1.0
+        };
+        let rate = self.state.speed * self.nudge;
+        self.with_player(cx, |p| apply_speed(p, rate));
+    }
+
+    /// Sets the volume.
+    pub(crate) fn set_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
+        let volume = volume.min(VOLUME_MAX);
+        self.state.volume = volume;
+        self.with_player(cx, |p| p.set_volume(u32::from(volume)));
+        self.changed(cx);
+    }
+
+    /// Mutes or not.
+    pub(crate) fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.state.muted = muted;
+        self.with_player(cx, |p| p.set_muted(muted));
+        self.changed(cx);
+    }
+
+    /// Plays the audio track `id`.
+    pub(crate) fn select_audio(&mut self, id: u32, cx: &mut Context<Self>) -> Result<(), PlayerError> {
+        self.with_player(cx, |p| p.select_audio_track(id))
+            .ok_or(PlayerError::NothingOpen)?
+            .map_err(|_| PlayerError::NoSuchTrack(id))?;
+        self.tracks_read = None;
+        self.changed(cx);
+        Ok(())
+    }
+
+    /// Shows the subtitle track `id`, or none.
+    pub(crate) fn select_subtitle(&mut self, id: Option<u32>, cx: &mut Context<Self>) -> Result<(), PlayerError> {
+        self.with_player(cx, |p| p.select_subtitle_track(id))
+            .ok_or(PlayerError::NothingOpen)?
+            .map_err(|_| PlayerError::NoSuchTrack(id.unwrap_or_default()))?;
+        self.tracks_read = None;
+        self.changed(cx);
+        Ok(())
+    }
+
+    /// Loads subtitles from `path` and shows them.
+    pub(crate) fn add_subtitle(&mut self, path: &Path, cx: &mut Context<Self>) -> Result<u32, PlayerError> {
+        let id = self
+            .with_player(cx, |p| p.add_subtitle(path))
+            .ok_or(PlayerError::NothingOpen)?
+            .map_err(|e| PlayerError::File(UserMessage::just(e.to_string())))?;
+        self.tracks_read = None;
+        self.changed(cx);
+        Ok(id)
+    }
+
+    /// Forces an aspect ratio.
+    pub(crate) fn set_aspect(&mut self, shape: Option<Shape>, cx: &mut Context<Self>) {
+        self.state.aspect = shape;
+        if let Some(video) = self.video.clone() {
+            video.update(cx, |v, cx| {
+                v.set_aspect(shape.map(Shape::ratio));
+                cx.notify();
+            });
+        }
+        self.changed(cx);
+    }
+
+    /// Crops to a shape.
+    pub(crate) fn set_crop(&mut self, shape: Option<Shape>, cx: &mut Context<Self>) {
+        self.state.crop = shape;
+        if let Some(video) = self.video.clone() {
+            video.update(cx, |v, cx| {
+                v.set_crop(shape.map(Shape::ratio));
+                cx.notify();
+            });
+        }
+        self.changed(cx);
+    }
+
+    /// Fills the frame (drawn once gpui-video G6 lands; kept in the state until then).
+    pub(crate) fn set_fill(&mut self, fill: bool, cx: &mut Context<Self>) {
+        self.state.fill = fill;
+        self.changed(cx);
+    }
+
+    /// Skips by `seconds`: a clamped seek on a file. Live skips need gpui-video's cache (G2): nothing until then.
+    pub(crate) fn skip(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        if self.state.live.is_some() || !seconds.is_finite() {
+            return;
+        }
+        let to = (self.state.position.as_secs_f64() + seconds).max(0.0);
+        self.seek(Duration::try_from_secs_f64(to).unwrap_or_default(), SeekMode::Exact, cx);
+    }
+
+    /// Shows or hides the player.
+    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.state.mode = if shown { PlayerMode::Full } else { PlayerMode::Hidden };
+        self.changed(cx);
+    }
+
+    /// Where an open stream comes from.
+    pub(crate) fn stream_source(&self) -> Option<StreamSource> {
+        self.state.open?;
+        let (url, live) = self.url.clone()?;
+        Some(StreamSource {
+            video: url,
+            audio: None,
+            referrer: None,
+            user_agent: None,
+            live,
+        })
+    }
+
+    /// Asks the window how to decode, once; a waiting open goes ahead when it answers.
+    fn ask_decoding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.decoding, DecodingChoice::Unknown) {
+            return;
+        }
+        let prepared = self.prepared.take();
+        let choice = gpui_video::element::decoding_for(window, cx);
+        self.decoding = DecodingChoice::Asking(cx.spawn(async move |this, cx| {
+            if let Some(prepared) = prepared {
+                prepared.await;
+            }
+            let decoding = choice.await;
+            // The player may be gone by now (quit); then nothing waits.
+            let _ = this.update(cx, |core, cx| {
+                log::info!("player: decoding {decoding:?}");
+                core.decoding = DecodingChoice::Known(decoding);
+                if let Some(Queued { id, source, options }) = core.queued.take()
+                    && id == core.last
+                {
+                    core.start(id, &source, options, decoding, cx);
+                }
+                core.send_later(cx);
+            });
+        }));
+    }
+
+    /// Brings the state in step with gpui-video's player, every frame the player draws (gpui-video moves on only when
+    /// polled, which drawing does: a player that isn't drawn, hidden or mini, is polled by player slice 10).
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let (Some(video), Some(id)) = (self.video.clone(), self.state.open) else {
+            return;
+        };
+        let before = self.state.clone();
+        let read_tracks = self.tracks_read.is_none_or(|at| at.elapsed() >= TRACKS_EVERY);
+        let (state, position, duration, size, path, tracks) = {
+            let view = video.read(cx);
+            let p = view.player();
+            let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p)));
+            (
+                p.state(),
+                p.position(),
+                p.duration(),
+                p.dimensions(),
+                p.decode_path(),
+                tracks,
+            )
+        };
+        if read_tracks {
+            self.tracks_read = Some(Instant::now());
+        }
+        match &state {
+            State::Opening => {}
+            State::Failed(why) => {
+                if self.state.error.is_none() {
+                    self.fail(id, why);
+                }
+            }
+            State::Paused | State::Playing | State::Buffering | State::Ended => {
+                if self.state.opening {
+                    self.state.opening = false;
+                    self.state.pending = None;
+                    self.state.media = self.options.as_ref().map(|o| MediaInfo {
+                        identity: o.identity.clone(),
+                        title: o.title.clone(),
+                        record_as: o.record_as,
+                    });
+                    self.events.push(PlayerEvent::Opened { id });
+                    self.tracks_read = None;
+                }
+            }
+        }
+        self.state.paused = !matches!(state, State::Playing | State::Buffering);
+        self.state.buffering = state == State::Buffering;
+        self.state.position = position;
+        self.state.duration = duration;
+        self.state.video_size = size;
+        self.state.decode_path = path.map(|p| match p.path {
+            DecodePath::Hardware { backend } => format!("hardware: {backend}"),
+            DecodePath::Software => "software".to_owned(),
+        });
+        if let Some((audio, subtitles)) = tracks {
+            self.state.audio_tracks = audio;
+            self.state.subtitle_tracks = subtitles;
+        }
+        if state == State::Ended && !self.ended {
+            self.ended = true;
+            self.events.push(PlayerEvent::Ended { id });
+        }
+        // The position counts as a change only every tenth of a second of video.
+        let step = Duration::from_secs(1) / POSITION_STEPS;
+        let moved = position.abs_diff(self.reported) >= step;
+        let mut without_position = self.state.clone();
+        without_position.position = before.position;
+        if moved || without_position != before {
+            self.reported = position;
+            self.events.push(PlayerEvent::Changed);
+        }
+    }
+
+    /// Sends the queued events once the current update is over.
+    pub(crate) fn send_later(&mut self, cx: &mut Context<Self>) {
+        if self.events.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.events);
+        let listeners = self.listeners.clone();
+        cx.defer(move |cx| emit(&listeners, events, cx));
+    }
+}
+
+/// A speed the player takes, clamped to gpui-video's range (a nudged speed can pass it by a little).
+fn apply_speed(player: &mut gpui_video::Player, rate: f64) {
+    #[allow(clippy::cast_possible_truncation, reason = "a speed between 0.25 and 4 fits an f32")]
+    let rate = rate.clamp(SPEED_RANGE.0, SPEED_RANGE.1) as f32;
+    // In range by the clamp above; a NaN was refused before it got here.
+    if let Err(e) = player.set_speed(rate) {
+        log::warn!("player: speed {rate}: {e}");
+    }
+}
+
+fn read_audio(p: &gpui_video::Player) -> Vec<Track> {
+    let selected = p.selected_audio_track();
+    // "Track N" counts from 1 in the list's order, as the C++ app's did (mpv's ids); the id stays gpui-video's.
+    (1..)
+        .zip(p.audio_tracks())
+        .map(|(n, t)| Track {
+            id: t.index,
+            label: track_label(n, t.language.as_deref(), t.title.as_deref()),
+            selected: selected == Some(t.index),
+            codec: t.codec.unwrap_or_default(),
+            stream_index: None,
+            file: None,
+        })
+        .collect()
+}
+
+fn read_subtitles(p: &gpui_video::Player) -> Vec<Track> {
+    let selected = p.selected_subtitle_track();
+    (1..)
+        .zip(p.subtitle_tracks())
+        .map(|(n, t)| Track {
+            id: t.id,
+            label: track_label(n, t.language.as_deref(), t.title.as_deref()),
+            selected: selected == Some(t.id),
+            codec: t.codec.unwrap_or_default(),
+            stream_index: None,
+            file: t.file,
+        })
+        .collect()
+}
+
+impl Render for PlayerCore {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ask_decoding(window, cx);
+        self.sync(cx);
+        self.send_later(cx);
+        match (self.state.mode, &self.video) {
+            // Nothing drawn, nothing to click: the stage shows through.
+            (PlayerMode::Hidden, _) => div(),
+            (_, video) => div().size_full().bg(gpui::black()).children(video.clone()),
+        }
+    }
+}

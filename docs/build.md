@@ -6,14 +6,19 @@ it on the first build.
 ## What you need
 
 - **Rust** through [rustup](https://rustup.rs).
-- **macOS:** the Command Line Tools (`xcode-select --install`). Xcode isn't needed: GPUI's shaders are compiled when
-  the app starts, once.
+- **The player's libraries:** FFmpeg (7 or newer) to decode, libass (0.17 or newer) for subtitles, and `pkg-config` to
+  find them; hardware decoding (VideoToolbox, VA-API, NVDEC) is loaded at run time, nothing to install.
+- **macOS:** the Command Line Tools (`xcode-select --install`), then `brew install ffmpeg libass pkgconf`. Xcode
+  isn't needed: GPUI's shaders are compiled when the app starts, once.
 - **Linux:** a C compiler, `pkg-config`, Fontconfig, the Wayland and X11 libraries and the Vulkan loader, plus your
-  GPU's Vulkan driver. On Debian and Ubuntu:
+  GPU's Vulkan driver; FFmpeg's and libass's development files, ALSA, and libclang (for FFmpeg's bindings). On Debian
+  and Ubuntu:
 
   ```sh
   sudo apt install build-essential pkg-config libfontconfig-dev \
-    libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1
+    libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 \
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+    libass-dev libasound2-dev libclang-dev
   ```
 
   Fedora and Arch: see [GPUI's Linux page](https://github.com/cinevale/gpui/blob/main/docs/src/platforms/linux.md).
@@ -47,7 +52,11 @@ request.
 cargo install --locked cargo-deny cargo-hack cargo-audit
 ```
 
-The end-to-end tests start the real app and drive it through its test hooks, so they need a display. On Linux without
+The end-to-end tests start the real app and drive it through its test hooks, so they need a display. The player's
+use the small clips in `crates/cv-app/tests/media`; one plays a 1080p reference clip with hardware decoding when
+`CINEVALE_MEDIA` points at gpui-video's reference media (its `scripts/fetch-media.sh`), and says it skipped otherwise
+(`CV_REQUIRE_MEDIA=1` makes that a failure). The 1,000-open test runs on purpose:
+`cargo test -p cv-app --features test-hooks --test hooks -- --ignored opens_and_stops`. On Linux without
 one, `check.sh` runs them under `xvfb-run` (Debian: `sudo apt install xvfb`).
 
 `scripts/fuzz.sh [SECONDS] [TARGET...]` runs the fuzz targets in `fuzz/` (default: 10 minutes each) on the stable

@@ -1,0 +1,278 @@
+//! Cinevale's player (`communications/plans/app/player/PLAN.md`): the one video player in the window, behind the
+//! [`PlayerApi`] every feature uses. Always built, and started before every feature, which find it as the
+//! `dyn PlayerApi` service.
+//!
+//! [`PlayerCore`] (in `core`) is the player; [`PlayerHandle`] is how features call it; [`PlayerFeature`] plugs it
+//! into the app (its overlay over the stage, its test-hook commands).
+
+#![forbid(unsafe_code)]
+
+mod core;
+
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use cv_app_api::player::{
+    MediaIdentity, OpenError, OpenId, OpenOptions, PlayerApi, PlayerError, PlayerFailure, PlayerListener, PlayerState,
+    SeekMode, Shape, SidePlayer, Source, StreamSource,
+};
+use cv_app_api::{Feature, InitContext, InitError, UiContributions};
+use cv_core::error::UserMessage;
+use gpui::{AnyView, App, AppContext as _, Context, Entity, Subscription};
+
+pub use crate::core::PlayerCore;
+use crate::core::emit;
+
+/// How features call the player. Main thread only; cheap to clone through `Rc`.
+pub struct PlayerHandle {
+    core: Entity<PlayerCore>,
+    next_listener: Cell<u64>,
+}
+
+impl PlayerHandle {
+    /// A new player, with nothing open.
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            core: cx.new(PlayerCore::new),
+            next_listener: Cell::new(0),
+        }
+    }
+
+    /// The player's view (the overlay over the stage, or a side player's picture).
+    #[must_use]
+    pub fn view(&self) -> AnyView {
+        self.core.clone().into()
+    }
+
+    /// Runs `f` on the core, then sends the events it queued, outside the update.
+    fn run<R>(&self, cx: &mut App, f: impl FnOnce(&mut PlayerCore, &mut Context<PlayerCore>) -> R) -> R {
+        let (result, events, listeners) = self.core.update(cx, |core, cx| {
+            let result = f(core, cx);
+            (result, std::mem::take(&mut core.events), core.listeners.clone())
+        });
+        emit(&listeners, events, cx);
+        result
+    }
+}
+
+impl PlayerApi for PlayerHandle {
+    fn open(&self, source: Source, options: OpenOptions, cx: &mut App) -> Result<OpenId, OpenError> {
+        self.run(cx, |core, cx| core.open(&source, options, cx))
+    }
+
+    fn reserve(&self, identity: MediaIdentity, _title: &str, cx: &mut App) -> OpenId {
+        self.run(cx, |core, cx| core.reserve(identity, cx))
+    }
+
+    fn open_reserved(&self, id: OpenId, source: Source, options: OpenOptions, cx: &mut App) -> Result<(), OpenError> {
+        self.run(cx, |core, cx| core.open_reserved(id, &source, options, cx))
+    }
+
+    fn fail_reserved(&self, id: OpenId, failure: PlayerFailure, cx: &mut App) -> Result<(), OpenError> {
+        self.run(cx, |core, cx| core.fail_reserved(id, failure, cx))
+    }
+
+    fn replace_source(&self, id: OpenId, source: Source, cx: &mut App) -> Result<(), OpenError> {
+        self.run(cx, |core, cx| core.replace_source(id, &source, cx))
+    }
+
+    fn stop(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::close);
+    }
+
+    fn source_gone(&self, id: OpenId, message: UserMessage, cx: &mut App) {
+        self.run(cx, |core, cx| core.source_gone(id, message, cx));
+    }
+
+    fn play(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::play);
+    }
+
+    fn pause(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::pause);
+    }
+
+    fn seek(&self, to: Duration, mode: SeekMode, cx: &mut App) {
+        self.run(cx, |core, cx| core.seek(to, mode, cx));
+    }
+
+    fn set_speed(&self, speed: f64, cx: &mut App) -> Result<(), PlayerError> {
+        self.run(cx, |core, cx| core.set_speed(speed, cx))
+    }
+
+    fn set_rate_nudge(&self, factor: f64, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_rate_nudge(factor, cx));
+    }
+
+    fn set_volume(&self, volume: u8, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_volume(volume, cx));
+    }
+
+    fn set_muted(&self, muted: bool, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_muted(muted, cx));
+    }
+
+    fn select_audio(&self, id: u32, cx: &mut App) -> Result<(), PlayerError> {
+        self.run(cx, |core, cx| core.select_audio(id, cx))
+    }
+
+    fn select_subtitle(&self, id: Option<u32>, cx: &mut App) -> Result<(), PlayerError> {
+        self.run(cx, |core, cx| core.select_subtitle(id, cx))
+    }
+
+    fn add_subtitle(&self, path: &Path, cx: &mut App) -> Result<u32, PlayerError> {
+        self.run(cx, |core, cx| core.add_subtitle(path, cx))
+    }
+
+    fn set_aspect(&self, shape: Option<Shape>, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_aspect(shape, cx));
+    }
+
+    fn set_crop(&self, shape: Option<Shape>, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_crop(shape, cx));
+    }
+
+    fn set_fill(&self, fill: bool, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_fill(fill, cx));
+    }
+
+    fn skip(&self, seconds: f64, cx: &mut App) {
+        self.run(cx, |core, cx| core.skip(seconds, cx));
+    }
+
+    /// Needs gpui-video's live cache (G2): nothing until then.
+    fn go_live(&self, _cx: &mut App) {}
+
+    /// Recording arrives with player slice 8.
+    fn start_recording(&self, _cx: &mut App) -> Result<(), UserMessage> {
+        Err(UserMessage::just("Recording isn't in this version of the player yet."))
+    }
+
+    fn stop_recording(&self, _cx: &mut App) {}
+
+    fn state(&self, cx: &App) -> PlayerState {
+        self.core.read(cx).state()
+    }
+
+    fn subscribe(&self, cx: &mut App, f: PlayerListener) -> Subscription {
+        let key = self.next_listener.get();
+        self.next_listener.set(key + 1);
+        let listeners = self.core.read(cx).listeners.clone();
+        listeners.borrow_mut().push((key, Rc::new(RefCell::new(f))));
+        let weak = Rc::downgrade(&listeners);
+        Subscription::new(move || {
+            if let Some(listeners) = weak.upgrade() {
+                listeners.borrow_mut().retain(|(k, _)| *k != key);
+            }
+        })
+    }
+
+    fn stream_source(&self, cx: &App) -> Option<StreamSource> {
+        self.core.read(cx).stream_source()
+    }
+
+    fn set_shown(&self, shown: bool, cx: &mut App) {
+        self.run(cx, |core, cx| core.set_shown(shown, cx));
+    }
+
+    /// The bar arrives with player slice 4; until then nothing hides.
+    fn chrome_visible(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn side_player(&self, cx: &mut App) -> Rc<dyn SidePlayer> {
+        Rc::new(PlayerHandle::new(cx))
+    }
+}
+
+/// A side player (backdrop trailers) is a second, separate player: never the app's, never a service, so no room or
+/// other feature hears of it.
+impl SidePlayer for PlayerHandle {
+    fn open(&self, source: Source, options: OpenOptions, cx: &mut App) -> Result<OpenId, OpenError> {
+        PlayerApi::open(self, source, options, cx)
+    }
+    fn play(&self, cx: &mut App) {
+        PlayerApi::play(self, cx);
+    }
+    fn pause(&self, cx: &mut App) {
+        PlayerApi::pause(self, cx);
+    }
+    fn seek(&self, to: Duration, mode: SeekMode, cx: &mut App) {
+        PlayerApi::seek(self, to, mode, cx);
+    }
+    fn set_volume(&self, volume: u8, cx: &mut App) {
+        PlayerApi::set_volume(self, volume, cx);
+    }
+    fn set_muted(&self, muted: bool, cx: &mut App) {
+        PlayerApi::set_muted(self, muted, cx);
+    }
+    fn set_fill(&self, fill: bool, cx: &mut App) {
+        PlayerApi::set_fill(self, fill, cx);
+    }
+    fn state(&self, cx: &App) -> PlayerState {
+        PlayerApi::state(self, cx)
+    }
+    fn view(&self) -> AnyView {
+        PlayerHandle::view(self)
+    }
+}
+
+/// The player as a built-in feature: the `dyn PlayerApi` service, its overlay over the stage, its hook commands.
+#[derive(Default)]
+pub struct PlayerFeature {
+    handle: RefCell<Option<Rc<PlayerHandle>>>,
+}
+
+impl Feature for PlayerFeature {
+    fn id(&self) -> &'static str {
+        "player"
+    }
+
+    fn init(&self, ctx: &mut InitContext<'_>, cx: &mut App) -> Result<(), InitError> {
+        let handle = Rc::new(PlayerHandle::new(cx));
+        ctx.services
+            .provide::<dyn PlayerApi>(handle.clone())
+            .map_err(|e| InitError(e.to_string().into()))?;
+        *self.handle.borrow_mut() = Some(handle);
+        Ok(())
+    }
+
+    fn ui(&self, _services: &cv_app_api::Services) -> UiContributions {
+        let Some(handle) = self.handle.borrow().clone() else {
+            return UiContributions::default();
+        };
+        UiContributions {
+            overlays: vec![Rc::new(move |_, _| handle.view())],
+            ..UiContributions::default()
+        }
+    }
+
+    /// Ends what plays: its decoder threads stop and are joined (gpui-video's drop, under 2 s even mid-playback).
+    fn shutdown(&self, cx: &mut App) {
+        if let Some(handle) = self.handle.borrow().clone() {
+            handle.stop(cx);
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn hook_state(&self, cx: &App) -> Option<cv_app_api::serde_json::Value> {
+        let handle = self.handle.borrow().clone()?;
+        Some(hooks::state(&PlayerApi::state(&*handle, cx)))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn hook_command(
+        &self,
+        name: &str,
+        args: &[String],
+        cx: &mut App,
+    ) -> Option<Result<cv_app_api::serde_json::Value, String>> {
+        let handle = self.handle.borrow().clone()?;
+        hooks::command(&*handle, name, args, cx)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+mod hooks;
