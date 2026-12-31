@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use cv_app_api::{Db, Feature, InitContext, Migration, Services, UiContributions, order};
+use cv_app_api::{Db, Feature, InitContext, Migration, Net, Services, UiContributions, order};
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
 use gpui::{App, SharedString};
@@ -43,12 +43,18 @@ pub fn migrations(features: &[Rc<dyn Feature>]) -> Vec<Migration> {
 
 /// Starts `features` in order. A feature that can't start is left out (and so are those that imply it), and why is
 /// reported; the rest carry on.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is one piece of InitContext, passed straight through"
+)]
 pub fn start(
     features: &[Rc<dyn Feature>],
     home: &AppHome,
     settings: &mut Settings,
     secrets: &mut Secrets,
     db: Option<&Db>,
+    net: Option<&Net>,
+    runtime: &tokio::runtime::Handle,
     cx: &mut App,
 ) -> Started {
     let mut services = Services::new();
@@ -59,6 +65,8 @@ pub fn start(
             secrets,
             services: &mut services,
             db,
+            net,
+            runtime,
         };
         feature.init(&mut ctx, cx).map_err(|e| e.to_string())
     });

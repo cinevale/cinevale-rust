@@ -15,7 +15,7 @@ mod shell;
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use cv_app_api::{Db, Feature, Services};
+use cv_app_api::{Db, Feature, Net, Services};
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
 use gpui::{
@@ -38,7 +38,11 @@ struct AppState {
     features: Vec<Rc<dyn Feature>>,
     /// Their services, alive for the whole run.
     _services: Services,
-    /// The database, closed after the features stop.
+    /// The async runtime: shut down (bounded) after the features stop, before the database closes.
+    runtime: Option<tokio::runtime::Runtime>,
+    /// The HTTP client, on that runtime.
+    _net: Option<Net>,
+    /// The database, closed after the features and the runtime stop.
     db: Option<Db>,
 }
 
@@ -53,6 +57,8 @@ struct Boot {
     built: Vec<Rc<dyn Feature>>,
     /// The database, if it opened.
     db: Option<Db>,
+    /// The async runtime (network, and later torrents and rooms).
+    runtime: tokio::runtime::Runtime,
     listener: Option<instance::Listener>,
     problems: Vec<SharedString>,
     /// `--settings`: open Settings at start (for screenshots, until the test hooks can).
@@ -85,6 +91,17 @@ fn main() -> ExitCode {
 
     let settings = Settings::load(&home);
     let secrets = Secrets::load(&home);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .thread_name("cinevale-async")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Cinevale can't start: no async runtime ({e}).");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut problems: Vec<SharedString> = Vec::new();
     if let Some(why) = settings.read_only() {
         log::warn!("settings: {why}");
@@ -112,6 +129,7 @@ fn main() -> ExitCode {
         settings,
         secrets,
         built,
+        runtime,
         db,
         listener,
         problems,
@@ -129,6 +147,7 @@ fn run_app(boot: Boot, cx: &mut App) {
         mut settings,
         mut secrets,
         built,
+        runtime,
         db,
         listener,
         mut problems,
@@ -142,7 +161,24 @@ fn run_app(boot: Boot, cx: &mut App) {
     shell::bind_keys(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
 
-    let started = features::start(&built, &home, &mut settings, &mut secrets, db.as_ref(), cx);
+    let net = match Net::new(runtime.handle().clone()) {
+        Ok(net) => Some(net),
+        Err(e) => {
+            log::warn!("{e}");
+            problems.push(e.to_string().into());
+            None
+        }
+    };
+    let started = features::start(
+        &built,
+        &home,
+        &mut settings,
+        &mut secrets,
+        db.as_ref(),
+        net.as_ref(),
+        runtime.handle(),
+        cx,
+    );
     problems.extend(started.problems);
     let ui = started.ui;
     let home_text: SharedString = home.root().display().to_string().into();
@@ -198,7 +234,24 @@ fn run_app(boot: Boot, cx: &mut App) {
         }
     });
 
-    let subscriptions = vec![
+    let subscriptions = quit_hooks(cx);
+    cx.set_global(AppState {
+        _startup: startup,
+        _subscriptions: subscriptions,
+        _instance: listener,
+        features: started.features,
+        _services: started.services,
+        runtime: Some(runtime),
+        _net: net,
+        db,
+    });
+    cx.activate(true);
+}
+
+/// Quitting: when the last window closes, and the quit order (the features in reverse start order, the runtime, the
+/// database, then the app's tasks, the single-copy listener and the log).
+fn quit_hooks(cx: &mut App) -> Vec<Subscription> {
+    vec![
         // Closing the last window quits (until a feature, like the tray, keeps the app running).
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -206,11 +259,16 @@ fn run_app(boot: Boot, cx: &mut App) {
             }
         }),
         cx.on_app_quit(|cx| {
-            // The quit order: the features in reverse start order, then the app's tasks and the single-copy
-            // listener, then the log.
+            // The quit order: the features in reverse start order, the runtime, the database, then the app's
+            // tasks and the single-copy listener, then the log.
             if cx.has_global::<AppState>() {
                 let state = cx.remove_global::<AppState>();
                 features::shut_down(&state.features, cx);
+                let mut state = state;
+                if let Some(rt) = state.runtime.take() {
+                    // Network requests in flight are abandoned; nothing waits on them any more.
+                    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+                }
                 if let Some(db) = &state.db
                     && !db.close()
                 {
@@ -222,14 +280,5 @@ fn run_app(boot: Boot, cx: &mut App) {
             logging::shutdown();
             async {}
         }),
-    ];
-    cx.set_global(AppState {
-        _startup: startup,
-        _subscriptions: subscriptions,
-        _instance: listener,
-        features: started.features,
-        _services: started.services,
-        db,
-    });
-    cx.activate(true);
+    ]
 }

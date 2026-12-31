@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
+pub use cv_net::Net;
 use gpui::{App, SharedString};
 
 pub use cv_db::{Db, DbError, Migration};
@@ -34,6 +35,11 @@ pub struct InitContext<'a> {
     /// The database, with every built feature's migrations applied; `None` when it couldn't be opened (a feature
     /// that needs it fails its `init` saying so).
     pub db: Option<&'a Db>,
+    /// HTTP with the app's limits and rules; `None` when TLS couldn't be set up (a feature that needs it fails its
+    /// `init` saying so).
+    pub net: Option<&'a Net>,
+    /// The app's async runtime, for a feature's own async work (owned tasks, stopped at its shutdown).
+    pub runtime: &'a tokio::runtime::Handle,
 }
 
 /// Why a feature couldn't start. The app carries on without it and says why in Settings.

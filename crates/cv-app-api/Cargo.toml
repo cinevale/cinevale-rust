@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 cv-core = { path = "../cv-core" }
 cv-db = { path = "../cv-db" }
+cv-net = { path = "../cv-net" }
+tokio.workspace = true
 cv-ui = { path = "../cv-ui" }
 gpui.workspace = true
 thiserror.workspace = true

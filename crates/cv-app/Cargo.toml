@@ -16,6 +16,7 @@ path = "src/main.rs"
 cv-app-api = { path = "../cv-app-api" }
 cv-core = { path = "../cv-core" }
 cv-db = { path = "../cv-db" }
+tokio.workspace = true
 cv-ui = { path = "../cv-ui" }
 # The log facade (the app's file logger is in src/logging.rs). Already in the tree through GPUI; MIT/Apache-2.0.
 log.workspace = true

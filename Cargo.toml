@@ -37,6 +37,14 @@ async-channel = "2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 # Waiting on a future in tests and at start-up. Already in the tree through GPUI; Apache-2.0/MIT.
 futures-lite = "2"
+# HTTP (cv-net): reqwest on rustls with aws-lc crypto (rustls's default; post-quantum key exchange) and the system's
+# trust store (rustls-platform-verifier). **C code**: aws-lc (Apache-2.0/ISC and others, GPL-compatible). Not ring:
+# rustls deprecated its ring provider (no post-quantum key exchange), and librqbit (torrents) uses aws-lc already.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# The async runtime the network (and later torrents and rooms) runs on, owned by the app. MIT.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+# Web addresses (cv-net checks hosts). Already in the tree through reqwest; MIT/Apache-2.0.
+url = "2"
 
 # Tests only.
 tempfile = "3"

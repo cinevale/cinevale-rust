@@ -1,0 +1,21 @@
+[package]
+name = "cv-net"
+description = "Cinevale's HTTP: replies capped as they arrive, checked redirects, public hosts only for unprompted requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cv-core = { path = "../cv-core" }
+reqwest.workspace = true
+tokio.workspace = true
+url.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true
