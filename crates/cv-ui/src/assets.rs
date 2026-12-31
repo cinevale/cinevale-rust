@@ -98,12 +98,19 @@ icons! {
     X => "x",
 }
 
-/// The app's assets for GPUI (`Application::with_assets`): the icons, by [`Icon::path`].
+/// Where GPUI loads Cinevale's mark from (a circle running on into an alpha, drawn in the text colour).
+pub const LOGO_PATH: &str = "images/logo.svg";
+const LOGO: &[u8] = include_bytes!("../assets/images/logo.svg");
+
+/// The app's assets for GPUI (`Application::with_assets`): the icons, by [`Icon::path`], and the logo.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == LOGO_PATH {
+            return Ok(Some(Cow::Borrowed(LOGO)));
+        }
         Ok(Icon::ALL
             .iter()
             .find(|i| i.path() == path)
@@ -114,6 +121,7 @@ impl AssetSource for Assets {
         Ok(Icon::ALL
             .iter()
             .map(|i| i.path())
+            .chain([LOGO_PATH])
             .filter(|p| p.starts_with(path))
             .map(SharedString::from)
             .collect())
@@ -133,6 +141,12 @@ mod tests {
             // currentColor lets GPUI tint the icon with the text colour.
             assert!(text.contains("currentColor"), "{icon:?}");
         }
+    }
+
+    #[test]
+    fn the_logo_loads_and_takes_the_text_colour() {
+        let bytes = Assets.load(LOGO_PATH).unwrap().unwrap();
+        assert!(std::str::from_utf8(&bytes).unwrap().contains("currentColor"));
     }
 
     #[test]

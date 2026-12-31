@@ -13,7 +13,12 @@ name = "cinevale"
 path = "src/main.rs"
 
 [dependencies]
+cv-core = { path = "../cv-core" }
 cv-ui = { path = "../cv-ui" }
+# The log facade (the app's file logger is in src/logging.rs). Already in the tree through GPUI; MIT/Apache-2.0.
+log.workspace = true
+# Requests from later starts to the UI. Already in the tree through GPUI; MIT/Apache-2.0.
+async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 
@@ -28,6 +33,9 @@ gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 
 # Build features (AGENTS.md section 3): none yet. `cargo build` is the base player; each feature added later is an
 # optional dependency here, named as in communications/plans/app/README.md.
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
 default = []
 
