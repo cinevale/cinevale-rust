@@ -11,6 +11,7 @@ mod bar;
 mod core;
 mod dialogs;
 pub mod extras;
+pub mod info;
 mod lists;
 pub mod menus;
 mod panel;

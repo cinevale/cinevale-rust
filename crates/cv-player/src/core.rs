@@ -1584,6 +1584,24 @@ impl PlayerCore {
         cx.notify();
     }
 
+    /// Window ▸ Media Information… (⌘I, with something open) or Help ▸ Keyboard Shortcuts.
+    pub(crate) fn show_info(&mut self, kind: dialogs::InfoKind, cx: &mut Context<Self>) {
+        if kind == dialogs::InfoKind::Media && self.state.media.is_none() {
+            return;
+        }
+        self.dialogs.info_kind = kind;
+        self.dialogs.info.open();
+        cx.notify();
+    }
+
+    /// The user closed the info dialog.
+    pub(crate) fn dismiss_info(&mut self, cx: &mut Context<Self>) {
+        if self.dialogs.info.dismiss_by_user().is_some() {
+            self.wants_focus = true;
+            cx.notify();
+        }
+    }
+
     /// The user closed Jump to Time.
     pub(crate) fn dismiss_jump(&mut self, cx: &mut Context<Self>) {
         if self.dialogs.jump.dismiss_by_user().is_some() {
@@ -2363,6 +2381,15 @@ impl PlayerCore {
                 window,
                 cx,
             ))
+        } else if self.dialogs.info.is_open() {
+            let (title, rows) = match self.dialogs.info_kind {
+                dialogs::InfoKind::Media => (
+                    "Media information",
+                    crate::info::media_rows(&self.state, self.source.as_ref(), self.chapters.len()),
+                ),
+                dialogs::InfoKind::Shortcuts => ("Keyboard shortcuts", crate::info::shortcut_rows()),
+            };
+            Some(dialogs::info_dialog(title, rows, window, cx))
         } else if self.dialogs.jump.is_open() {
             if std::mem::take(&mut self.dialogs.focus_jump) {
                 let field = self.dialogs.jump_field.read(cx).focus_handle(cx);
@@ -2469,6 +2496,8 @@ impl PlayerCore {
             self.dismiss_error(cx);
         } else if self.dialogs.jump.is_open() {
             self.dismiss_jump(cx);
+        } else if self.dialogs.info.is_open() {
+            self.dismiss_info(cx);
         } else if self.dialogs.open.is_open() {
             self.dismiss_open_dialog(cx);
         } else if self.list.is_some() {

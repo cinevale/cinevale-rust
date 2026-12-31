@@ -86,7 +86,11 @@ actions!(
         /// Video ▸ Snapshot.
         Snapshot,
         /// Video ▸ Fit to Screen.
-        FitToScreen
+        FitToScreen,
+        /// Window ▸ Media Information….
+        MediaInformation,
+        /// Help ▸ Keyboard Shortcuts.
+        KeyboardShortcuts
     ]
 );
 
@@ -411,7 +415,11 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::action("Show Shuffle & Repeat Buttons", ShowShuffleRepeat).checked(view.view.shuffle_repeat),
             MenuItem::action("Show Playlist", ShowPlaylist).checked(view.view.playlist),
         ]),
-        Menu::new("Window").items([MenuItem::action("Playlist…", ShowPlaylist).checked(view.view.playlist)]),
+        Menu::new("Window").items([
+            MenuItem::action("Media Information…", MediaInformation).disabled(!open),
+            MenuItem::action("Playlist…", ShowPlaylist).checked(view.view.playlist),
+        ]),
+        Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", KeyboardShortcuts)]),
         Menu::new("Audio").items([
             MenuItem::action("Increase Volume", Louder),
             MenuItem::action("Decrease Volume", Quieter),
@@ -448,6 +456,7 @@ fn bind_keys(cx: &mut App) {
                 KeyBinding::new(concat!($m, "-="), NormalSpeed, None),
                 KeyBinding::new(concat!($m, "-+"), Faster, None),
                 KeyBinding::new(concat!($m, "-j"), JumpToTime, None),
+                KeyBinding::new(concat!($m, "-i"), MediaInformation, None),
                 KeyBinding::new(concat!($alt_m, "-s"), Snapshot, None),
                 KeyBinding::new(concat!($m, "-0"), VideoSize { percent: 50 }, None),
                 KeyBinding::new(concat!($m, "-1"), VideoSize { percent: 100 }, None),
@@ -574,6 +583,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
     on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
     on!(Snapshot, |h, a, cx| h.with_core(cx, PlayerCore::snapshot));
+    on!(MediaInformation, |h, a, cx| h.with_core(cx, |core, cx| core
+        .show_info(crate::dialogs::InfoKind::Media, cx)));
+    on!(KeyboardShortcuts, |h, a, cx| h.with_core(cx, |core, cx| core
+        .show_info(crate::dialogs::InfoKind::Shortcuts, cx)));
     on!(SetAudioDevice, |h, a, cx| {
         let id = a.id.clone();
         h.with_core(cx, move |core, cx| core.set_audio_device(id, cx));
@@ -647,7 +660,16 @@ mod tests {
         let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
         assert_eq!(
             names,
-            ["File", "Playback", "View", "Window", "Audio", "Video", "Subtitles"]
+            [
+                "File",
+                "Playback",
+                "View",
+                "Window",
+                "Help",
+                "Audio",
+                "Video",
+                "Subtitles"
+            ]
         );
         let file = find(&menus, "File");
         assert!(!item(file, "Open File…").1);

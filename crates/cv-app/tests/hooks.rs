@@ -1931,3 +1931,32 @@ fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn media_information_and_keyboard_shortcuts_show_and_close() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    assert!(
+        client.call("menu", &["Window/Media Information…"]).unwrap().is_err(),
+        "nothing open"
+    );
+    client.ok("menu", &["Help/Keyboard Shortcuts"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "shortcuts");
+    client.ok("key", &["escape"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] != "shortcuts");
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("menu", &["Window/Media Information…"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "media-info");
+    assert!(on_screen(&mut client, "player-info-close"));
+    client.ok("click", &["player-info-close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"].is_null());
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

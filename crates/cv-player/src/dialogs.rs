@@ -16,6 +16,15 @@ use crate::core::PlayerCore;
 /// The Open dialog's first line, unless a room gives its own.
 pub const OPEN_HINT: &str = "A video from this computer, or a link to a video or stream.";
 
+/// Which panel of rows the info dialog shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoKind {
+    /// Window ▸ Media Information.
+    Media,
+    /// Help ▸ Keyboard Shortcuts.
+    Shortcuts,
+}
+
 /// The dialogs' state, owned by the core.
 pub struct Dialogs {
     /// The Open dialog.
@@ -38,6 +47,9 @@ pub struct Dialogs {
     pub jump: DialogState,
     pub jump_field: Entity<TextField>,
     pub focus_jump: bool,
+    /// Media Information or Keyboard Shortcuts, which shows.
+    pub info: DialogState,
+    pub info_kind: InfoKind,
     _link_events: Subscription,
     _jump_events: Subscription,
 }
@@ -71,6 +83,8 @@ impl Dialogs {
             jump: DialogState::default(),
             jump_field,
             focus_jump: false,
+            info: DialogState::default(),
+            info_kind: InfoKind::Media,
             _link_events: link_events,
             _jump_events: jump_events,
         }
@@ -83,6 +97,11 @@ impl Dialogs {
             Some("error")
         } else if self.jump.is_open() {
             Some("jump")
+        } else if self.info.is_open() {
+            Some(match self.info_kind {
+                InfoKind::Media => "media-info",
+                InfoKind::Shortcuts => "shortcuts",
+            })
         } else if self.open.is_open() {
             Some("open")
         } else {
@@ -196,6 +215,44 @@ pub fn open_dialog(
         card,
         cx,
     )
+}
+
+/// Media Information or Keyboard Shortcuts: `title`, then each row's name and value, and Close.
+pub fn info_dialog(
+    title: &'static str,
+    rows: Vec<crate::info::Row>,
+    window: &Window,
+    cx: &mut Context<PlayerCore>,
+) -> AnyElement {
+    let t = *Theme::get(cx);
+    let mut table = div().flex().flex_col().gap(px(6.));
+    for (name, value) in rows {
+        table = table.child(
+            div()
+                .flex()
+                .gap(px(12.))
+                .text_size(t.font_body)
+                .child(div().w(px(140.)).flex_none().text_color(t.text_secondary).child(name))
+                .child(div().flex_1().min_w_0().text_color(t.text_primary).child(value)),
+        );
+    }
+    let card = div()
+        .id("player-info")
+        .child(
+            div()
+                .text_size(t.font_title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_primary)
+                .child(title),
+        )
+        .child(table)
+        .child(
+            div().flex().justify_end().child(
+                button("player-info-close", "Close", None, ButtonKind::Primary, cx)
+                    .on_click(cx.listener(|core, _, _, cx| core.dismiss_info(cx))),
+            ),
+        );
+    frame("player-info-scrim", 520.0, window, PlayerCore::dismiss_info, card, cx)
 }
 
 /// Jump to Time: a time field and Go (VLC's ⌘J).
