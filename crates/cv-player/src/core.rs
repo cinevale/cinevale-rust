@@ -9,26 +9,27 @@
 //! calls the player back can't meet it mid-update.
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cv_app_api::StageCover;
 use cv_app_api::player::{
-    FailureKind, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent, PlayerFailure, PlayerListener,
-    PlayerMode, PlayerState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
+    FailureKind, LinkHandler, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent, PlayerFailure,
+    PlayerListener, PlayerMode, PlayerState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
 };
 use cv_core::error::UserMessage;
 use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, VOLUME_MAX, VOLUME_STEP};
-use cv_player_rules::{controls_hide, track_label};
+use cv_player_rules::{classify_link, controls_hide, track_label};
 
 use crate::bar::{self, Area};
+use crate::dialogs::{self, Dialogs, OPEN_HINT};
 use crate::lists::{self, BUTTONS, List, Pick};
 use cv_ui::Theme;
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Render, Styled, Task, Window, actions, div, linear_color_stop,
-    linear_gradient, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, Styled, Task, Window, actions, div,
+    linear_color_stop, linear_gradient, px,
 };
 use gpui_video::{DecodePath, Decoding, State, VideoView};
 
@@ -49,14 +50,15 @@ actions!(
         ToggleMute,
         /// Full screen or not.
         ToggleFullscreen,
-        /// Closes the list open over the bar (Esc), or lets Esc go on to the window.
+        /// Esc: closes the player's dialog or the list open over the bar, or lets Esc go on to the window.
         CloseList
     ]
 );
 
 /// The player's keys, the C++ app's (`PlayerView.qml:253-272`): they act while the player has the keyboard.
 pub fn bind_keys(cx: &mut App) {
-    let context = Some("Player");
+    // Not while a text field in the player has the keyboard (the Open dialog's link): typing "k" isn't play.
+    let context = Some("Player && !TextField");
     cx.bind_keys([
         KeyBinding::new("space", PlayPause, context),
         KeyBinding::new("k", PlayPause, context),
@@ -66,7 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", VolumeDown, context),
         KeyBinding::new("m", ToggleMute, context),
         KeyBinding::new("f", ToggleFullscreen, context),
-        KeyBinding::new("escape", CloseList, context),
+        KeyBinding::new("escape", CloseList, Some("Player")),
     ]);
 }
 
@@ -92,7 +94,7 @@ pub enum Control {
 }
 
 /// The controls' state, for the test hooks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools, reason = "independent flags")]
 pub struct Ui {
     /// The controls are showing.
@@ -103,6 +105,12 @@ pub struct Ui {
     pub remaining: bool,
     /// The list open over the bar.
     pub list: Option<List>,
+    /// The dialog showing: `open` or `error`.
+    pub dialog: Option<&'static str>,
+    /// Why the Open dialog's last try failed.
+    pub dialog_error: Option<String>,
+    /// The link field's text.
+    pub link: String,
 }
 
 /// How often the track lists are read again.
@@ -200,13 +208,20 @@ pub struct PlayerCore {
     subtitle_prompt: Option<Task<()>>,
     /// The subtitle track that couldn't be read, already told to the user (told once per track).
     subtitle_failed: Option<u32>,
+    /// The Open and error dialogs.
+    dialogs: Dialogs,
 }
 
 impl PlayerCore {
     /// A player with nothing open. Starts warming the hardware decoder at once.
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            state: PlayerState::default(),
+            // The base app's start page is the player (with nothing open, its Open dialog); the library, when
+            // built, hides it (player slice 10).
+            state: PlayerState {
+                mode: PlayerMode::Full,
+                ..PlayerState::default()
+            },
             video: None,
             options: None,
             url: None,
@@ -236,6 +251,7 @@ impl PlayerCore {
             list_areas: Default::default(),
             subtitle_prompt: None,
             subtitle_failed: None,
+            dialogs: Dialogs::new(cx),
         }
     }
 
@@ -293,6 +309,13 @@ impl PlayerCore {
     /// Starts an open: ends what was open, takes a new id, shows the player.
     fn begin(&mut self, identity: cv_app_api::player::MediaIdentity, cx: &mut Context<Self>) -> OpenId {
         self.close(cx);
+        // A new open clears the last failure and its dialog (not the user's dismissal: no `ErrorDismissed`), and
+        // the Open dialog's job is done; when this one ends the dialog offers itself again.
+        self.dialogs.error.owner_hidden();
+        self.dialogs.error_for = None;
+        self.dialogs.open.owner_hidden();
+        self.dialogs.offered = false;
+        self.dialogs.file_prompt = None;
         let id = self.fresh_id();
         self.state.opening = true;
         self.state.pending = Some(identity.clone());
@@ -348,6 +371,7 @@ impl PlayerCore {
         let (kind, while_opening) = (failure.kind, failure.while_opening);
         self.state.opening = false;
         self.state.error = Some(failure);
+        self.show_error(id);
         self.events.push(PlayerEvent::Failed {
             id,
             kind,
@@ -392,6 +416,7 @@ impl PlayerCore {
             page: None,
             while_opening: false,
         });
+        self.show_error(id);
         self.events.push(PlayerEvent::Failed {
             id,
             kind: FailureKind::SourceGone,
@@ -457,6 +482,197 @@ impl PlayerCore {
             kind: FailureKind::Open,
             while_opening,
         });
+        self.show_error(id);
+    }
+
+    /// The error dialog for the failure of `id`: shown while the player is, or when it's shown next
+    /// (`PlayerView.qml:292-295`).
+    fn show_error(&mut self, id: OpenId) {
+        self.dialogs.open.owner_hidden();
+        self.dialogs.error.open();
+        self.dialogs.error_for = Some(id);
+    }
+
+    /// The features' link handlers, asked before a pasted link plays as a stream.
+    pub(crate) fn set_link_handlers(&mut self, handlers: Vec<Rc<dyn LinkHandler>>) {
+        self.dialogs.links = handlers;
+    }
+
+    /// Shows the Open dialog, with the keyboard in the link field.
+    pub(crate) fn show_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.offered = true;
+        self.dialogs.open.open();
+        let field = self.dialogs.link.read(cx).focus_handle(cx);
+        window.focus(&field, cx);
+        cx.notify();
+    }
+
+    /// Shows the Open dialog from where there's no window (the test hooks): at the next draw.
+    pub(crate) fn ask_open_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialogs.asked = true;
+        cx.notify();
+    }
+
+    /// The user dismissed the Open dialog (Esc, the dark layer): the empty player shows its button.
+    pub(crate) fn dismiss_open_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.dialogs.open.dismiss_by_user().is_some() {
+            self.dialogs.file_prompt = None;
+            cx.notify();
+        }
+    }
+
+    /// The user closed the error dialog: features hear `ErrorDismissed` (live TV goes back to its channels).
+    pub(crate) fn dismiss_error(&mut self, cx: &mut Context<Self>) {
+        if self.dialogs.error.dismiss_by_user().is_some() {
+            if let Some(id) = self.dialogs.error_for.take() {
+                self.events.push(PlayerEvent::ErrorDismissed { id });
+            }
+            // The Open dialog doesn't offer itself over a failure the user just closed: the button shows.
+            self.dialogs.offered = true;
+            cx.notify();
+            self.send_later(cx);
+        }
+    }
+
+    /// "Open another video": the error dialog gives way to the Open dialog.
+    pub(crate) fn open_another(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialogs.error.owner_hidden();
+        self.dialogs.error_for = None;
+        self.show_open_dialog(window, cx);
+    }
+
+    /// "Open on the site": the failure's page, in the browser (only a web page).
+    pub(crate) fn open_error_site(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.state.error.as_ref().and_then(|e| e.page.clone()) else {
+            return;
+        };
+        if page.starts_with("https://") || page.starts_with("http://") {
+            cx.open_url(&page);
+        }
+    }
+
+    /// Play in the Open dialog (or Enter in its link field): a feature's link (web videos) goes to that feature, any
+    /// other link plays as a stream. Handlers run once this update is over: they call back into the player.
+    pub(crate) fn submit_link(&mut self, cx: &mut Context<Self>) {
+        let text = self.dialogs.link.read(cx).text().trim().to_owned();
+        if text.is_empty() || self.state.opening || !self.dialogs.open.start_action() {
+            return;
+        }
+        cx.notify();
+        let handlers = self.dialogs.links.clone();
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let result = match handlers.iter().find(|h| h.claims(&text)) {
+                Some(handler) => handler.open(&text, cx),
+                None => this
+                    .update(cx, |core, cx| core.open_pasted(&text, cx))
+                    .unwrap_or(Ok(())),
+            };
+            // The player may be gone (quit).
+            let _ = this.update(cx, |core, cx| core.link_done(result, cx));
+        });
+    }
+
+    /// A pasted link, opened as a stream: checked (`StreamUrl`), named and judged live as the C++ app did
+    /// (`PlayerControl.cpp:136-157`); it plays once open.
+    pub(crate) fn open_pasted(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), UserMessage> {
+        let url = StreamUrl::parse(text).map_err(|e| UserMessage::just(e.to_string()))?;
+        let link = classify_link(&url);
+        let mut options = OpenOptions::new(cv_app_api::player::MediaIdentity::Link, link.title);
+        options.live = link.live;
+        options.play_when_open = true;
+        self.open(&Source::Url(url), options, cx)
+            .map(|_| ())
+            .map_err(|e| UserMessage::just(e.to_string()))
+    }
+
+    /// The test hooks' `open`: `text` in the link field of the showing Open dialog, then Play.
+    pub(crate) fn type_link(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.dialogs.offered = true;
+        if !self.dialogs.open.is_open() {
+            self.dialogs.error.owner_hidden();
+            self.dialogs.open.open();
+        }
+        self.dialogs.link.update(cx, |field, cx| field.set_text(text, cx));
+        self.submit_link(cx);
+    }
+
+    /// The link's open went ahead (the dialog closes) or was refused (it stays, saying why).
+    fn link_done(&mut self, result: Result<(), UserMessage>, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => {
+                self.dialogs.open.action_done();
+                self.dialogs.link.update(cx, |field, cx| field.set_text("", cx));
+            }
+            Err(message) => {
+                let text = match message.next {
+                    Some(next) => format!("{} {next}", message.what),
+                    None => message.what,
+                };
+                self.dialogs.open.action_failed(text);
+            }
+        }
+        cx.notify();
+        self.send_later(cx);
+    }
+
+    /// "Open video": asks for a file, reads its size off the UI thread, then opens it paused (`PlayerView.qml:185`).
+    /// The answer is dropped if the dialog was dismissed or something else opened meanwhile.
+    pub(crate) fn ask_video_file(&mut self, cx: &mut Context<Self>) {
+        // shortcut: GPUI's file dialog has no type filter (the C++ app offered Videos and All files); a file that
+        // isn't a video says so when it fails to open.
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            starting_directory: None,
+            prompt: Some("Open".into()),
+        });
+        self.dialogs.file_prompt = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            // A stat can wait on a slow network drive: not on the UI thread.
+            let stat_path = path.clone();
+            let size = cx
+                .background_executor()
+                .spawn(async move { std::fs::metadata(&stat_path).map(|m| m.len()) })
+                .await;
+            let _ = this.update(cx, |core, cx| core.open_chosen_file(path, size, cx));
+        }));
+    }
+
+    /// Opens the file chosen in the Open dialog, paused.
+    pub(crate) fn open_chosen_file(&mut self, path: PathBuf, size: std::io::Result<u64>, cx: &mut Context<Self>) {
+        if !self.dialogs.open.is_open() && self.state.open.is_some() {
+            return;
+        }
+        let size = match size {
+            Ok(size) => size,
+            Err(e) => {
+                log::warn!("player: {}: {e}", path.display());
+                self.dialogs.open.open();
+                let _ = self.dialogs.open.start_action();
+                self.dialogs
+                    .open
+                    .action_failed("That file can't be read. Check that it's still there, then try again.");
+                cx.notify();
+                return;
+            }
+        };
+        let title = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let options = OpenOptions::new(
+            cv_app_api::player::MediaIdentity::File {
+                path: path.clone(),
+                size,
+            },
+            title,
+        );
+        if self.open(&Source::File(path), options, cx).is_ok() {
+            self.dialogs.open.owner_hidden();
+        }
+        self.send_later(cx);
     }
 
     /// Runs `f` on gpui-video's player, if one is open, and redraws.
@@ -624,12 +840,15 @@ impl PlayerCore {
     }
 
     /// The controls' state, for the test hooks.
-    pub(crate) fn ui(&self) -> Ui {
+    pub(crate) fn ui(&self, cx: &App) -> Ui {
         Ui {
             controls: self.controls,
             fullscreen: self.fullscreen,
             remaining: self.remaining,
             list: self.list,
+            dialog: self.dialogs.showing(),
+            dialog_error: self.dialogs.open.error().map(ToString::to_string),
+            link: self.dialogs.link.read(cx).text().to_owned(),
         }
     }
 
@@ -962,6 +1181,44 @@ impl PlayerCore {
         );
     }
 
+    /// Something is opening or showing: not an empty player. A failed open shows nothing.
+    fn showing(&self) -> bool {
+        self.state.opening || (self.state.open.is_some() && self.state.error.is_none())
+    }
+
+    /// The dialog over the player, if any: the error dialog, the Open dialog, or (empty) the "Open a video" button.
+    fn dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let empty = !self.showing();
+        // The empty full player offers the Open dialog once (`PlayerView.qml:289-290`), then shows its button.
+        let asked = std::mem::take(&mut self.dialogs.asked);
+        if asked || (empty && !self.dialogs.offered && !self.dialogs.error.is_open()) {
+            self.dialogs.error.owner_hidden();
+            self.show_open_dialog(window, cx);
+        }
+        if self.dialogs.error.is_open() {
+            let error = self.state.error.as_ref();
+            Some(dialogs::error_dialog(
+                error.map_or_else(String::new, |e| e.message.what.clone()),
+                error.and_then(|e| e.message.next.clone()),
+                error.is_some_and(|e| e.page.is_some()),
+                window,
+                cx,
+            ))
+        } else if self.dialogs.open.is_open() {
+            Some(dialogs::open_dialog(
+                &self.dialogs,
+                OPEN_HINT.into(),
+                self.state.opening,
+                window,
+                cx,
+            ))
+        } else if empty {
+            Some(dialogs::open_button(cx))
+        } else {
+            None
+        }
+    }
+
     /// Sends the queued events once the current update is over.
     pub(crate) fn send_later(&mut self, cx: &mut Context<Self>) {
         if self.events.is_empty() {
@@ -1019,6 +1276,22 @@ fn read_subtitles(p: &gpui_video::Player) -> Vec<Track> {
         .collect()
 }
 
+/// The fade from the top edge, behind the header floating over the picture.
+fn top_fade(cx: &App) -> gpui::Div {
+    let t = Theme::get(cx);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(t.header_height + px(24.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(t.player_scrim_top, 0.),
+            linear_color_stop(gpui::transparent_black(), 1.),
+        ))
+}
+
 impl Render for PlayerCore {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ask_decoding(window, cx);
@@ -1043,7 +1316,8 @@ impl Render for PlayerCore {
         if std::mem::take(&mut self.wants_focus) {
             window.focus(&self.focus, cx);
         }
-        let controls = (self.controls && self.state.open.is_some()).then(|| {
+        let dialog = self.dialog(window, cx);
+        let controls = (self.controls && self.showing()).then(|| {
             let look = bar::Look {
                 state: &self.state,
                 played: bar::played(&self.state, self.seek_drag),
@@ -1081,7 +1355,11 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
             .on_action(cx.listener(|core, _: &CloseList, _, cx| {
-                if core.list.is_some() {
+                if core.dialogs.error.is_open() {
+                    core.dismiss_error(cx);
+                } else if core.dialogs.open.is_open() {
+                    core.dismiss_open_dialog(cx);
+                } else if core.list.is_some() {
                     core.close_list(cx);
                 } else {
                     cx.propagate();
@@ -1104,24 +1382,10 @@ impl Render for PlayerCore {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|core, _, _, cx| core.released(cx)))
             .children(self.video.clone())
             // Behind the floating header, so it reads over a bright picture.
-            .children(
-                (self.controls && self.state.open.is_some() && !self.fullscreen).then(|| {
-                    let t = Theme::get(cx);
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(t.header_height + px(24.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(t.player_scrim_top, 0.),
-                            linear_color_stop(gpui::transparent_black(), 1.),
-                        ))
-                }),
-            )
+            .children((self.controls && self.showing() && !self.fullscreen).then(|| top_fade(cx)))
             .children(controls)
             .children(list)
+            .children(dialog)
             .into_any_element()
     }
 }

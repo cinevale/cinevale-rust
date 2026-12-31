@@ -18,7 +18,8 @@ pub const TITLE_MIN_WIDTH: f32 = 900.;
 
 /// Binds the window's keys.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Back, None)]);
+    // In the Shell context, not none: a binding without one outranks every view's own Esc (the player's dialogs).
+    cx.bind_keys([KeyBinding::new("escape", Back, Some("Shell"))]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     #[cfg(not(target_os = "macos"))]
@@ -211,6 +212,12 @@ impl Render for Shell {
         // In full screen only the stage shows; over the full player the header comes and goes with its controls.
         let header = (!window.is_fullscreen() && (!cover.covered || cover.header))
             .then(|| self.header(window, cx).into_any_element());
+        // The overlays (the player) belong to the start page, unless one covers the whole stage (something plays).
+        let overlays = if self.page == Page::Home || cover.covered {
+            overlays
+        } else {
+            Vec::new()
+        };
         let stage = div()
             .relative()
             .child(stage)

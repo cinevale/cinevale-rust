@@ -9,6 +9,7 @@
 
 mod bar;
 mod core;
+mod dialogs;
 mod lists;
 
 use std::cell::{Cell, RefCell};
@@ -17,8 +18,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use cv_app_api::player::{
-    MediaIdentity, OpenError, OpenId, OpenOptions, PlayerApi, PlayerError, PlayerFailure, PlayerListener, PlayerState,
-    SeekMode, Shape, SidePlayer, Source, StreamSource,
+    LinkHandler, MediaIdentity, OpenError, OpenId, OpenOptions, PlayerApi, PlayerError, PlayerFailure, PlayerListener,
+    PlayerState, SeekMode, Shape, SidePlayer, Source, StreamSource,
 };
 use cv_app_api::{Feature, InitContext, InitError, UiContributions};
 use cv_core::error::UserMessage;
@@ -31,6 +32,8 @@ use crate::core::emit;
 pub struct PlayerHandle {
     core: Entity<PlayerCore>,
     next_listener: Cell<u64>,
+    /// The features' link handlers, until the core takes them (at its first draw: `ui` has no `App`).
+    link_handlers: RefCell<Vec<Rc<dyn LinkHandler>>>,
 }
 
 impl PlayerHandle {
@@ -39,24 +42,47 @@ impl PlayerHandle {
         Self {
             core: cx.new(PlayerCore::new),
             next_listener: Cell::new(0),
+            link_handlers: RefCell::new(Vec::new()),
         }
     }
 
-    /// The player's view (the overlay over the stage, or a side player's picture).
-    #[must_use]
-    pub fn view(&self) -> AnyView {
+    /// The player's view (the overlay over the stage, or a side player's picture). Hands the core the features'
+    /// link handlers first, if `ui` gathered them.
+    pub fn view(&self, cx: &mut App) -> AnyView {
+        let handlers = std::mem::take(&mut *self.link_handlers.borrow_mut());
+        if !handlers.is_empty() {
+            self.core.update(cx, |core, _| core.set_link_handlers(handlers));
+        }
         self.core.clone().into()
     }
 
     /// The controls' state: for the test hooks.
     #[must_use]
     pub fn ui(&self, cx: &App) -> crate::core::Ui {
-        self.core.read(cx).ui()
+        self.core.read(cx).ui(cx)
     }
 
     /// Opens a list over the bar (or closes it), as its button does.
     pub fn toggle_list(&self, list: Option<lists::List>, cx: &mut App) {
         self.core.update(cx, |core, cx| core.toggle_list(list, cx));
+    }
+
+    /// Types `text` into the Open dialog's link field and presses Play, as the user would (the dialog shows first).
+    pub fn open_link(&self, text: &str, cx: &mut App) {
+        self.core.update(cx, |core, cx| core.type_link(text, cx));
+    }
+
+    /// Shows the Open dialog at the next draw.
+    pub fn show_open_dialog(&self, cx: &mut App) {
+        self.core.update(cx, PlayerCore::ask_open_dialog);
+    }
+
+    /// Closes the dialog showing as the user would (Esc).
+    pub fn dismiss_dialog(&self, cx: &mut App) {
+        self.core.update(cx, |core, cx| {
+            core.dismiss_error(cx);
+            core.dismiss_open_dialog(cx);
+        });
     }
 
     /// Loads a subtitle file as "Load from file…" does once a file is chosen.
@@ -238,7 +264,7 @@ impl SidePlayer for PlayerHandle {
         PlayerApi::state(self, cx)
     }
     fn view(&self) -> AnyView {
-        PlayerHandle::view(self)
+        self.core.clone().into()
     }
 }
 
@@ -263,12 +289,13 @@ impl Feature for PlayerFeature {
         Ok(())
     }
 
-    fn ui(&self, _services: &cv_app_api::Services) -> UiContributions {
+    fn ui(&self, services: &cv_app_api::Services) -> UiContributions {
         let Some(handle) = self.handle.borrow().clone() else {
             return UiContributions::default();
         };
+        *handle.link_handlers.borrow_mut() = services.all::<dyn LinkHandler>();
         UiContributions {
-            overlays: vec![Rc::new(move |_, _| handle.view())],
+            overlays: vec![Rc::new(move |_, cx| handle.view(cx))],
             ..UiContributions::default()
         }
     }
@@ -283,7 +310,7 @@ impl Feature for PlayerFeature {
     #[cfg(feature = "test-hooks")]
     fn hook_state(&self, cx: &App) -> Option<cv_app_api::serde_json::Value> {
         let handle = self.handle.borrow().clone()?;
-        Some(hooks::state(&PlayerApi::state(&*handle, cx), handle.ui(cx)))
+        Some(hooks::state(&PlayerApi::state(&*handle, cx), &handle.ui(cx)))
     }
 
     #[cfg(feature = "test-hooks")]

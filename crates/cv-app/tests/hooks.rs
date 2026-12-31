@@ -886,3 +886,198 @@ fn the_caret_sets_the_aspect_ratio_and_crop() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+/// A local HTTP server for the test media (GET with `Range`, as `FFmpeg` reads an MP4), 404 for anything else. Stops
+/// when dropped.
+struct MediaServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MediaServer {
+    fn start() -> Self {
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                // One thread per link: FFmpeg keeps one open while it opens another to seek.
+                std::thread::spawn(move || serve(stream));
+            }
+        });
+        Self {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, name: &str) -> String {
+        format!("http://127.0.0.1:{}/{name}", self.port)
+    }
+}
+
+impl Drop for MediaServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        // Wakes the accept to see the flag.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve(stream: std::net::TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut out = stream;
+    loop {
+        let mut request = String::new();
+        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut range_from = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                range_from = v.split('-').next().and_then(|n| n.trim().parse::<usize>().ok());
+            }
+        }
+        let name = request
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .trim_start_matches('/')
+            .to_owned();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media").join(&name);
+        let body = if name.contains('/') || name.contains("..") {
+            None
+        } else {
+            std::fs::read(&path).ok()
+        };
+        let result = match body {
+            None => out.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            Some(body) => {
+                let from = range_from.unwrap_or(0).min(body.len());
+                let head = if range_from.is_some() {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n\
+                         Content-Range: bytes {from}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                        body.len().saturating_sub(1),
+                        body.len(),
+                        body.len() - from
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                };
+                out.write_all(head.as_bytes())
+                    .and_then(|()| out.write_all(&body[from..]))
+            }
+        };
+        if result.is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn the_open_dialog_plays_links_and_failures_open_the_error_dialog() {
+    if !has_display() {
+        return;
+    }
+    let server = MediaServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    // The empty player offers the Open dialog by itself, with the keyboard in the link field.
+    player_until(&mut client, Duration::from_secs(10), |p| p["dialog"] == "open");
+
+    // What isn't an http(s) link is refused in the dialog, which stays.
+    client.ok("player.open", &["ftp://example.org/film.mp4"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["dialog_error"].is_string());
+    assert_eq!(p["dialog_error"], "Only http and https links can be played.");
+    assert_eq!(p["dialog"], "open");
+    assert!(p["open"].is_null(), "nothing opened: {p}");
+
+    // A link typed into the field plays once open; the dialog closes.
+    client.ok("dismiss", &[]).ok();
+    client.ok("player.opendialog", &[]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
+    client.ok("player.open", &[""]).unwrap();
+    let url = server.url("testsrc-4s.mp4");
+    client.ok("type", &[&url]).ok();
+    let p = player(&mut client);
+    assert_eq!(p["link"], url, "typed into the link field");
+    client.ok("click", &["open-video-play"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_number() && p["paused"] == false
+    });
+    assert!(p["dialog"].is_null(), "{p}");
+    assert_eq!(p["title"], "127.0.0.1 · testsrc-4s.mp4");
+
+    // Typing in the link field isn't a key for the player: m, f and space type.
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.opendialog", &[]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
+    client.ok("type", &["m f k"]).unwrap();
+    let p = player(&mut client);
+    assert_eq!(p["link"], "m f k");
+    assert!(
+        p["muted"] == false && p["paused"] == true && p["fullscreen"] == false,
+        "{p}"
+    );
+    client.ok("key", &["escape"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"].is_null());
+
+    // A link that fails opens the error dialog; Close leaves the empty player with its button.
+    client.ok("player.open", &[&server.url("missing.mp4")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| p["dialog"] == "error");
+    assert!(
+        p["error"].as_str().is_some_and(|e| e.starts_with("Couldn't play")),
+        "{p}"
+    );
+    assert!(on_screen(&mut client, "error-another") && !on_screen(&mut client, "error-site"));
+    client.ok("click", &["error-close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"].is_null());
+    assert!(on_screen(&mut client, "open-a-video"), "the empty player's button");
+
+    // "Open another video" gives way to the Open dialog.
+    client.ok("player.open", &[&server.url("missing.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| p["dialog"] == "error");
+    client.ok("click", &["error-another"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
+
+    // A file, then Stop: the empty player offers the dialog again.
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["dialog"].is_null()
+    });
+    client.ok("player.stop", &[]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
+
+    // The empty player belongs to the start page: Settings shows without it.
+    client.ok("key", &["escape"]).unwrap();
+    client.ok("click", &["header-settings"]).unwrap();
+    assert_eq!(page(&mut client), "settings");
+    assert!(
+        !on_screen(&mut client, "open-a-video"),
+        "the player isn't over Settings"
+    );
+    client.ok("key", &["escape"]).unwrap();
+    assert_eq!(page(&mut client), "home");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

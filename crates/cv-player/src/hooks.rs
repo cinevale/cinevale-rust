@@ -9,7 +9,7 @@ use cv_app_api::serde_json::{Value, json};
 use gpui::App;
 
 /// `features.player`: what the bar and the tests read.
-pub fn state(s: &PlayerState, ui: crate::core::Ui) -> Value {
+pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     json!({
         "open": s.open.map(cv_app_api::player::OpenId::get),
@@ -34,6 +34,10 @@ pub fn state(s: &PlayerState, ui: crate::core::Ui) -> Value {
         "fullscreen": ui.fullscreen,
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
+        "dialog": ui.dialog,
+        "dialog_error": ui.dialog_error,
+        "link": ui.link,
+        "error_next": s.error.as_ref().and_then(|e| e.message.next.clone()),
         "aspect": s.aspect.map(|a| a.to_string()),
         "crop": s.crop.map(|c| c.to_string()),
     })
@@ -165,6 +169,21 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
             } else {
                 Err("subfile takes an absolute path".to_owned())
             }
+        }
+        // A link, typed into the Open dialog and played, as the user would.
+        "open" => {
+            handle.open_link(arg(), cx);
+            Ok(Value::Null)
+        }
+        // The Open dialog, shown at the next draw.
+        "opendialog" => {
+            handle.show_open_dialog(cx);
+            Ok(Value::Null)
+        }
+        // The dialog showing, closed as by Esc.
+        "dismiss" => {
+            handle.dismiss_dialog(cx);
+            Ok(Value::Null)
         }
         // The picture's shape: 16:9, 2.35:1... or default.
         "aspect" | "crop" => match arg() {
