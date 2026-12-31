@@ -15,6 +15,7 @@ pub mod info;
 mod lists;
 pub mod menus;
 mod panel;
+mod pause;
 pub mod playlist;
 mod record;
 mod settings;
@@ -43,6 +44,8 @@ pub struct PlayerHandle {
     next_listener: Cell<u64>,
     /// The features' link handlers, until the core takes them (at its first draw: `ui` has no `App`).
     link_handlers: RefCell<Vec<Rc<dyn LinkHandler>>>,
+    /// The features' pause screen cards, handed over the same way.
+    pause_sources: RefCell<Vec<Rc<dyn cv_app_api::player::PauseScreenSource>>>,
 }
 
 impl PlayerHandle {
@@ -52,6 +55,7 @@ impl PlayerHandle {
             core: cx.new(PlayerCore::new),
             next_listener: Cell::new(0),
             link_handlers: RefCell::new(Vec::new()),
+            pause_sources: RefCell::new(Vec::new()),
         }
     }
 
@@ -61,6 +65,10 @@ impl PlayerHandle {
         let handlers = std::mem::take(&mut *self.link_handlers.borrow_mut());
         if !handlers.is_empty() {
             self.core.update(cx, |core, _| core.set_link_handlers(handlers));
+        }
+        let sources = std::mem::take(&mut *self.pause_sources.borrow_mut());
+        if !sources.is_empty() {
+            self.core.update(cx, |core, _| core.set_pause_sources(sources));
         }
         self.core.clone().into()
     }
@@ -424,7 +432,9 @@ impl Feature for PlayerFeature {
             return UiContributions::default();
         };
         *handle.link_handlers.borrow_mut() = services.all::<dyn LinkHandler>();
-        let pause_screen = !services.all::<dyn cv_app_api::player::PauseScreenSource>().is_empty();
+        let sources = services.all::<dyn cv_app_api::player::PauseScreenSource>();
+        let pause_screen = !sources.is_empty();
+        *handle.pause_sources.borrow_mut() = sources;
         let tab_player = Rc::clone(&handle);
         let menu_player = Rc::clone(&handle);
         UiContributions {
@@ -473,6 +483,7 @@ impl Feature for PlayerFeature {
         state["audio_devices"] = devices.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().into();
         state["audio_device"] = device.into();
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
+        state["pause_screen"] = core.pause_showing().into();
         Some(state)
     }
 

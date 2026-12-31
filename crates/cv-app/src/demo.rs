@@ -72,6 +72,25 @@ pub struct Demo {
     test_work: test_work::TestWork,
 }
 
+/// The pause screen's card, as `media-library` will give one: what's playing, a fact, an overview.
+struct DemoPauseCard;
+
+impl cv_app_api::player::PauseScreenSource for DemoPauseCard {
+    fn card(
+        &self,
+        media: &cv_app_api::player::MediaInfo,
+        _cx: &mut App,
+    ) -> gpui::Task<Option<cv_app_api::player::PauseCard>> {
+        gpui::Task::ready(Some(cv_app_api::player::PauseCard {
+            logo: None,
+            title: media.title.clone(),
+            episode: None,
+            facts: vec!["Demo".to_owned()],
+            description: Some("The demo feature's card: the media library gives the real one.".to_owned()),
+        }))
+    }
+}
+
 impl Feature for Demo {
     fn id(&self) -> &'static str {
         "demo"
@@ -89,6 +108,8 @@ impl Feature for Demo {
         for fix in fixes {
             log::warn!("{fix}");
         }
+        ctx.services
+            .provide_many::<dyn cv_app_api::player::PauseScreenSource>(Rc::new(DemoPauseCard));
         ctx.services
             .provide::<dyn Greeting>(Rc::new(SettingsGreeting(settings.greeting.into())))
             .map_err(|e| InitError(e.to_string().into()))

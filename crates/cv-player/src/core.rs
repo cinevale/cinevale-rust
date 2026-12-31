@@ -15,9 +15,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cv_app_api::player::{
-    CachePolicy, FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError,
-    PlayerEvent, PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape,
-    Source, StreamSource, StreamUrl, Track,
+    CachePolicy, FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PauseCard,
+    PauseScreenSource, PlayerError, PlayerEvent, PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind,
+    RecordingState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
 };
 use cv_app_api::{StageCover, StagePage};
 use cv_core::error::UserMessage;
@@ -27,7 +27,7 @@ use cv_player_rules::limits::{
 };
 
 use crate::settings::{HardwareDecoding, PlayerSettings};
-use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, mini_frame, track_label};
+use cv_player_rules::{GoLive, LiveClock, PauseScreen, classify_link, controls_hide, mini_frame, track_label};
 
 use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
@@ -289,6 +289,13 @@ pub struct PlayerCore {
     ab: AbLoop,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
+    /// The pause screen (`PlayerView.qml:68-70`): the features' card sources, the card for what's open (fetched once
+    /// it opens), its fetch, the timer to the delay after the last touch, and whether it shows.
+    pause_sources: Vec<Rc<dyn PauseScreenSource>>,
+    pause_card: Option<(OpenId, PauseCard)>,
+    card_task: Option<Task<()>>,
+    pause_timer: Option<Task<()>>,
+    pause_showing: bool,
     /// A snapshot being saved (owned: dropped with the core).
     snapshot_task: Option<Task<()>>,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
@@ -429,6 +436,11 @@ impl PlayerCore {
             ab: AbLoop::default(),
             snapshot_task: None,
             subtitle_delay: 0,
+            pause_sources: Vec::new(),
+            pause_card: None,
+            card_task: None,
+            pause_timer: None,
+            pause_showing: false,
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -1004,6 +1016,9 @@ impl PlayerCore {
         self.chapters.clear();
         self.ab = AbLoop::default();
         self.subtitle_delay = 0;
+        self.pause_card = None;
+        self.card_task = None;
+        self.pause_showing = false;
         if let Some(id) = self.state.open.take() {
             self.events.push(PlayerEvent::Closed { id });
         }
@@ -1538,6 +1553,75 @@ impl PlayerCore {
         }));
     }
 
+    /// The features' pause screen card sources.
+    pub(crate) fn set_pause_sources(&mut self, sources: Vec<Rc<dyn PauseScreenSource>>) {
+        self.pause_sources = sources;
+    }
+
+    /// Asks the first source for the card of what `id` opened; a late answer for an open that's gone is dropped.
+    fn fetch_pause_card(&mut self, id: OpenId, cx: &mut Context<Self>) {
+        let (Some(source), Some(media)) = (self.pause_sources.first().cloned(), self.state.media.clone()) else {
+            return;
+        };
+        let card = source.card(&media, cx);
+        self.card_task = Some(cx.spawn(async move |this, cx| {
+            let card = card.await;
+            // The player may be gone (quit).
+            let _ = this.update(cx, |core, cx| {
+                if core.state.open == Some(id) {
+                    core.pause_card = card.map(|card| (id, card));
+                    core.arm_pause_screen(cx);
+                }
+            });
+        }));
+    }
+
+    /// Whether the pause screen may show now, its delay aside.
+    fn pause_screen_eligible(&self) -> bool {
+        PauseScreen {
+            has_card: self
+                .pause_card
+                .as_ref()
+                .is_some_and(|(id, _)| self.state.open == Some(*id)),
+            enabled: self.settings.pause_screen,
+            full: self.state.mode == PlayerMode::Full,
+            shown: self.showing(),
+            casting: false,
+            loaded: self.state.open.is_some(),
+            paused: self.state.paused,
+            opening: self.state.opening,
+            something_open: self.list.is_some() || self.dialogs.showing().is_some(),
+        }
+        .eligible()
+    }
+
+    /// A touch (or a change): the pause screen goes, and comes back after its delay if it still may.
+    fn arm_pause_screen(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.pause_showing) {
+            cx.notify();
+        }
+        if !self.pause_screen_eligible() {
+            self.pause_timer = None;
+            return;
+        }
+        let delay = Duration::from_secs(u64::from(self.settings.pause_screen_delay));
+        self.pause_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            // The player may be gone (quit).
+            let _ = this.update(cx, |core, cx| {
+                if core.pause_screen_eligible() {
+                    core.pause_showing = true;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Whether the pause screen shows (the test hooks).
+    pub(crate) fn pause_showing(&self) -> bool {
+        self.pause_showing
+    }
+
     /// Subtitles ▸ Subtitle Delay: later by `by_ms` (earlier when negative), or back to none with `None`; a notice
     /// says where it is.
     pub(crate) fn nudge_subtitle_delay(&mut self, by_ms: i64, cx: &mut Context<Self>) {
@@ -2020,6 +2104,7 @@ impl PlayerCore {
     /// Shows the controls, and hides them again after [`CONTROLS_HIDE`] if nothing keeps them up
     /// ([`controls_hide`]: playing, the pointer off the bar).
     pub(crate) fn wake(&mut self, cx: &mut Context<Self>) {
+        self.arm_pause_screen(cx);
         if !self.controls {
             self.controls = true;
             cx.notify();
@@ -2330,6 +2415,7 @@ impl PlayerCore {
                         record_as: o.record_as,
                     });
                     self.events.push(PlayerEvent::Opened { id });
+                    self.fetch_pause_card(id, cx);
                     self.tracks_read = None;
                     // Live: marked so when opened (a playlist or TS link), or with no length (`PlayerView.qml:104`).
                     let live = self.options.as_ref().is_some_and(|o| o.live) || duration.is_none();
@@ -2535,6 +2621,17 @@ fn top_fade(cx: &App) -> gpui::Div {
 }
 
 impl PlayerCore {
+    /// A click on the picture takes the keyboard; a double click toggles full screen (`PlayerView.qml:253`), a click
+    /// only shows the controls.
+    fn clicked(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if e.click_count == 2 && self.state.open.is_some() {
+            self.run(Control::Fullscreen, window, cx);
+        } else {
+            self.wake(cx);
+        }
+    }
+
     /// Esc: closes the topmost thing (a dialog, a list), then leaves full screen, then goes to the shell.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialogs.error.is_open() {
@@ -2635,23 +2732,18 @@ impl Render for PlayerCore {
             }))
             .on_action(cx.listener(|core, _: &CloseList, window, cx| core.escape(window, cx)))
             .on_mouse_move(cx.listener(|core, e: &MouseMoveEvent, _, cx| core.pointer_moved(e, cx)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|core, e: &MouseDownEvent, window, cx| {
-                    window.focus(&core.focus, cx);
-                    // A double click toggles full screen (`PlayerView.qml:253`); a click only shows the controls.
-                    if e.click_count == 2 && core.state.open.is_some() {
-                        core.run(Control::Fullscreen, window, cx);
-                    } else {
-                        core.wake(cx);
-                    }
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::clicked))
             .on_mouse_up(MouseButton::Left, cx.listener(|core, _, _, cx| core.released(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|core, _, _, cx| core.released(cx)))
             .children(self.video.clone())
             // Behind the floating header, so it reads over a bright picture.
             .children((self.controls && self.showing() && !self.fullscreen).then(|| top_fade(cx)))
+            .children(
+                self.pause_card
+                    .as_ref()
+                    .filter(|_| self.pause_showing)
+                    .map(|(_, card)| crate::pause::render(card, cx)),
+            )
             .children(playlist)
             .children(controls)
             .children(

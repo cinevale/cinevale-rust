@@ -1992,3 +1992,34 @@ fn g_and_h_move_the_subtitles_and_a_new_open_puts_them_back() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn the_pause_screen_shows_after_its_delay_untouched_and_a_touch_takes_it_away() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    // The shortest delay, so the test waits 5 s, not 7.
+    std::fs::write(home.path().join("settings.toml"), "[player]\npause_screen_delay = 5\n").unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("player.pause", &[]).unwrap();
+    let paused = Instant::now();
+    player_until(&mut client, Duration::from_secs(10), |p| p["pause_screen"] == true);
+    assert!(
+        paused.elapsed() >= Duration::from_millis(4500),
+        "not before its delay: {:?}",
+        paused.elapsed()
+    );
+    assert!(on_screen(&mut client, "player-pause-screen"));
+    // A touch takes it away; playing keeps it away.
+    client.ok("hover", &["player"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["pause_screen"] == false);
+    client.ok("player.play", &[]).unwrap();
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
