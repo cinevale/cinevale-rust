@@ -1,0 +1,22 @@
+[package]
+name = "cv-room-protocol"
+description = "Cinevale's watch-party protocol rules: the canonical codec, signature domains and invite codes; no I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The namespace the signature domains start with.
+cv-core = { path = "../cv-core" }
+thiserror.workspace = true
+blake2.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -18,6 +18,8 @@ crates/
   cv-ui            the look: the theme, the font, icons and the shared components (button, text field, dialog, toast)
   cv-app-api       the feature contract: the `Feature` trait, `Services`, UI contributions
   cv-test-hooks    the test hooks' protocol, socket server and Rust client (feature `test-hooks`)
+  room-protocol    `cv-room-protocol`, the watch-party protocol's rules: the canonical codec, signature domains,
+                   invite codes; no I/O
   cv-app           the `cinevale` binary: starts the shared parts and the features, the window, the quit order
 fuzz/              fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
 scripts/           check.sh (every check a change passes), fuzz.sh

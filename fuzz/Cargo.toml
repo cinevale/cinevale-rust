@@ -16,6 +16,7 @@ libfuzzer-sys = "0.4.13"
 cv-core = { path = "../crates/cv-core" }
 cv-net = { path = "../crates/cv-net" }
 cv-player-rules = { path = "../crates/cv-player-rules" }
+cv-room-protocol = { path = "../crates/room-protocol" }
 url = "2"
 
 [workspace]
@@ -52,6 +53,13 @@ bench = false
 [[bin]]
 name = "shape"
 path = "fuzz_targets/shape.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec"
+path = "fuzz_targets/codec.rs"
 test = false
 doc = false
 bench = false

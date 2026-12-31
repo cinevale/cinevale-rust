@@ -63,6 +63,14 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse", "
 # PNG files (the test hooks' screenshots). Already in the tree through GPUI; MIT/Apache-2.0.
 png = "0.18"
 
+# The watch-party protocol's hashes (invite topics and keys, later room topics, link proofs and chain links): the
+# BLAKE2b the C++ app used through libsodium, so the plan's derivations carry over. New to the tree (with digest,
+# crypto-common, generic-array, block-buffer, typenum); RustCrypto, MIT/Apache-2.0, pure Rust. std has no hashes.
+blake2 = { version = "0.10", default-features = false }
+# Wiping secrets from memory when they're dropped (a plain write may be optimised away; doing it by hand needs
+# unsafe). Already in the tree through GPUI; MIT/Apache-2.0, pure Rust.
+zeroize = { version = "1", default-features = false }
+
 # Tests only.
 tempfile = "3"
 # Property tests (AGENTS.md section 10). New to the tree, test builds only; MIT/Apache-2.0, pure Rust.
