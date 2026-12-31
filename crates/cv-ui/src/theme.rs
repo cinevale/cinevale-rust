@@ -66,6 +66,8 @@ pub struct Theme {
     pub font_small: Pixels,
     /// Body text.
     pub font_body: Pixels,
+    /// The app's name in the header, sized to sit with its round buttons.
+    pub font_header: Pixels,
     /// Page titles.
     pub font_title: Pixels,
     /// Hero titles.
@@ -129,6 +131,7 @@ impl Theme {
 
         font_small: px(12.),
         font_body: px(14.),
+        font_header: px(16.),
         font_title: px(24.),
         font_hero: px(40.),
 

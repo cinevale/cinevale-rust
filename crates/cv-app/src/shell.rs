@@ -75,11 +75,11 @@ impl Shell {
             .h(t.header_height)
             .px(t.margin)
             .flex_none()
-            .child(logo(px(28.), cx));
+            .child(logo(px(22.), cx));
         if wide {
             bar = bar.child(
                 div()
-                    .text_size(t.font_title)
+                    .text_size(t.font_header)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text_primary)
                     .child("Cinevale"),
