@@ -5,6 +5,7 @@
 //! ```text
 //! Unproven ── 2 s without a first message (10 s for a link a join upgraded) ──► closed
 //!    ├─ Hello proving the secret ──► Member
+//!    ├─ Hello from a listed member proving another secret ──► CatchUp both ways, 10 s to prove the secret they end on
 //!    ├─ Invite proving the code: listed ──► Member, else Requesting ── 60 s / answered ──► Member | closed
 //!    └─ anything else ──► closed
 //! Asking (guest) ── 70 s ──► closed; first message must be a Hello proving the code; Admit, Denied
@@ -32,6 +33,10 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(5);
 /// Chat messages one member may send per window (`index.js:79`); also chains, each costing signature checks
 /// (`index.js:428`).
 pub const CHAT_BURST: u32 = 20;
+/// Re-keys one member may send per window (`index.js:434`).
+pub const REKEY_BURST: u32 = 5;
+/// Invite codes one member may send per window (`index.js:435`).
+pub const CODE_BURST: u32 = 5;
 
 /// Where a link stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,10 @@ pub enum Rated {
     Chat,
     /// A chain.
     Chain,
+    /// A re-key.
+    Rekey,
+    /// An invite code.
+    Code,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,7 +76,7 @@ pub struct LinkState {
     state: State,
     deadline: Option<Instant>,
     bytes: usize,
-    rates: [Rate; 2],
+    rates: [Rate; 4],
 }
 
 impl LinkState {
@@ -76,7 +85,7 @@ impl LinkState {
             state,
             deadline,
             bytes: 0,
-            rates: [Rate { since: None, count: 0 }; 2],
+            rates: [Rate { since: None, count: 0 }; 4],
         }
     }
 
@@ -140,7 +149,8 @@ impl LinkState {
             Wire::Hello(_) | Wire::Invite { .. } | Wire::Admit { .. } | Wire::Denied
         );
         match self.state {
-            State::Unproven => first,
+            // A listed member on another secret answers our proof with its chain (`index.js:483-496`).
+            State::Unproven => first || matches!(msg, Wire::CatchUp { .. }),
             State::Requesting => matches!(msg, Wire::Hello(_)),
             State::Asking => matches!(msg, Wire::Hello(_) | Wire::Admit { .. } | Wire::Denied),
             State::Member => true,
@@ -214,12 +224,17 @@ mod tests {
             name: String::new(),
         };
         let chat = Wire::Chat("hi".to_owned());
+        let catch_up = Wire::CatchUp {
+            chain: vec![],
+            rekey: None,
+        };
         let unproven = LinkState::unproven(t);
         for (m, ok) in [
             (&hello(), true),
             (&invite, true),
             (&admit(), true),
             (&Wire::Denied, true),
+            (&catch_up, true),
             (&chat, false),
         ] {
             assert_eq!(unproven.accepts(m), ok, "unproven {m:?}");
@@ -231,6 +246,7 @@ mod tests {
             (&invite, false),
             (&admit(), false),
             (&Wire::Denied, false),
+            (&catch_up, false),
             (&chat, false),
         ] {
             assert_eq!(requesting.accepts(m), ok, "requesting {m:?}");

@@ -1,6 +1,7 @@
-//! The room engine end to end on the in-memory network with paused time (watch-party PLAN.md sections 7.1 and 7.2:
-//! main flow and limits), with hostile peers written against the protocol crate directly, then one main flow on the
-//! real transport over a DHT on 127.0.0.1, proving the same engine runs there.
+//! The room engine end to end on the in-memory network with paused time (watch-party PLAN.md sections 7.1 to 7.4:
+//! main flow, limits, the host's controls, catch-up, attacks), with hostile peers written against the protocol crate
+//! directly, then a main flow and a kick on the real transport over a DHT on 127.0.0.1, proving the same engine runs
+//! there.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 
@@ -10,13 +11,13 @@ use std::time::Duration;
 use cv_room_protocol::code::InviteCode;
 use cv_room_protocol::codec::{from_bytes, to_bytes};
 use cv_room_protocol::keys::{ProofKind, Secret32, link_proof, room_signing_key, room_topic};
-use cv_room_protocol::ledger::{Chain, Entry, InvitePolicy, MediaPolicy, MemberKey, RoomId, RoomOptions};
+use cv_room_protocol::ledger::{Chain, Entry, InvitePolicy, MediaPolicy, MemberKey, Op, RoomId, RoomOptions};
 use cv_room_protocol::limits::MAX_BROUGHT;
-use cv_room_protocol::roster::Ticket;
+use cv_room_protocol::roster::{Rekey, Ticket};
 use cv_room_protocol::wire::{Hello, Wire};
 use cv_watch_party::engine::{
-    DECLINED, NO_ROOM, NOBODY_ANSWERED, NOT_A_CODE, ONE_DECLINED, ONLY_HOST, Room, RoomCommand, RoomError, RoomEvent,
-    TWO_ROOMS,
+    DECLINED, ENDED, GETTING_CODE, KICKED, NO_ROOM, NOBODY_ANSWERED, NOT_A_CODE, NOT_A_MEMBER, NOT_HOST, ONE_DECLINED,
+    ONLY_HOST, ONLY_HOST_CODE, ONLY_HOST_INVITES, Room, RoomCommand, RoomError, RoomEvent, TWO_ROOMS,
 };
 use cv_watch_party::transport::memory::{MemoryNetwork, MemoryTransport};
 use cv_watch_party::transport::{KeyFirewall, Link, LinkReceiver, LinkSender, Transport, TransportError};
@@ -808,15 +809,547 @@ async fn messages_after_the_one_that_closed_a_link_are_ignored() {
     assert_eq!(host.count("JoinRequest"), 0, "{:#?}", host.log);
 }
 
+// ── Kicks, re-keys, codes (PLAN.md 3.8; 7.1 "host control", "limits", "catch-up"; 7.3; 7.4) ────────────────────
+
+impl Member {
+    async fn closed(&mut self) -> String {
+        self.next(|e| match e {
+            RoomEvent::Closed(why) => Ok(why),
+            e => Err(e),
+        })
+        .await
+    }
+
+    async fn code(&mut self) -> Option<InviteCode> {
+        self.next(|e| match e {
+            RoomEvent::Code(c) => Ok(c),
+            e => Err(e),
+        })
+        .await
+    }
+
+    async fn error(&mut self) -> String {
+        self.next(|e| match e {
+            RoomEvent::Error(why) => Ok(why),
+            e => Err(e),
+        })
+        .await
+    }
+
+    /// The next state that lists `want` (or doesn't, with `listed` false).
+    async fn listing(&mut self, want: MemberKey, listed: bool) -> RoomEvent {
+        self.next(|e| match e {
+            RoomEvent::Room { ref members, .. } if members.contains(&want) == listed => Ok(e),
+            e => Err(e),
+        })
+        .await
+    }
+
+    async fn left(&mut self) -> MemberKey {
+        self.next(|e| match e {
+            RoomEvent::PeerLeft { key, .. } => Ok(key),
+            e => Err(e),
+        })
+        .await
+    }
+}
+
+/// A raw member the host (node 1) lets in, then linked to each of `others` once they list it. Returns it, its links
+/// (the host's first, then the others' in order), and the secret and chain it was let in with. It leaves the invite
+/// topic, so guests don't wait on it.
+async fn raw_member(
+    net: &MemoryNetwork,
+    seed: u8,
+    code: &InviteCode,
+    host: &mut Member,
+    others: &mut [(&mut Member, MemberKey)],
+) -> (Raw, Vec<Link<MemoryTransport>>, Secret32, Vec<Entry>) {
+    let (mut r, mut to_host) = raw_guest(net, seed, &addr(seed), code, &key(1, code)).await;
+    assert_eq!(host.request().await.0, r.public());
+    host.send(RoomCommand::Approve {
+        guest: r.public(),
+        allow: true,
+    });
+    let (secret, chain) = loop {
+        if let Some(Wire::Admit { secret, chain, .. }) = recv(&mut to_host).await {
+            break (secret, chain);
+        }
+    };
+    let mut links = vec![to_host];
+    for (o, k) in others.iter_mut() {
+        o.listing(r.public(), true).await;
+        // Its link from the invite topic: still within the 2 s a first message has.
+        let mut l = r.link_to(k).await;
+        let w = hello(&secret, &l, "R", None, None);
+        send(&mut l, &w).await;
+        assert_eq!(o.peer().await.0, r.public());
+        links.push(l);
+    }
+    r.t.leave(code.topic()).await.unwrap();
+    (r, links, secret, chain)
+}
+
+/// The next message `want` takes on `l`, skipping the rest.
+async fn until<R>(l: &mut Link<MemoryTransport>, mut want: impl FnMut(Wire) -> Option<R>) -> R {
+    loop {
+        let w = recv(l).await.expect("the link ended");
+        if let Some(r) = want(w) {
+            return r;
+        }
+    }
+}
+
+/// Reads `l` until nothing came for a second.
+async fn drain(l: &mut Link<MemoryTransport>) {
+    while let Ok(Ok(Some(_))) = timeout(Duration::from_secs(1), l.receiver.recv()).await {}
+}
+
+fn short(k: &MemberKey) -> String {
+    k.as_bytes()[..6]
+        .iter()
+        .fold(String::new(), |s, b| s + &format!("{b:02x}"))
+}
+
+/// Kick (`test.js:203-212`): the kicked member is told and closed, the others drop it, the room moves to a fresh
+/// secret signed for that kick (a raw member sees the chain, then the re-key), and chat goes on. The kicked can't get
+/// back: not with the code, not with the old secret.
+#[tokio::test(start_paused = true)]
+async fn a_kick_moves_the_room_to_a_new_secret_and_it_goes_on() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, topic) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let hk = key(1, &code);
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut host, &mut a).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut b = join(&net, 3, "B", code.as_str());
+    admit(&mut host, &mut b).await;
+    let (ak, bk) = (key(2, &code), key(3, &code));
+    sleep(Duration::from_secs(1)).await;
+    let (_r, mut links, old, _) = raw_member(&net, 100, &code, &mut host, &mut [(&mut b, bk)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let (mut k, mut k_links, _, _) = raw_member(&net, 101, &code, &mut host, &mut []).await;
+
+    host.send(RoomCommand::Kick(ak));
+    assert_eq!(a.closed().await, KICKED);
+    assert_eq!(b.left().await, ak);
+    let to_host = &mut links[0];
+    let chain = until(to_host, |w| match w {
+        Wire::Chain(c) if Chain::replay(c.clone()).unwrap().state().banned.contains(&ak) => Some(c),
+        _ => None,
+    })
+    .await;
+    let rekey = until(to_host, |w| match w {
+        Wire::Rekey(r) => Some(r),
+        _ => None,
+    })
+    .await;
+    let chain = Chain::replay(chain).unwrap();
+    assert!(rekey.verify(&chain), "signed by the kick's author for that kick");
+    assert_eq!(usize::from(rekey.at), chain.entries().len() - 1);
+    assert_ne!(rekey.secret.expose(), old.expose(), "a fresh secret");
+    assert_ne!(room_topic(&rekey.secret), topic);
+    host.send(RoomCommand::Chat("still here".to_owned()));
+    assert_eq!(b.chat().await.1, "still here");
+
+    // The raw member K is kicked too: it gets the chain saying so, its link closes within a second, and it never
+    // hears the new secret.
+    let kk = k.public();
+    drain(&mut k_links[0]).await;
+    host.send(RoomCommand::Kick(kk));
+    let start = Instant::now();
+    let mut saw_rekey = false;
+    while let Some(w) = recv(&mut k_links[0]).await {
+        saw_rekey |= matches!(w, Wire::Rekey(_));
+    }
+    assert!(!saw_rekey, "the kicked member heard the new secret");
+    assert!(start.elapsed() <= Duration::from_secs(1), "{:?}", start.elapsed());
+    // Back with the old secret, by topic and by key: nobody links to it (its old links let go first).
+    drop(k_links);
+    k.stash.clear();
+    while timeout(Duration::ZERO, k.t.accept()).await.is_ok() {}
+    k.t.join(topic).await.unwrap();
+    for m in [hk, bk] {
+        k.t.dial(*m.as_bytes()).await.unwrap();
+    }
+    assert!(
+        timeout(Duration::from_secs(30), k.t.accept()).await.is_err(),
+        "a kicked key got a link"
+    );
+    // Back with the code: the same key, refused by everyone, so no room is found.
+    let mut again = join(&net, 2, "A", code.as_str());
+    assert_eq!(again.failed().await, NO_ROOM);
+}
+
+/// A kick takes the member and everyone they brought in, in one entry (`test.js:380-388`).
+#[tokio::test(start_paused = true)]
+async fn a_kick_takes_everyone_they_brought_in() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", ANYONE).await;
+    let hk = key(1, &code);
+    let mut m = join(&net, 2, "M", code.as_str());
+    admit(&mut host, &mut m).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut g = join(&net, 3, "G", code.as_str());
+    let (mk, gk) = (key(2, &code), key(3, &code));
+    assert_eq!(m.request().await.0, gk);
+    m.send(RoomCommand::Approve { guest: gk, allow: true });
+    g.joined().await;
+    host.listing(gk, true).await;
+    host.send(RoomCommand::Kick(mk));
+    assert_eq!(m.closed().await, KICKED);
+    assert_eq!(g.closed().await, KICKED);
+    let RoomEvent::Room { members, .. } = host.listing(gk, false).await else {
+        unreachable!()
+    };
+    assert_eq!(members, vec![hk]);
+}
+
+/// A member whose links were down through a kick comes back proving the old secret: both sides send their chain and
+/// the newest re-key, it takes the kick and the new secret and proves it on the same link (`test.js:497-517`; PLAN.md
+/// 7.4 "a member offline through a kick then back"). A guest let in afterwards reaches it on the new secret.
+#[tokio::test(start_paused = true)]
+async fn a_member_offline_through_a_kick_is_caught_up() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut host, &mut a).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut b = join(&net, 3, "B", code.as_str());
+    admit(&mut host, &mut b).await;
+    let (hk, ak, bk) = (key(1, &code), key(2, &code), key(3, &code));
+    b.peer().await;
+    b.peer().await;
+    for m in [hk, ak] {
+        net.partition(m.as_bytes(), bk.as_bytes());
+    }
+    assert_eq!(host.left().await, bk);
+    host.send(RoomCommand::Kick(ak));
+    assert_eq!(a.closed().await, KICKED);
+    net.heal(hk.as_bytes(), bk.as_bytes());
+    let RoomEvent::Room { members, .. } = b.listing(ak, false).await else {
+        unreachable!()
+    };
+    assert_eq!(members, vec![hk, bk]);
+    // Its link to the host carried on as a member link once both proved the host's secret.
+    let peer = b
+        .next(|e| match e {
+            RoomEvent::Peer { key, .. } if key == hk => Ok(key),
+            e => Err(e),
+        })
+        .await;
+    assert_eq!(peer, hk);
+    host.send(RoomCommand::Chat("welcome back".to_owned()));
+    assert_eq!(b.chat().await.1, "welcome back");
+    sleep(Duration::from_secs(1)).await;
+    let mut c = join(&net, 4, "C", code.as_str());
+    admit(&mut host, &mut c).await;
+    let ck = key(4, &code);
+    let peer = b
+        .next(|e| match e {
+            RoomEvent::Peer { key, .. } if key == ck => Ok(key),
+            e => Err(e),
+        })
+        .await;
+    assert_eq!(peer, ck, "the newcomer proved the new secret to B");
+}
+
+/// Replayed and forged signed data (PLAN.md 7.3): an older kick's re-key and a re-key signed by someone other than the
+/// kick's author are dropped (a member passes on only what it takes); a valid one is passed on; an old chain doesn't
+/// rewind the room and is answered with ours.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines, reason = "one scenario")]
+async fn old_and_forged_rekeys_and_old_chains_change_nothing() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut b = join(&net, 2, "B", code.as_str());
+    admit(&mut host, &mut b).await;
+    let bk = key(2, &code);
+    sleep(Duration::from_secs(1)).await;
+    let (r, mut r_links, _, old_chain) = raw_member(&net, 100, &code, &mut host, &mut [(&mut b, bk)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let (_w, mut w_links, _, _) = raw_member(&net, 101, &code, &mut host, &mut [(&mut b, bk)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let (k1, _, _, _) = raw_member(&net, 102, &code, &mut host, &mut []).await;
+    sleep(Duration::from_secs(1)).await;
+    let (k2, _, _, _) = raw_member(&net, 103, &code, &mut host, &mut []).await;
+    host.send(RoomCommand::Kick(k1.public()));
+    host.send(RoomCommand::Kick(k2.public()));
+    // From the host, R learns both kicks and their re-keys; B passes each re-key on to W.
+    let (mut rekeys, mut chain) = (Vec::new(), None);
+    while rekeys.len() < 2 {
+        match recv(&mut r_links[0]).await.unwrap() {
+            Wire::Rekey(r) => rekeys.push(r),
+            Wire::Chain(c) => chain = Some(Chain::replay(c).unwrap()),
+            _ => {}
+        }
+    }
+    let (chain, second, first) = (chain.unwrap(), rekeys.pop().unwrap(), rekeys.pop().unwrap());
+    assert!(first.at < second.at && second.verify(&chain) && !first.verify(&chain));
+    until(&mut w_links[1], |w| match w {
+        Wire::Rekey(r) if r.at == second.at => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // R sends B the older kick's re-key, then one for the newest kick signed by itself, then the old chain.
+    let to_b = &mut r_links[1];
+    drain(to_b).await;
+    send(to_b, &Wire::Rekey(first)).await;
+    let forged = Rekey::sign(&r.key, &chain.state().room, second.at, Secret32::new([66; 32]));
+    send(to_b, &Wire::Rekey(forged)).await;
+    send(to_b, &Wire::Chain(old_chain)).await;
+    let answer = until(to_b, |w| match w {
+        Wire::Chain(c) => Some(c),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        answer.len(),
+        chain.entries().len(),
+        "B answered the old chain with its own"
+    );
+    // A valid re-key for the newest kick (signed with the host's room key) is taken and passed on: the first re-key W
+    // hears from B after the attacks.
+    let host_key = room_signing_key(&identity(1), &code);
+    let good = Rekey::sign(&host_key, &chain.state().room, second.at, Secret32::new([77; 32]));
+    send(to_b, &Wire::Rekey(good)).await;
+    let passed = until(&mut w_links[1], |w| match w {
+        Wire::Rekey(r) => Some(r),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        passed.secret.expose(),
+        &[77; 32],
+        "B passed on a re-key it shouldn't have taken"
+    );
+    b.drain().await;
+    let now = b.log.iter().rev().find(|e| e.starts_with("Room")).unwrap();
+    for k in [&k1, &k2] {
+        assert!(
+            !now.contains(&format!("{:?}", k.public())),
+            "the old chain rewound B: {now}"
+        );
+    }
+}
+
+/// The host signs two versions of one entry (`index.js:687-692`): the member who sees both names the host's key, and
+/// the member who relayed it isn't blamed: its link stays and its chat arrives.
+#[tokio::test(start_paused = true)]
+async fn an_equivocating_host_is_named_and_the_relayer_isnt() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut b = join(&net, 2, "B", code.as_str());
+    admit(&mut host, &mut b).await;
+    let (hk, bk) = (key(1, &code), key(2, &code));
+    sleep(Duration::from_secs(1)).await;
+    let (r, mut links, _, chain) = raw_member(&net, 100, &code, &mut host, &mut [(&mut b, bk)]).await;
+    // B's chain: create, add B, add R. The host's key signs another third entry.
+    let host_key = room_signing_key(&identity(1), &code);
+    let other = Chain::replay(chain[..2].to_vec())
+        .unwrap()
+        .append(&host_key, Op::Invite(None))
+        .unwrap();
+    send(&mut links[1], &Wire::Chain(other.entries().to_vec())).await;
+    let why = b.error().await;
+    assert!(
+        why.contains(&short(&hk)) && why.contains("two different versions"),
+        "{why}"
+    );
+    assert!(!why.contains(&short(&r.public())), "{why}");
+    let seen = b.log.len();
+    send(&mut links[1], &Wire::Chat("still linked".to_owned())).await;
+    assert_eq!(b.chat().await.1, "still linked");
+    b.drain().await;
+    let after = &b.log[seen..];
+    assert!(
+        !after
+            .iter()
+            .any(|e| e.starts_with("Room") || e.starts_with("PeerLeft") || e.starts_with("Error")),
+        "{after:#?}"
+    );
+}
+
+/// A member sending a forged state is removed by the host with the reason and its key (`test.js:237-262`): kicked,
+/// not just dropped.
+#[tokio::test(start_paused = true)]
+async fn a_member_sending_a_forged_state_is_removed() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", ANYONE).await;
+    let (r, mut links, _, chain) = raw_member(&net, 100, &code, &mut host, &mut []).await;
+    host.peer().await;
+    let mut forged = chain;
+    forged.last_mut().unwrap().sig[0] ^= 1;
+    send(&mut links[0], &Wire::Chain(forged)).await;
+    let why = host.error().await;
+    assert!(
+        why.contains("forged room state") && why.contains(&short(&r.public())),
+        "{why}"
+    );
+    let RoomEvent::Room { members, .. } = host.listing(r.public(), false).await else {
+        unreachable!()
+    };
+    assert_eq!(members, vec![key(1, &code)]);
+    // It gets the state saying so, then its link closes.
+    let banned = until(&mut links[0], |w| match w {
+        Wire::Chain(c) => Some(Chain::replay(c).unwrap().state().banned.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(banned, vec![r.public()]);
+    closed(&mut links[0]).await;
+}
+
+/// New code (`test.js:404-428`): the host shows it at once, a member shows "getting the code" until the code reaches
+/// it, then the code; requests on the old code close; a guest gets in with the new code (one member declining doesn't
+/// keep it out); the old code finds nobody; a member can't change the code; a code whose topic isn't the signed one is
+/// neither taken nor passed on.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines, reason = "one scenario, as test.js runs it")]
+async fn a_new_code_replaces_the_old_one() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", ANYONE).await;
+    let mut m = join(&net, 2, "M", code.as_str());
+    admit(&mut host, &mut m).await;
+    let mk = key(2, &code);
+    sleep(Duration::from_secs(1)).await;
+    let (_r, mut r_links, _, _) = raw_member(&net, 100, &code, &mut host, &mut [(&mut m, mk)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let (_w, mut w_links, _, _) = raw_member(&net, 101, &code, &mut host, &mut [(&mut m, mk)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut early = join(&net, 3, "Early", code.as_str());
+    let ek = key(3, &code);
+    assert_eq!(host.request().await.0, ek);
+    assert_eq!(m.request().await.0, ek);
+
+    host.send(RoomCommand::NewCode);
+    let new = host.code().await.unwrap();
+    assert_ne!(new.as_str(), code.as_str());
+    assert_eq!(host.count("Code(None)"), 0, "the host's code never went blank");
+    assert!(m.code().await.is_none(), "a member waits for the code after the state");
+    assert_eq!(GETTING_CODE, "Getting the invite code…");
+    assert_eq!(m.code().await.unwrap().as_str(), new.as_str());
+    // M sent W the first code when it let it in.
+    let first = until(&mut w_links[1], |w| match w {
+        Wire::Code(c) if c.as_str() != code.as_str() => Some(c),
+        _ => None,
+    })
+    .await;
+    assert_eq!(first.as_str(), new.as_str());
+    early.failed().await;
+    for x in [&mut host, &mut m] {
+        x.drain().await;
+        let closed = format!("JoinClosed {{ guest: {ek:?} }}");
+        assert_eq!(x.log.iter().filter(|e| **e == closed).count(), 1, "{:#?}", x.log);
+    }
+
+    sleep(Duration::from_secs(1)).await;
+    let mut g = join(&net, 4, "G", new.as_str());
+    let gk = key(4, &new);
+    assert_eq!(host.request().await.0, gk);
+    assert_eq!(m.request().await.0, gk);
+    m.send(RoomCommand::Approve {
+        guest: gk,
+        allow: false,
+    });
+    let notice = g
+        .next(|e| match e {
+            RoomEvent::Notice(n) => Ok(n),
+            e => Err(e),
+        })
+        .await;
+    assert_eq!(notice, ONE_DECLINED);
+    host.send(RoomCommand::Approve { guest: gk, allow: true });
+    assert_eq!(g.joined().await.as_str(), new.as_str());
+
+    let mut late = join(&net, 5, "Late", code.as_str());
+    assert_eq!(late.failed().await, NO_ROOM);
+    m.send(RoomCommand::NewCode);
+    assert_eq!(m.error().await, ONLY_HOST_CODE);
+
+    // With no code known (invitations closed, or a new code's state ahead of the code), a code whose topic isn't
+    // the signed one is neither taken nor passed on: the next code W hears from M is the host's next one.
+    host.send(RoomCommand::CloseInvites);
+    m.next(|e| match e {
+        RoomEvent::Room { open: false, .. } => Ok(()),
+        e => Err(e),
+    })
+    .await;
+    send(&mut r_links[1], &Wire::Code(InviteCode::generate([5; 16]))).await;
+    host.send(RoomCommand::NewCode);
+    let newer = loop {
+        if let Some(c) = host.code().await {
+            break c;
+        }
+    };
+    let heard = until(&mut w_links[1], |w| match w {
+        Wire::Code(c) if c.as_str() != code.as_str() && c.as_str() != new.as_str() => Some(c),
+        _ => None,
+    })
+    .await;
+    assert_eq!(heard.as_str(), newer.as_str(), "M passed on a code of another topic");
+}
+
+/// Close invitations (`test.js:423-426`): the code goes everywhere and nobody new finds the room; only the host can;
+/// a new code opens them again.
+#[tokio::test(start_paused = true)]
+async fn closing_invitations_clears_the_code_everywhere() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", ANYONE).await;
+    let mut m = join(&net, 2, "M", code.as_str());
+    admit(&mut host, &mut m).await;
+    m.send(RoomCommand::CloseInvites);
+    assert_eq!(m.error().await, ONLY_HOST_INVITES);
+    host.send(RoomCommand::CloseInvites);
+    let closed = |e| match e {
+        RoomEvent::Room { open: false, .. } => Ok(()),
+        e => Err(e),
+    };
+    for x in [&mut host, &mut m] {
+        x.next(closed).await;
+        assert!(x.code().await.is_none());
+    }
+    let mut g = join(&net, 3, "G", code.as_str());
+    assert_eq!(g.failed().await, NO_ROOM);
+    host.send(RoomCommand::NewCode);
+    let new = host.code().await.unwrap();
+    assert_eq!(m.code().await.unwrap().as_str(), new.as_str());
+}
+
+/// End room (`test.js:309-312`): everyone, the host too, is told and the room ends; only the host can end it or
+/// remove people, and never itself.
+#[tokio::test(start_paused = true)]
+async fn ending_the_room_closes_it_for_everyone() {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut m = join(&net, 2, "M", code.as_str());
+    admit(&mut host, &mut m).await;
+    let hk = key(1, &code);
+    m.send(RoomCommand::End);
+    assert_eq!(m.error().await, NOT_HOST);
+    m.send(RoomCommand::Kick(hk));
+    assert_eq!(m.error().await, NOT_HOST);
+    host.send(RoomCommand::Kick(hk));
+    assert_eq!(host.error().await, NOT_A_MEMBER);
+    host.send(RoomCommand::End);
+    assert_eq!(host.closed().await, ENDED);
+    assert_eq!(m.closed().await, ENDED);
+    for x in [&mut host, &mut m] {
+        while let Some(e) = timeout(WAIT, x.room.next_event()).await.unwrap() {
+            x.log.push(format!("{e:?}"));
+        }
+    }
+}
+
 // ── The same engine on the real transport ────────────────────────────────────────────────────────────────────
 
 mod local_dht {
     use std::net::SocketAddr;
 
-    use cv_watch_party::engine::{Room, RoomCommand, RoomEvent};
+    use cv_watch_party::engine::{KICKED, Room, RoomCommand, RoomEvent};
     use cv_watch_party::transport::peeroxide::{Dht, PeeroxideTransport};
 
-    use super::{ANYONE, Member, identity};
+    use super::{ANYONE, HOST_ONLY, Member, identity};
 
     async fn bootstrap() -> (SocketAddr, peeroxide_dht::hyperdht::HyperDhtHandle, libudx::UdxRuntime) {
         let runtime = libudx::UdxRuntime::new().unwrap();
@@ -882,6 +1415,50 @@ mod local_dht {
                 })
                 .await;
             assert_eq!(left, "Gus");
+            host.room.leave().await;
+        })
+        .await
+        .expect("timed out");
+    }
+
+    /// A kick and its re-key over a DHT on 127.0.0.1: the kicked member is told, the other moves to the new secret with
+    /// the host and the room goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kick_on_a_local_dht() {
+        let (at, _node, _runtime) = bootstrap().await;
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let mut host = Member {
+                room: Room::create(spawn(at), &identity(1), "Hana", HOST_ONLY).unwrap(),
+                log: vec![],
+            };
+            let code = host
+                .next(|e| match e {
+                    RoomEvent::Created { code, .. } => Ok(code),
+                    e => Err(e),
+                })
+                .await;
+            let mut guests = Vec::new();
+            for (n, name) in [(2, "Gus"), (3, "Ida")] {
+                // Members take one new request per second.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let mut g = Member {
+                    room: Room::join(spawn(at), &identity(n), name, code.as_str()).unwrap(),
+                    log: vec![],
+                };
+                let (k, _) = host.request().await;
+                host.send(RoomCommand::Approve { guest: k, allow: true });
+                g.joined().await;
+                guests.push((g, k));
+            }
+            let (mut ida, _) = guests.pop().unwrap();
+            let (mut gus, gk) = guests.pop().unwrap();
+            ida.peer().await;
+            host.send(RoomCommand::Kick(gk));
+            assert_eq!(gus.closed().await, KICKED);
+            ida.listing(gk, false).await;
+            host.send(RoomCommand::Chat("after".to_owned()));
+            assert_eq!(ida.chat().await, ("Hana".to_owned(), "after".to_owned()));
+            ida.room.leave().await;
             host.room.leave().await;
         })
         .await

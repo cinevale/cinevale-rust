@@ -3,8 +3,10 @@
 //! in ([`RoomCommand`]), events out ([`RoomEvent`]).
 //!
 //! What it does so far: create a room, join one by its invite code (the knock both ways, shared approval, tickets,
-//! the two-rooms check), the limits on strangers and requests, chat, and leaving. Kicks, re-keys and new codes (slice
-//! 8), succession (slice 9) and playback (slice 10) plug in where the code says so.
+//! the two-rooms check), the limits on strangers and requests, chat, leaving, and the host's controls (section 3.8):
+//! kicks with their re-keys, catching up a member that missed one, moving back when a followed kick loses, new invite
+//! codes, closing invitations and ending the room. Succession (slice 9) and playback (slice 10) plug in where the code
+//! says so.
 //!
 //! Owner: [`Room`] owns the actor's task and aborts it when dropped; the actor owns the transport and, in two
 //! [`JoinSet`]s, every link's reader and writer task, so dropping the actor stops all of them. Time is tokio's
@@ -21,10 +23,10 @@ use cv_room_protocol::code::InviteCode;
 use cv_room_protocol::codec::{from_bytes, to_bytes};
 use cv_room_protocol::keys::{ProofKind, Secret32, check_link_proof, link_proof, room_signing_key, room_topic};
 use cv_room_protocol::ledger::{
-    Chain, Choice, Entry, InvitePolicy, Invites, MemberKey, Op, RoomId, RoomOptions, RoomState, choose,
+    Chain, Choice, Entry, InvitePolicy, Invites, LedgerError, MemberKey, Op, RoomId, RoomOptions, RoomState, choose,
 };
 use cv_room_protocol::limits::{MAX_BROUGHT, MAX_CHAT, MAX_MEMBERS, MAX_NAME, MAX_NAME_SHOWN};
-use cv_room_protocol::roster::Ticket;
+use cv_room_protocol::roster::{Rekey, Ticket};
 use cv_room_protocol::text;
 use cv_room_protocol::wire::{Hello, Wire};
 use ed25519_dalek::SigningKey;
@@ -33,7 +35,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use zeroize::Zeroize;
 
-use crate::link::{CHAT_BURST, LinkState, Rated, State};
+use crate::link::{CHAT_BURST, CODE_BURST, LinkState, REKEY_BURST, Rated, State};
 use crate::transport::{KeyFirewall, Link, LinkInfo, LinkReceiver, LinkSender, Transport, TransportError};
 
 /// A guest waits this long to find anyone in the room (`index.js:60`); it ends only once no link is asking.
@@ -93,6 +95,25 @@ pub const NOT_LISTED: &str = "you're not on the member list yet; try again in a 
 pub const AS_MANY: &str = "you've let in as many people as you can; ask the host to let them in";
 /// Answering a request that closed meanwhile.
 pub const GONE: &str = "that join request is gone";
+/// A member asked for a new invite code (`index.js:844`).
+pub const ONLY_HOST_CODE: &str = "only the host can change the invite code";
+/// A member asked to close invitations (`index.js:1144`).
+pub const ONLY_HOST_INVITES: &str = "only the host can close invitations";
+/// A member asked to remove someone or end the room.
+pub const NOT_HOST: &str = "only the host can do that";
+/// The OS gave no random bytes for a new secret or code.
+pub const NO_RANDOM: &str = "the system gave no random numbers; try again";
+/// Removing the host itself, or a key that isn't listed.
+pub const NOT_A_MEMBER: &str = "they aren't a member of this room";
+/// What the app shows while invitations are open and the code isn't known yet ([`RoomEvent::Code`]`(None)`,
+/// `RoomPanel.qml:142`).
+pub const GETTING_CODE: &str = "Getting the invite code…";
+/// Why the room ended for us: removed by the host (`P2PBridge.cpp:347`).
+pub const KICKED: &str = "You were removed from the room";
+/// Why the room ended for us: the host ended it (`P2PBridge.cpp:348`).
+pub const ENDED: &str = "The host ended the room";
+/// Invite codes remembered by topic (`index.js:242`): only the current one matters.
+const CODES_KEPT: usize = 16;
 
 /// What the app asks of a room.
 #[derive(Debug)]
@@ -106,6 +127,14 @@ pub enum RoomCommand {
     },
     /// Send a chat message to everyone linked to us.
     Chat(String),
+    /// Host: remove this member, and everyone they brought in, for good; the room moves to a new secret.
+    Kick(MemberKey),
+    /// Host: a new invite code; the old one stops working and its open requests close.
+    NewCode,
+    /// Host: nobody new can ask to join until the next [`RoomCommand::NewCode`].
+    CloseInvites,
+    /// Host: end the room for everyone.
+    End,
     /// Leave: say goodbye, flush, close. [`Room::leave`] sends it and waits.
     Leave,
 }
@@ -175,6 +204,11 @@ pub enum RoomEvent {
         /// The text.
         text: String,
     },
+    /// The invite code to show from now on. `None`: none yet while invitations are open (show [`GETTING_CODE`]; a
+    /// member hears a new code after the state that names it), or invitations are closed (`Room { open: false }`).
+    Code(Option<InviteCode>),
+    /// The room ended for us ([`KICKED`] or [`ENDED`]); the room is gone.
+    Closed(String),
     /// Something to show while we go on (a guest: one member declined).
     Notice(String),
     /// A command was refused, or a peer misbehaved; the room goes on.
@@ -384,6 +418,24 @@ enum Inbound {
 struct InRoom {
     secret: Secret32,
     chain: Chain,
+    /// The secret we entered with, where we go back to once no kick we followed is in the chain (`index.js:151`).
+    base: Secret32,
+    /// The secret each kick we followed moved us to, by the kick entry's digest.
+    kicks: HashMap<[u8; 32], Secret32>,
+    /// The newest kick's re-key, for a member who missed it.
+    rekey: Option<Rekey>,
+}
+
+impl InRoom {
+    fn new(secret: Secret32, chain: Chain) -> Self {
+        Self {
+            base: dup(&secret),
+            secret,
+            chain,
+            kicks: HashMap::new(),
+            rekey: None,
+        }
+    }
 }
 
 /// Guest side, before we're in.
@@ -434,6 +486,17 @@ struct Peer {
     silent: bool,
     /// The order requests came in.
     requested: u64,
+    /// A listed member on another secret: how far the exchange of chains went.
+    catch_up: CatchUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUp {
+    None,
+    /// We sent ours; its proof waits in `their`.
+    Sent,
+    /// It sent its own (after ours, as an honest member's comes after its Hello).
+    Done,
 }
 
 impl Peer {
@@ -459,6 +522,12 @@ struct Actor<T: Transport> {
     code_topic: [u8; 32],
     /// Ours until it goes to the app in `Created`/`Joined`.
     code: Option<InviteCode>,
+    /// The invite codes we know, by topic, oldest first: members that missed one know only its topic.
+    codes: Vec<([u8; 32], InviteCode)>,
+    /// The invite topic we listen on.
+    announced: Option<[u8; 32]>,
+    /// The topic of the code the app shows.
+    shown: Option<[u8; 32]>,
     room: Option<InRoom>,
     looking: Option<Looking>,
     links: HashMap<u64, Peer>,
@@ -475,8 +544,8 @@ struct Actor<T: Transport> {
     commands: mpsc::Receiver<RoomCommand>,
     out: Outbox,
     banned: Arc<RwLock<HashSet<[u8; 32]>>>,
-    /// Topics to join once the handler that wants them returns.
-    topics: Vec<[u8; 32]>,
+    /// Topics to join (`true`) or leave, in order, once the handler that wants them returns.
+    topics: Vec<([u8; 32], bool)>,
     /// Set when the room has ended (failed or left): the loop stops.
     ended: bool,
 }
@@ -499,6 +568,9 @@ impl<T: Transport> Actor<T> {
             name,
             code_key: code.key(),
             code_topic: code.topic(),
+            codes: vec![(code.topic(), dup_code(&code))],
+            announced: Some(code.topic()),
+            shown: Some(code.topic()),
             code: Some(code),
             room: None,
             looking: None,
@@ -523,11 +595,8 @@ impl<T: Transport> Actor<T> {
     async fn run(mut self, start: Start) {
         match start {
             Start::Create { room, options, secret } => {
-                self.topics = vec![room_topic(&secret), self.code_topic];
-                self.room = Some(InRoom {
-                    chain: Chain::create(&self.key, room, options),
-                    secret,
-                });
+                self.topics = vec![(room_topic(&secret), true), (self.code_topic, true)];
+                self.room = Some(InRoom::new(secret, Chain::create(&self.key, room, options)));
                 if self.join_topics().await {
                     self.emit_room();
                     let topic = room_topic(&self.in_room().secret);
@@ -543,7 +612,7 @@ impl<T: Transport> Actor<T> {
                     declined: false,
                     asked: false,
                 });
-                self.topics = vec![self.code_topic];
+                self.topics = vec![(self.code_topic, true)];
                 self.join_topics().await;
             }
         }
@@ -572,17 +641,22 @@ impl<T: Transport> Actor<T> {
                 Some(_) = self.readers.join_next() => {}
                 Some(_) = self.writers.join_next() => {}
             }
-            if !self.topics.is_empty() {
-                self.join_topics().await;
+            if self.topics.is_empty() || self.join_topics().await {
+                self.show_code();
             }
             self.out.flush();
         }
         self.teardown(leaving).await;
     }
 
-    /// Joins the queued topics; `false` (and the room ends) if the network can't.
+    /// Joins and leaves the queued topics; `false` (and the room ends) if the network can't join one.
     async fn join_topics(&mut self) -> bool {
-        for topic in std::mem::take(&mut self.topics) {
+        for (topic, join) in std::mem::take(&mut self.topics) {
+            if !join {
+                // Not leaving costs only lookups on a topic nobody we want is on.
+                let _ = timeout(ENTER_TIMEOUT, self.transport.leave(topic)).await;
+                continue;
+            }
             if !matches!(timeout(ENTER_TIMEOUT, self.transport.join(topic)).await, Ok(Ok(()))) {
                 self.fail(NETWORK);
                 return false;
@@ -702,6 +776,7 @@ impl<T: Transport> Actor<T> {
             via: None,
             silent: false,
             requested: 0,
+            catch_up: CatchUp::None,
         };
         let first = if self.room.is_some() {
             self.hello(&peer, false)
@@ -721,7 +796,7 @@ impl<T: Transport> Actor<T> {
         let room = self.in_room();
         Wire::Hello(Hello {
             auth: p.proof(&room.secret, ProofKind::Auth),
-            knock: Some(p.proof(&self.code_key, ProofKind::Knock)),
+            knock: self.known_code().map(|c| p.proof(&c.key(), ProofKind::Knock)),
             name: self.name.clone(),
             chain: with_chain.then(|| room.chain.entries().to_vec()),
             ticket: self.my_ticket.clone(),
@@ -745,7 +820,14 @@ impl<T: Transport> Actor<T> {
     fn close(&mut self, id: u64, flush: bool) {
         let Some(p) = self.links.remove(&id) else { return };
         p.reader.abort();
-        if !flush {
+        if flush {
+            // A peer that doesn't read can't hold the writer open (`index.js:796`).
+            let writer = p.writer.clone();
+            self.writers.spawn(async move {
+                tokio::time::sleep(FLUSH_TIMEOUT).await;
+                writer.abort();
+            });
+        } else {
             p.writer.abort();
         }
         match p.link.state() {
@@ -830,8 +912,7 @@ impl<T: Transport> Actor<T> {
         match msg {
             Wire::Hello(h) => {
                 if !p.proves(&room.secret, ProofKind::Auth, &h.auth) {
-                    // slice 8: a listed member proving an old secret gets a CatchUp here.
-                    return self.close(id, false);
+                    return self.catch_up(id, h.auth);
                 }
                 let (key, requesting) = (p.key, p.link.state() == State::Requesting);
                 if requesting {
@@ -851,8 +932,55 @@ impl<T: Transport> Actor<T> {
                 }
             }
             Wire::Invite { knock, .. } => self.on_invite(id, &knock),
+            Wire::CatchUp { chain, rekey } => self.on_catch_up(id, chain, rekey),
             // A second member answering our own request too late: harmless.
             _ => {}
+        }
+    }
+
+    /// A Hello that doesn't prove our secret: from a listed member, one of us missed a kick while its link was down,
+    /// so both send their chain and newest re-key, and whoever is behind moves to the right secret and proves it on
+    /// this link (`index.js:482-496`). Anyone else is cut off.
+    fn catch_up(&mut self, id: u64, auth: [u8; 32]) {
+        let (Some(s), Some(p)) = (self.state(), self.links.get(&id)) else {
+            return;
+        };
+        let listed = s.members.contains(&p.key) && !s.banned.contains(&p.key);
+        if !listed || p.catch_up != CatchUp::None || p.link.state() != State::Unproven {
+            return self.close(id, false);
+        }
+        let room = self.in_room();
+        let msg = Wire::CatchUp {
+            chain: room.chain.entries().to_vec(),
+            rekey: room.rekey.as_ref().map(dup_rekey),
+        };
+        let Some(p) = self.links.get_mut(&id) else { return };
+        p.catch_up = CatchUp::Sent;
+        p.their = Some(Their {
+            auth,
+            chain: None,
+            ticket: None,
+        });
+        // Time for both sides' chains and the new proof.
+        p.link.upgrade(Instant::now());
+        self.send(id, &msg);
+    }
+
+    fn on_catch_up(&mut self, id: u64, chain: Vec<Entry>, rekey: Option<Rekey>) {
+        let (Some(s), Some(p)) = (self.state(), self.links.get(&id)) else {
+            return;
+        };
+        let listed = s.members.contains(&p.key) && !s.banned.contains(&p.key);
+        let Some(p) = self.links.get_mut(&id) else { return };
+        if !listed || std::mem::replace(&mut p.catch_up, CatchUp::Done) != CatchUp::Sent {
+            return self.close(id, false);
+        }
+        // Nothing goes back on this link until it proves the secret: a chain behind ours is answered by our CatchUp.
+        if !self.adopt(chain, None) {
+            return self.close(id, false);
+        }
+        if let Some(r) = rekey {
+            self.on_rekey(None, r);
         }
     }
 
@@ -860,8 +988,12 @@ impl<T: Transport> Actor<T> {
         let (Some(s), Some(p)) = (self.state(), self.links.get(&id)) else {
             return;
         };
-        // The knock proves the guest has the code, not just its topic.
-        if !p.proves(&self.code_key, ProofKind::Knock, knock) || s.banned.contains(&p.key) {
+        // The knock proves the guest has the current code: not just its topic, nor an old code. A member that hasn't
+        // got the current code yet can't check it, so refuses.
+        let knew = self
+            .known_code()
+            .is_some_and(|c| p.proves(&c.key(), ProofKind::Knock, knock));
+        if !knew || s.banned.contains(&p.key) {
             return self.close(id, false);
         }
         let key = p.key;
@@ -991,6 +1123,10 @@ impl<T: Transport> Actor<T> {
         if !chain_sent {
             let chain = Wire::Chain(self.in_room().chain.entries().to_vec());
             self.send(id, &chain);
+            // A guest we let in knows the code: it typed it. A member may have missed a new one (`index.js:350`).
+            if let Some(code) = self.known_code().map(dup_code) {
+                self.send(id, &Wire::Code(code));
+            }
         }
         // slice 9 sends the roster here, slice 10 our ready state and a clock ping.
         self.reconcile();
@@ -1009,10 +1145,17 @@ impl<T: Transport> Actor<T> {
         match choose(&room.chain, &theirs) {
             Choice::OtherRoom => false,
             Choice::Equivocation { by } => {
+                // The key is the signer's; whoever relayed it may be innocent (`index.js:687-692`).
                 self.out.emit(RoomEvent::Error(format!(
                     "member {} signed two different versions of the room",
                     short(&by)
                 )));
+                let current = self.state().map(|s| s.host);
+                if current != Some(by)
+                    && let Some(&signer) = self.peers.get(&by)
+                {
+                    self.misbehaved(signer, "signed two different versions of the room");
+                }
                 true
             }
             Choice::Ours { send_back } => {
@@ -1039,7 +1182,7 @@ impl<T: Transport> Actor<T> {
     }
 
     /// Keeps `next` and passes it on to every member link but `from` (not everyone links to everyone). Someone banned
-    /// before it gets nothing later (slice 8).
+    /// before it gets nothing later: it would show them the new invite topic (`index.js:676`).
     fn take_chain(&mut self, next: Chain, from: Option<u64>) {
         let Some(room) = &mut self.room else { return };
         let banned = room.chain.state().banned.clone();
@@ -1056,11 +1199,17 @@ impl<T: Transport> Actor<T> {
         }
     }
 
-    /// After the room's state changed: tell the app, refuse banned keys, drop links that can never be listed, and
-    /// (host) list who members let in.
+    /// After the room's state changed: tell the app, end the room if it ended for us, refuse banned keys, drop links
+    /// that can never be listed, follow the secret and the invite topic, and (host) list who members let in.
     fn changed(&mut self) {
         self.emit_room();
         let Some(s) = self.state() else { return };
+        if s.banned.contains(&self.me) || s.closed {
+            let why = if s.closed { ENDED } else { KICKED };
+            self.out.emit(RoomEvent::Closed(why.to_owned()));
+            self.ended = true;
+            return;
+        }
         let banned: HashSet<[u8; 32]> = s.banned.iter().map(|k| *k.as_bytes()).collect();
         let gone: Vec<(u64, bool)> = self
             .links
@@ -1082,7 +1231,149 @@ impl<T: Transport> Actor<T> {
         for (id, flush) in gone {
             self.close(id, flush);
         }
+        if let Some(room) = &self.room
+            && let Some(back) = followed(&room.chain, &room.base, &room.kicks, &room.secret)
+        {
+            let back = dup(back);
+            self.move_room(back);
+        }
+        self.listen();
         self.reconcile();
+    }
+
+    /// Moves to the room topic of `secret`; links waiting on a catch-up prove it, and are let in if their proof
+    /// matches it.
+    fn move_room(&mut self, secret: Secret32) {
+        let Some(room) = &mut self.room else { return };
+        if room.secret.expose() == secret.expose() {
+            return;
+        }
+        self.topics.push((room_topic(&room.secret), false));
+        self.topics.push((room_topic(&secret), true));
+        room.secret = secret;
+        let waiting: Vec<u64> = self
+            .links
+            .iter()
+            .filter(|(_, p)| p.catch_up != CatchUp::None && p.link.state() == State::Unproven)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in waiting {
+            let Some(p) = self.links.get(&id) else { continue };
+            let proved = p
+                .their
+                .as_ref()
+                .is_some_and(|t| p.proves(&self.in_room().secret, ProofKind::Auth, &t.auth));
+            let hello = self.hello(p, false);
+            self.send(id, &hello);
+            if proved && self.welcome(id, None, None) {
+                self.admit(id, false);
+            }
+        }
+    }
+
+    /// A kick's new secret: taken if its kick is our chain's newest and its author signed it, then passed on to every
+    /// member but `from` and the banned (`index.js:987-999`).
+    fn on_rekey(&mut self, from: Option<u64>, rekey: Rekey) {
+        let Some(room) = &mut self.room else { return };
+        if !rekey.verify(&room.chain) || rekey.secret.expose() == room.secret.expose() {
+            return;
+        }
+        let Some(kick) = room.chain.entries().get(usize::from(rekey.at)) else {
+            return;
+        };
+        room.kicks.insert(kick.digest(), dup(&rekey.secret));
+        let secret = dup(&rekey.secret);
+        room.rekey = Some(rekey);
+        self.move_room(secret);
+        self.pass_on(from, |r| r.rekey.as_ref().map(|k| Wire::Rekey(dup_rekey(k))));
+    }
+
+    /// Sends what `msg` makes of the room to every member link but `from`, never to the banned.
+    fn pass_on(&mut self, from: Option<u64>, msg: impl FnOnce(&InRoom) -> Option<Wire>) {
+        let Some(room) = &self.room else { return };
+        let Some(msg) = msg(room) else { return };
+        let bytes: Arc<[u8]> = to_bytes(&msg).into();
+        let banned = &room.chain.state().banned;
+        let to: Vec<u64> = self
+            .peers
+            .iter()
+            .filter(|(k, id)| !banned.contains(k) && Some(**id) != from)
+            .map(|(_, id)| *id)
+            .collect();
+        for id in to {
+            self.send_bytes(id, Arc::clone(&bytes));
+        }
+    }
+
+    /// The invite topic the room names: the code we came with until the host makes another, none once closed.
+    fn invite_topic(&self) -> Option<[u8; 32]> {
+        match self.state()?.invites {
+            Invites::First => Some(self.code_topic),
+            Invites::Topic(t) => Some(t),
+            Invites::Closed => None,
+        }
+    }
+
+    /// The current invite code, if we know it (a member hears it after the state that names its topic).
+    fn known_code(&self) -> Option<&InviteCode> {
+        let topic = self.invite_topic()?;
+        self.codes.iter().find(|(t, _)| *t == topic).map(|(_, c)| c)
+    }
+
+    fn remember(&mut self, code: InviteCode) {
+        self.codes.push((code.topic(), code));
+        if self.codes.len() > CODES_KEPT {
+            self.codes.remove(0);
+        }
+    }
+
+    /// Listens on the invite topic the room names; a new one closes the requests that came with the old code
+    /// (`index.js:814-830`).
+    fn listen(&mut self) {
+        let topic = self.invite_topic();
+        if topic == self.announced {
+            return;
+        }
+        if let Some(old) = self.announced {
+            self.topics.push((old, false));
+        }
+        if let Some(t) = topic {
+            self.topics.push((t, true));
+        }
+        self.announced = topic;
+        let open: Vec<u64> = self
+            .links
+            .iter()
+            .filter(|(_, p)| p.link.state() == State::Requesting)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in open {
+            self.close(id, false);
+        }
+    }
+
+    /// Tells the app the code to show once its topic is joined (or that there's none).
+    fn show_code(&mut self) {
+        if self.room.is_none() {
+            return;
+        }
+        let code = self.known_code().map(dup_code);
+        let topic = code.as_ref().map(InviteCode::topic);
+        if topic != self.shown {
+            self.shown = topic;
+            self.out.emit(RoomEvent::Code(code));
+        }
+    }
+
+    /// A member passes on the new code: believed only if it's the code of the topic the host signed (`index.js:833`).
+    fn on_code(&mut self, from: u64, code: InviteCode) {
+        let topic = code.topic();
+        if self.invite_topic() != Some(topic) || self.known_code().is_some() {
+            return;
+        }
+        let msg = Wire::Code(dup_code(&code));
+        self.remember(code);
+        self.pass_on(Some(from), |_| Some(msg));
     }
 
     /// Host: members let in by someone else join the signed list, so the room knows them when they come back; links
@@ -1120,10 +1411,16 @@ impl<T: Transport> Actor<T> {
     /// A peer sent what an honest member can't have sent.
     fn misbehaved(&mut self, id: u64, why: &str) {
         let Some(p) = self.links.get(&id) else { return };
+        let key = p.key;
         self.out
-            .emit(RoomEvent::Error(format!("disconnected {}: {why}", short(&p.key))));
-        // slice 8: the host removes a listed member for this (a kick).
-        self.close(id, false);
+            .emit(RoomEvent::Error(format!("disconnected {}: {why}", short(&key))));
+        // The host removes them for good (`index.js:954-961`); a kick that can't be made still drops the link.
+        let listed = self
+            .state()
+            .is_some_and(|s| s.host == self.me && s.members.contains(&key));
+        if !(listed && self.kick(key).is_ok()) {
+            self.close(id, false);
+        }
     }
 
     fn emit_room(&mut self) {
@@ -1157,6 +1454,16 @@ impl<T: Transport> Actor<T> {
                 // Each costs up to 256 signature checks.
                 if p.link.allow(Rated::Chain, CHAT_BURST, now) && !self.adopt(entries, Some(id)) {
                     self.misbehaved(id, "sent a forged room state");
+                }
+            }
+            Wire::Rekey(r) => {
+                if p.link.allow(Rated::Rekey, REKEY_BURST, now) {
+                    self.on_rekey(Some(id), r);
+                }
+            }
+            Wire::Code(c) => {
+                if p.link.allow(Rated::Code, CODE_BURST, now) {
+                    self.on_code(id, c);
                 }
             }
             Wire::Bye => self.close(id, false),
@@ -1258,12 +1565,9 @@ impl<T: Transport> Actor<T> {
         };
         self.my_ticket = offer.ticket.filter(|t| t.verify(&chain.state().room, &self.me));
         let topic = room_topic(&offer.secret);
-        self.room = Some(InRoom {
-            secret: offer.secret,
-            chain,
-        });
+        self.room = Some(InRoom::new(offer.secret, chain));
         self.looking = None;
-        self.topics.push(topic);
+        self.topics.push((topic, true));
         self.emit_room();
         if let Some(code) = self.code.take() {
             self.out.emit(RoomEvent::Joined { code, topic });
@@ -1317,8 +1621,85 @@ impl<T: Transport> Actor<T> {
                     self.send_bytes(id, Arc::clone(&bytes));
                 }
             }
+            RoomCommand::Kick(key) => {
+                if let Err(why) = self.kick(key) {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
+            RoomCommand::NewCode => {
+                if let Err(why) = self.new_code() {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
+            RoomCommand::CloseInvites => {
+                if let Err(why) = self.act(Op::Invite(None), ONLY_HOST_INVITES) {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
+            RoomCommand::End => {
+                if let Err(why) = self.act(Op::Close, NOT_HOST) {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
             RoomCommand::Leave => self.ended = true,
         }
+    }
+
+    /// Host: signs `op`, keeps the chain, sends it on and acts on it; `not_host` when we aren't the host. Returns
+    /// the new entry's index.
+    fn act(&mut self, op: Op, not_host: &'static str) -> Result<u16, &'static str> {
+        let s = self.state().ok_or(not_host)?;
+        if s.host != self.me {
+            return Err(not_host);
+        }
+        let next = self.in_room().chain.append(&self.key, op).map_err(|e| match e {
+            LedgerError::Full => FULL,
+            _ => NOT_A_MEMBER,
+        })?;
+        // Under MAX_OPS, so it fits.
+        let at = u16::try_from(next.entries().len() - 1).unwrap_or(u16::MAX);
+        self.take_chain(next, None);
+        self.changed();
+        Ok(at)
+    }
+
+    /// Host: removes `key` and everyone it brought in, then moves the room to a fresh secret signed for that kick and
+    /// sends it to every member left (`index.js:966-977`). The kicked get the chain, then their links close.
+    fn kick(&mut self, key: MemberKey) -> Result<(), &'static str> {
+        let mut fresh = [0; 32];
+        getrandom::fill(&mut fresh).map_err(|_| NO_RANDOM)?;
+        let secret = Secret32::new(fresh);
+        fresh.zeroize();
+        let at = self.act(Op::Kick(key), NOT_HOST)?;
+        let Some(room) = &mut self.room else { return Ok(()) };
+        // `at`, not the last entry: the host's reconcile may have listed someone after the kick.
+        if let Some(kick) = room.chain.entries().get(usize::from(at)) {
+            room.kicks.insert(kick.digest(), dup(&secret));
+        }
+        room.rekey = Some(Rekey::sign(&self.key, &room.chain.state().room, at, dup(&secret)));
+        self.move_room(secret);
+        self.pass_on(None, |r| r.rekey.as_ref().map(|k| Wire::Rekey(dup_rekey(k))));
+        Ok(())
+    }
+
+    /// Host: a new invite code, remembered before the state names it so the app never sees the code go blank, then
+    /// sent to every member (`index.js:842-850`).
+    fn new_code(&mut self) -> Result<(), &'static str> {
+        if self.state().is_none_or(|s| s.host != self.me) {
+            return Err(ONLY_HOST_CODE);
+        }
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| NO_RANDOM)?;
+        let code = InviteCode::generate(random);
+        random.zeroize();
+        let topic = code.topic();
+        self.remember(dup_code(&code));
+        if let Err(why) = self.act(Op::Invite(Some(topic)), ONLY_HOST_CODE) {
+            self.codes.retain(|(t, _)| *t != topic);
+            return Err(why);
+        }
+        self.pass_on(None, |_| Some(Wire::Code(code)));
+        Ok(())
     }
 
     fn approve(&mut self, guest: MemberKey, allow: bool) -> Result<(), &'static str> {
@@ -1383,6 +1764,43 @@ async fn write<S: LinkSender>(mut sender: S, mut queue: mpsc::Receiver<Arc<[u8]>
         }
     }
     sender.close().await;
+}
+
+fn dup(s: &Secret32) -> Secret32 {
+    Secret32::new(*s.expose())
+}
+
+fn dup_rekey(r: &Rekey) -> Rekey {
+    Rekey {
+        at: r.at,
+        secret: dup(&r.secret),
+        sig: r.sig,
+    }
+}
+
+fn dup_code(c: &InviteCode) -> InviteCode {
+    InviteCode::normalize(c.as_str()).unwrap_or_else(|| unreachable!("a code is normal"))
+}
+
+/// The secret to move back to after the chain changed, if the kick whose secret we hold is no longer in it (it was on
+/// a branch that lost): the newest kick's in the chain we followed, else the one we entered with (`index.js:1001-1011`).
+fn followed<'a>(
+    chain: &Chain,
+    base: &'a Secret32,
+    kicks: &'a HashMap<[u8; 32], Secret32>,
+    current: &Secret32,
+) -> Option<&'a Secret32> {
+    let ours: Vec<&Secret32> = chain
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.op, Op::Kick(_)))
+        .filter_map(|e| kicks.get(&e.digest()))
+        .collect();
+    let same = |s: &Secret32| s.expose() == current.expose();
+    if same(base) || ours.iter().any(|s| same(s)) {
+        return None;
+    }
+    Some(ours.last().copied().unwrap_or(base))
 }
 
 /// A key's first 12 hex characters, as the app shows it.
@@ -1469,7 +1887,7 @@ fn request_verdict(
 mod tests {
     use std::net::Ipv4Addr;
 
-    use cv_room_protocol::ledger::MediaPolicy;
+    use cv_room_protocol::ledger::{MediaPolicy, TakeoverProof};
 
     use super::*;
 
@@ -1583,6 +2001,44 @@ mod tests {
         doubled[6] = (6, ip(3), 106);
         // ip(2) holds orders 2 and 5, ip(3) holds 3, 6 and 7: the first doubled address seen gives up its newest.
         assert_eq!(request_verdict(&doubled, ip(9), None, t), Verdict::Evict(105));
+    }
+
+    /// A member that followed a kick on a branch that lost moves back: to the newest kick's secret the winning chain
+    /// still has, else to the secret it entered with (`test.js:634-690` in miniature; end to end with takeovers in
+    /// slice 9).
+    #[test]
+    fn the_secret_follows_the_winning_chain() {
+        let (host, m1) = (signer(0), signer(1));
+        let k2 = MemberKey::of(&signer(2));
+        let fork = room(InvitePolicy::HostOnly, 4);
+        let s = |n: u8| Secret32::new([n; 32]);
+        let base = s(1);
+        // The host kicked 2 (we followed: secret 2), then 3; a takeover by 1 kicked 2 on another branch (secret 9).
+        let hosts = fork.append(&host, Op::Kick(k2)).unwrap();
+        let hosts = hosts.append(&host, Op::Kick(MemberKey::of(&signer(3)))).unwrap();
+        let theirs = fork.append(&m1, Op::Succeed(TakeoverProof::Fallback)).unwrap();
+        let theirs = theirs.append(&m1, Op::Kick(k2)).unwrap();
+        let digest = |c: &Chain| c.entries().last().unwrap().digest();
+        let kicks: HashMap<[u8; 32], Secret32> = [(hosts.entries()[4].digest(), s(2)), (digest(&theirs), s(9))].into();
+        let to = |chain: &Chain, now: u8| followed(chain, &base, &kicks, &s(now)).map(|x| x.expose()[0]);
+        assert_eq!(to(&theirs, 9), None, "on the kick we followed");
+        assert_eq!(
+            to(&hosts, 9),
+            Some(2),
+            "the rogue's kick lost: the host's kick we followed"
+        );
+        assert_eq!(to(&fork, 9), Some(1), "no kick we followed: the secret we entered with");
+        assert_eq!(to(&fork, 1), None, "already there");
+        assert_eq!(
+            to(&hosts, 2),
+            None,
+            "a later kick we haven't followed yet moves nothing"
+        );
+        assert_eq!(
+            to(&hosts.append(&host, Op::Here).unwrap(), 2),
+            None,
+            "an entry after it changes nothing"
+        );
     }
 
     #[test]

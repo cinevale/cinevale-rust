@@ -23,7 +23,8 @@ crates/
                    and election rules, wire messages and their checks, text cleaning, drift; no I/O
   watch-party      `cv-watch-party`, the watch-party feature: so far its network (`transport`: the trait the room
                    engine runs on, peeroxide over our fork, an in-memory test network), the install identity, each
-                   link's state machine (`link`) and the room engine (`engine`: create, join, approve, chat, leave)
+                   link's state machine (`link`) and the room engine (`engine`: create, join, approve, chat, leave;
+                   the host's kicks with their re-keys, catch-up, new invite codes, closing invitations, ending)
   cv-app           the `cinevale` binary: starts the shared parts and the features, the window, the quit order
 fuzz/              fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
 scripts/           check.sh (every check a change passes), fuzz.sh
