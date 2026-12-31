@@ -8,18 +8,20 @@ building, the checks and the fuzz targets.
 
 ```
 crates/
-  cv-core        the shared basics: the home folder (`home`), atomic and stoppable file writes (`fs`), errors and
-                 the secret scrubber (`error`), owned threads (`task`), generation numbers for work that can be
-                 overtaken (`generation`), ids, time, names, and settings and secrets (`settings`)
-  cv-db          SQLite on one thread, every call async; per-feature migrations, an integrity check at open
-  cv-net         HTTP: replies capped as they arrive, checked redirects, public hosts only for requests nobody aimed
-  cv-ui          the look: the theme, the font, icons and the shared components (button, text field, dialog, toast)
-  cv-app-api     the feature contract: the `Feature` trait, `Services`, UI contributions
-  cv-test-hooks  the test hooks' protocol, socket server and Rust client (feature `test-hooks`)
-  cv-app         the `cinevale` binary: starts the shared parts and the features, the window, the quit order
-fuzz/            fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
-scripts/         check.sh (every check a change passes), fuzz.sh
-tests/hooks.py   a Python driver for the test hooks
+  cv-core          the shared basics: the home folder (`home`), atomic and stoppable file writes (`fs`), errors and
+                   the secret scrubber (`error`), owned threads (`task`), generation numbers for work that can be
+                   overtaken (`generation`), ids, time, names, and settings and secrets (`settings`)
+  cv-db            SQLite on one thread, every call async; per-feature migrations, an integrity check at open
+  cv-net           HTTP: replies capped as they arrive, checked redirects, public hosts only for requests nobody aimed
+  cv-player-rules  the player's rules as pure functions: links, header text, recording names, times and track
+                   labels, picture shapes, the live clock, when the controls hide, the mini player's frame
+  cv-ui            the look: the theme, the font, icons and the shared components (button, text field, dialog, toast)
+  cv-app-api       the feature contract: the `Feature` trait, `Services`, UI contributions
+  cv-test-hooks    the test hooks' protocol, socket server and Rust client (feature `test-hooks`)
+  cv-app           the `cinevale` binary: starts the shared parts and the features, the window, the quit order
+fuzz/              fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
+scripts/           check.sh (every check a change passes), fuzz.sh
+tests/hooks.py     a Python driver for the test hooks
 ```
 
 A crate that parses untrusted input does no I/O. Features will each be their own crate (`cv-<feature>`), depending on

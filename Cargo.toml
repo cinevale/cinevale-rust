@@ -45,6 +45,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal"] }
 # Web addresses (cv-net checks hosts). Already in the tree through reqwest; MIT/Apache-2.0.
 url = "2"
+# Decoding a link's file name for its title (cv-player-rules). Already in the tree through url; MIT/Apache-2.0.
+percent-encoding = "2"
 # JSON (the test hooks' commands and state). Already in the tree through GPUI; MIT/Apache-2.0.
 serde_json = "1"
 # Saving settings.toml without losing the user's comments and layout (cv-core). Same project as toml; MIT/Apache-2.0,

@@ -15,6 +15,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 cv-core = { path = "../crates/cv-core" }
 cv-net = { path = "../crates/cv-net" }
+cv-player-rules = { path = "../crates/cv-player-rules" }
 url = "2"
 
 [workspace]
@@ -37,6 +38,20 @@ bench = false
 [[bin]]
 name = "scrub"
 path = "fuzz_targets/scrub.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_url"
+path = "fuzz_targets/stream_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shape"
+path = "fuzz_targets/shape.rs"
 test = false
 doc = false
 bench = false

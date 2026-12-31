@@ -1102,6 +1102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-player-rules"
+version = "0.1.0"
+dependencies = [
+ "cv-core",
+ "percent-encoding",
+ "proptest",
+ "thiserror 2.0.28",
+ "url",
+]
+
+[[package]]
 name = "cv-test-hooks"
 version = "0.1.0"
 dependencies = [

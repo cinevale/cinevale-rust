@@ -156,6 +156,7 @@ version = "0.0.0"
 dependencies = [
  "cv-core",
  "cv-net",
+ "cv-player-rules",
  "libfuzzer-sys",
  "url",
 ]
@@ -168,6 +169,16 @@ dependencies = [
  "reqwest",
  "thiserror",
  "tokio",
+ "url",
+]
+
+[[package]]
+name = "cv-player-rules"
+version = "0.1.0"
+dependencies = [
+ "cv-core",
+ "percent-encoding",
+ "thiserror",
  "url",
 ]
 
