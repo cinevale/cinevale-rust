@@ -263,3 +263,35 @@ fn only_web_addresses_are_accepted() {
         );
     }
 }
+
+#[test]
+fn a_secret_goes_back_only_to_the_same_scheme_host_and_port() {
+    let request = Request::get(
+        "https://example.com/api",
+        100,
+        Duration::from_secs(5),
+        Reach::PublicOnly,
+    )
+    .unwrap()
+    .secret(Secret::new("abcdef0123456789"));
+    let current = Url::parse("https://example.com/api").unwrap();
+    // https to http would send the key in clear text; another port is another server.
+    for target in [
+        "http://example.com/api",
+        "https://example.com:8443/api",
+        "https://other.example/api",
+    ] {
+        let value = HeaderValue::from_str(target).unwrap();
+        assert!(
+            matches!(
+                next_hop(&current, Some(&value), &request),
+                Err(NetError::BadRedirect(_))
+            ),
+            "{target}"
+        );
+    }
+    for target in ["https://example.com/v2/api", "https://example.com:443/x", "/relative"] {
+        let value = HeaderValue::from_str(target).unwrap();
+        assert!(next_hop(&current, Some(&value), &request).is_ok(), "{target}");
+    }
+}

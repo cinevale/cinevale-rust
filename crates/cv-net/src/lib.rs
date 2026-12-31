@@ -114,7 +114,7 @@ impl Request {
     }
 
     /// Adds a header carrying a secret (an API key): it's hidden from every error and log, and the request won't
-    /// follow a redirect to another host with it.
+    /// follow a redirect to another server (scheme, host or port) with it.
     ///
     /// # Errors
     /// As [`Request::header`].
@@ -127,7 +127,7 @@ impl Request {
         Ok(self)
     }
 
-    /// Marks a secret the URL carries (a key in its query): hidden from errors, and no redirect to another host.
+    /// Marks a secret the URL carries (a key in its query): hidden from errors, and no redirect to another server.
     #[must_use]
     pub fn secret(mut self, secret: Secret) -> Self {
         self.secrets.push(secret);
@@ -257,10 +257,10 @@ fn next_hop(current: &Url, location: Option<&HeaderValue>, request: &Request) ->
         .join(location)
         .map_err(|e| NetError::BadRedirect(e.to_string()))?;
     check_scheme(&next).map_err(|_| NetError::BadRedirect(format!("a {} address", next.scheme())))?;
-    // A secret only goes back to the host it was meant for.
-    if !request.secrets.is_empty() && next.host_str() != request.url.host_str() {
+    // A secret only goes back to the server it was meant for: same scheme (never https to http), host and port.
+    if !request.secrets.is_empty() && next.origin() != request.url.origin() {
         return Err(NetError::BadRedirect(format!(
-            "another host ({})",
+            "another server ({})",
             next.host_str().unwrap_or_default()
         )));
     }
