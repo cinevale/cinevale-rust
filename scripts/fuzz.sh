@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../fuzz"
 
 seconds="${1:-600}"
 [ $# -gt 0 ] && shift
-targets="${*:-redirect public_address scrub stream_url shape codec ledger}"
+targets="${*:-redirect public_address scrub stream_url shape codec ledger wire}"
 host="$(rustc -vV | sed -n 's/^host: //p')"
 
 echo "== fmt and clippy (fuzz targets)"

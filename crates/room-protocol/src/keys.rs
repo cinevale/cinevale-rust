@@ -9,6 +9,7 @@ use ed25519_dalek::SigningKey;
 use zeroize::Zeroize;
 
 use crate::code::InviteCode;
+use crate::codec::{Decode, DecodeError, Encode, Reader, Writer};
 use crate::names::{AUTH, KNOCK, ROOM_KEY, ROOM_TOPIC, prefix};
 
 /// A 32-byte secret (a code key, a room secret, an identity seed): wiped from memory when dropped, never printed, never
@@ -38,6 +39,19 @@ impl Drop for Secret32 {
 impl std::fmt::Debug for Secret32 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Secret32(32 bytes)")
+    }
+}
+
+/// Sent raw, only to links that proved the room secret (a new member's `Admit`, a kick's re-key).
+impl Encode for Secret32 {
+    fn encode(&self, w: &mut Writer) {
+        w.bytes(&self.0);
+    }
+}
+
+impl Decode for Secret32 {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        r.array().map(Self)
     }
 }
 

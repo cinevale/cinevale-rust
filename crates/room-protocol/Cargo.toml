@@ -1,6 +1,6 @@
 [package]
 name = "cv-room-protocol"
-description = "Cinevale's watch-party protocol rules: the canonical codec, signature domains, invite codes, room keys and link proofs; no I/O"
+description = "Cinevale's watch-party protocol rules: the canonical codec, signature domains, invite codes, room keys, the room ledger, wire messages and their checks; no I/O"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ thiserror.workspace = true
 blake2.workspace = true
 zeroize.workspace = true
 ed25519-dalek.workspace = true
+unicode-general-category.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

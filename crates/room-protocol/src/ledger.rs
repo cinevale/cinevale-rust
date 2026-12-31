@@ -333,6 +333,12 @@ impl Chain {
             .unwrap_or_else(|| unreachable!("a chain is never empty"))
     }
 
+    /// The state after entry `i`.
+    #[must_use]
+    pub fn state_at(&self, i: usize) -> Option<&RoomState> {
+        self.states.get(i)
+    }
+
     /// The member the host let in that `k` descends from.
     #[must_use]
     pub fn root(&self, k: &MemberKey) -> MemberKey {
@@ -584,10 +590,7 @@ fn apply(before: Option<(&RoomState, &Entry)>, e: &Entry, i: u16) -> Result<Room
 /// Whether takeover `e` at `i` carries votes from a majority of the old host's roster, each for `e`'s author, this
 /// attempt and this roster (`roomstate.js:150-162`, plus the roster's `seq` and no more votes than needed).
 fn elected(s: &RoomState, e: &Entry, i: u16, attempt: u32, roster: &Roster, votes: &[Vote]) -> bool {
-    // A roster the host signed, listing only members (never the host), each once.
-    let listed = roster.members.iter().all(|k| *k != s.host && s.members.contains(k));
-    let unique = roster.members.iter().collect::<BTreeSet<_>>().len() == roster.members.len();
-    if !listed || !unique || !roster.verify(&s.room, &s.host) || !roster.members.contains(&e.by) {
+    if !roster.valid_for(s) || !roster.members.contains(&e.by) {
         return false;
     }
     let ballot = Ballot {
@@ -872,6 +875,18 @@ mod tests {
 
     fn replay_bytes(bytes: &[u8]) -> Result<Chain, LedgerError> {
         Chain::replay(from_bytes::<Vec<Entry>>(bytes).map_err(|_| LedgerError::Empty)?)
+    }
+
+    /// Found by the op-sequence proptest: a host that was brought in by the member it kicks stays the host.
+    #[test]
+    fn a_kick_never_removes_the_host_even_one_the_kicked_member_brought_in() {
+        let c = room(InvitePolicy::Anyone, &[]);
+        let c = by(&c, H, add_via(A, H));
+        let c = by(&c, H, Op::Handover(pk(A)));
+        let c = by(&c, A, Op::Kick(pk(H)));
+        assert_eq!(c.state().host, pk(A));
+        assert_eq!(c.state().members, vec![pk(A)]);
+        assert_eq!(c.state().banned, vec![pk(H)]);
     }
 
     #[test]
@@ -1474,7 +1489,8 @@ mod tests {
             if let Some(Op::Kick(gone)) = next.entries().last().map(|e| &e.op) {
                 assert!(!s.members.contains(gone), "a kicked key still listed");
                 assert!(
-                    s.members.iter().all(|k| !s.descends(k, gone)),
+                    // The host stays even if it descends from the kicked key (`roomstate.js`: never the host).
+                    s.members.iter().all(|k| *k == s.host || !s.descends(k, gone)),
                     "a kick left a descendant"
                 );
             }

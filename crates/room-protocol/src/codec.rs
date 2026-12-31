@@ -28,6 +28,9 @@ pub enum DecodeError {
     /// A value outside its type's range (a `bool` other than 0 or 1).
     #[error("bad value")]
     Value,
+    /// A first message from another protocol version: a later version says "this room needs a newer Cinevale".
+    #[error("protocol version {0}")]
+    Version(u16),
 }
 
 /// Appends values' encodings.
