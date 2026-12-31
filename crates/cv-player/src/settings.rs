@@ -36,6 +36,9 @@ pub struct PlayerSettings {
     pub pause_screen_delay: u8,
     /// How video is decoded.
     pub hardware_decoding: HardwareDecoding,
+    /// The audio output device (its id, from Audio ▸ Audio Device); not written: the system's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_device: Option<String>,
 }
 
 impl Default for PlayerSettings {
@@ -45,6 +48,7 @@ impl Default for PlayerSettings {
             pause_screen: true,
             pause_screen_delay: 7,
             hardware_decoding: HardwareDecoding::Auto,
+            audio_device: None,
         }
     }
 }
@@ -56,12 +60,21 @@ impl SettingsSection for PlayerSettings {
     const NAME: &'static str = "player";
 
     fn validate(&mut self) -> Vec<Fix> {
-        if PAUSE_SCREEN_DELAYS.contains(&self.pause_screen_delay) {
-            Vec::new()
-        } else {
+        let mut fixes = Vec::new();
+        if !PAUSE_SCREEN_DELAYS.contains(&self.pause_screen_delay) {
             self.pause_screen_delay = 7;
-            vec![Fix::default_used(Self::NAME, "pause_screen_delay")]
+            fixes.push(Fix::default_used(Self::NAME, "pause_screen_delay"));
         }
+        // A device id is short, one line: anything else wasn't written by the app.
+        if self
+            .audio_device
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
+        {
+            self.audio_device = None;
+            fixes.push(Fix::default_used(Self::NAME, "audio_device"));
+        }
+        fixes
     }
 }
 
@@ -88,6 +101,8 @@ impl PlaybackTab {
 
     /// Changes the settings, tells the player, and saves them; a save that fails says so.
     fn change(&mut self, change: impl FnOnce(&mut PlayerSettings), cx: &mut Context<Self>) {
+        // From the player's: the menus change some (the audio device), and a stale copy would write them back.
+        self.settings = self.player.settings(cx);
         change(&mut self.settings);
         self.player.set_settings(self.settings.clone(), cx);
         let save = cv_app_api::save_settings(self.settings.clone(), cx);
@@ -206,5 +221,16 @@ mod tests {
         assert_eq!(s.validate().len(), 1);
         assert_eq!(s.pause_screen_delay, 7);
         assert!(s.pause_screen, "a key not written keeps its default");
+        assert_eq!(s.audio_device, None);
+    }
+
+    #[test]
+    fn an_audio_device_the_app_couldnt_have_written_is_dropped() {
+        let mut s: PlayerSettings = toml::from_str("audio_device = \"coreaudio:42\"\n").expect("parses");
+        assert_eq!(s.validate().len(), 0);
+        assert_eq!(s.audio_device.as_deref(), Some("coreaudio:42"));
+        let mut s: PlayerSettings = toml::from_str("audio_device = \"a\\nb\"\n").expect("parses");
+        assert_eq!(s.validate().len(), 1);
+        assert_eq!(s.audio_device, None);
     }
 }

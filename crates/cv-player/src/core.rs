@@ -196,6 +196,13 @@ pub struct PlayerCore {
     options: Option<OpenOptions>,
     /// Where a stream comes from, for casting.
     url: Option<(StreamUrl, bool)>,
+    /// What's open, as asked for (to open it again on another audio device).
+    source: Option<Source>,
+    /// The audio output devices (id, name), listed off the UI thread, and that listing.
+    devices: Vec<(String, String)>,
+    devices_task: Option<Task<()>>,
+    /// The audio device choice being saved.
+    device_save: Option<Task<()>>,
     last: OpenId,
     decoding: DecodingChoice,
     prepared: Option<Task<()>>,
@@ -386,6 +393,10 @@ impl PlayerCore {
             cleanup: None,
             unchecked: None,
             settings: PlayerSettings::default(),
+            source: None,
+            devices: Vec::new(),
+            devices_task: None,
+            device_save: None,
             menu_view: None,
             playlist: Playlist::new(u64::try_from(now().0).unwrap_or(1)),
             queued_from: None,
@@ -631,11 +642,9 @@ impl PlayerCore {
 
     /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
     fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
-        let menus = MenuView::of(&self.state, &self.playlist, self.view).with_extras(
-            &self.chapters,
-            self.state.position,
-            self.ab,
-        );
+        let menus = MenuView::of(&self.state, &self.playlist, self.view)
+            .with_devices(&self.devices, self.settings.audio_device.as_deref())
+            .with_extras(&self.chapters, self.state.position, self.ab);
         if self.menu_view.as_ref() != Some(&menus) {
             self.menu_view = Some(menus);
             cv_app_api::refresh_menus(cx);
@@ -644,7 +653,81 @@ impl PlayerCore {
 
     /// Settings → Playback changed (or were read at start): they apply to the next open.
     pub(crate) fn set_settings(&mut self, settings: PlayerSettings) {
+        gpui_video::set_preferred_output_device(settings.audio_device.clone());
         self.settings = settings;
+    }
+
+    /// The player's settings now.
+    pub(crate) fn settings(&self) -> &PlayerSettings {
+        &self.settings
+    }
+
+    /// The audio output devices (id, name) last listed, and the one chosen (`None`: the system's default).
+    pub(crate) fn audio_devices(&self) -> (&[(String, String)], Option<&str>) {
+        (&self.devices, self.settings.audio_device.as_deref())
+    }
+
+    /// Lists the audio output devices off the UI thread (listing can take a while on Linux), for the menu.
+    pub(crate) fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let listing = cx.background_executor().spawn(async { gpui_video::output_devices() });
+        self.devices_task = Some(cx.spawn(async move |this, cx| {
+            let devices = listing.await;
+            // The player may be gone (quit).
+            let _ = this.update(cx, |core, cx| {
+                if core.devices != devices {
+                    core.devices = devices;
+                    core.menu_view = None;
+                    core.refresh_menus_if_changed(cx);
+                }
+            });
+        }));
+    }
+
+    /// Audio ▸ Audio Device ▸ one (`None`: the system's default): kept in the settings, and what's playing opens
+    /// again on it where it was.
+    pub(crate) fn set_audio_device(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.settings.audio_device == id {
+            return;
+        }
+        self.settings.audio_device = id;
+        gpui_video::set_preferred_output_device(self.settings.audio_device.clone());
+        let save = cv_app_api::save_settings(self.settings.clone(), cx);
+        self.device_save = Some(cx.spawn(async move |_, cx| {
+            if let Err(e) = save.await {
+                log::warn!("player: audio device not saved: {e}");
+                cx.update(|cx| {
+                    cv_app_api::notify_user(
+                        "Couldn't save the audio device. Check the home folder can be written.",
+                        cx,
+                    );
+                });
+            }
+        }));
+        self.reopen_here(cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Opens what's playing again, where it was and as it was (playing or paused): for a new audio device. Live
+    /// opens again at its edge. Nothing while opening or after a failure.
+    fn reopen_here(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some(source), Some(mut options)) = (self.state.open, self.source.clone(), self.options.clone())
+        else {
+            return;
+        };
+        if self.state.opening || self.state.error.is_some() {
+            return;
+        }
+        if self.live.is_none() {
+            options.start = Some(self.state.position);
+        }
+        options.play_when_open = !self.state.paused;
+        let queued = self.queued_from == Some(id);
+        match self.open(&source, options, cx) {
+            Ok(new) if queued => self.queued_from = Some(new),
+            Ok(_) => {}
+            Err(e) => cv_app_api::notify_user(e.to_string(), cx),
+        }
     }
 
     /// Now, on the live clock.
@@ -894,6 +977,7 @@ impl PlayerCore {
         self.video = None;
         self.options = None;
         self.url = None;
+        self.source = None;
         self.ended = false;
         self.chapters.clear();
         self.ab = AbLoop::default();
@@ -949,8 +1033,12 @@ impl PlayerCore {
         options: OpenOptions,
         cx: &mut Context<Self>,
     ) -> Result<OpenId, OpenError> {
+        let asked = source.clone();
         let (source, url) = Self::convert(source)?;
         let id = self.begin(options.identity.clone(), cx);
+        // A device plugged in since shows in the menu.
+        self.refresh_devices(cx);
+        self.source = Some(asked);
         self.url = url.map(|u| (u, options.live));
         self.start_or_queue(id, source, options, cx);
         Ok(id)
@@ -970,7 +1058,9 @@ impl PlayerCore {
         cx: &mut Context<Self>,
     ) -> Result<(), OpenError> {
         self.is_latest(id)?;
+        let asked = source.clone();
         let (source, url) = Self::convert(source)?;
+        self.source = Some(asked);
         self.url = url.map(|u| (u, options.live));
         self.start_or_queue(id, source, options, cx);
         Ok(())

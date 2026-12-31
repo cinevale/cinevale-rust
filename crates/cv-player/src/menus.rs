@@ -106,6 +106,14 @@ pub struct VideoSize {
     pub percent: u32,
 }
 
+/// Audio ▸ Audio Device ▸ one, by its id (`None`: System Default).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetAudioDevice {
+    /// The device's id.
+    pub id: Option<String>,
+}
+
 /// Playback ▸ Chapter ▸ one, by its place in the list.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -169,6 +177,8 @@ pub struct MenuView {
     chapter: Option<usize>,
     ab: (bool, bool),
     sized: bool,
+    devices: Vec<(String, String)>,
+    device: Option<String>,
 }
 
 impl MenuView {
@@ -200,7 +210,17 @@ impl MenuView {
             chapter: None,
             ab: (false, false),
             sized: state.video_size.is_some() && state.error.is_none(),
+            devices: Vec::new(),
+            device: None,
         }
+    }
+
+    /// With the audio output devices (id, name) and the one chosen.
+    #[must_use]
+    pub fn with_devices(mut self, devices: &[(String, String)], chosen: Option<&str>) -> Self {
+        self.devices = devices.to_vec();
+        self.device = chosen.map(str::to_owned);
+        self
     }
 
     /// With the open's chapters (the one playing at `position` checked) and its A→B loop.
@@ -249,6 +269,25 @@ fn shape_menu(
         item = item.checked(same_shape(shape, current)).disabled(!open);
         item
     })))
+}
+
+/// Audio ▸ Audio Device ▸ System Default and each device, the chosen one checked (System Default when the chosen
+/// one isn't plugged in, as that's what plays).
+fn device_menu(view: &MenuView) -> MenuItem {
+    let chosen = view
+        .device
+        .as_deref()
+        .filter(|id| view.devices.iter().any(|(d, _)| d == id));
+    MenuItem::submenu(
+        Menu::new("Audio Device").items(
+            [MenuItem::action("System Default", SetAudioDevice { id: None }).checked(chosen.is_none())]
+                .into_iter()
+                .chain(view.devices.iter().map(|(id, name)| {
+                    MenuItem::action(name.clone(), SetAudioDevice { id: Some(id.clone()) })
+                        .checked(chosen == Some(id.as_str()))
+                })),
+        ),
+    )
 }
 
 /// What A→B Loop's next press does.
@@ -379,6 +418,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::action("Mute", Mute).checked(view.muted),
             MenuItem::separator(),
             audio_tracks,
+            device_menu(view),
         ]),
         video_menu(view),
         Menu::new("Subtitles").items([
@@ -534,6 +574,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
     on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
     on!(Snapshot, |h, a, cx| h.with_core(cx, PlayerCore::snapshot));
+    on!(SetAudioDevice, |h, a, cx| {
+        let id = a.id.clone();
+        h.with_core(cx, move |core, cx| core.set_audio_device(id, cx));
+    });
     on!(FitToScreen, |h, a, cx| h.size_window(None, cx));
     on!(VideoSize, |h, a, cx| h.size_window(Some(a.percent), cx));
     on!(JumpToTime, |h, a, cx| h.with_core(cx, PlayerCore::ask_jump));

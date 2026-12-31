@@ -117,11 +117,10 @@ impl PlayerHandle {
     #[must_use]
     pub fn menu_view(&self, cx: &App) -> menus::MenuView {
         let core = self.core.read(cx);
-        menus::MenuView::of(&core.state(), core.playlist(), core.view()).with_extras(
-            core.chapters(),
-            core.state().position,
-            core.ab(),
-        )
+        let (devices, device) = core.audio_devices();
+        menus::MenuView::of(&core.state(), core.playlist(), core.view())
+            .with_devices(devices, device)
+            .with_extras(core.chapters(), core.state().position, core.ab())
     }
 
     /// File ▸ Open Folder….
@@ -189,6 +188,12 @@ impl PlayerHandle {
     /// Changes the View menu's switches.
     pub fn edit_view(&self, edit: impl FnOnce(&mut core::ViewFlags), cx: &mut App) {
         self.core.update(cx, |core, cx| core.edit_view(edit, cx));
+    }
+
+    /// The player's settings now.
+    #[must_use]
+    pub fn settings(&self, cx: &App) -> PlayerSettings {
+        self.core.read(cx).settings().clone()
     }
 
     /// Settings → Playback changed: they apply to the next open.
@@ -402,9 +407,10 @@ impl Feature for PlayerFeature {
         }
         handle.set_settings(settings, cx);
         let recordings = ctx.home.root().join(crate::record::DIR);
-        handle
-            .core
-            .update(cx, |core, cx| core.set_recordings_folder(recordings, cx));
+        handle.core.update(cx, |core, cx| {
+            core.set_recordings_folder(recordings, cx);
+            core.refresh_devices(cx);
+        });
         ctx.services
             .provide::<dyn PlayerApi>(handle.clone())
             .map_err(|e| InitError(e.to_string().into()))?;
@@ -462,6 +468,9 @@ impl Feature for PlayerFeature {
         let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         state["chapters"] = core.chapters().iter().map(|c| ms(c.start)).collect::<Vec<_>>().into();
         state["ab"] = cv_app_api::serde_json::json!([core.ab().a().map(ms), core.ab().b().map(ms)]);
+        let (devices, device) = core.audio_devices();
+        state["audio_devices"] = devices.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().into();
+        state["audio_device"] = device.into();
         Some(state)
     }
 

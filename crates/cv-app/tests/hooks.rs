@@ -1887,3 +1887,47 @@ fn the_menu_bar_in_the_window_opens_menus_and_runs_their_items() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["audio_devices"].as_array().is_some_and(|d| !d.is_empty())
+    });
+    let name = p["audio_devices"][0].as_str().unwrap().to_owned();
+    client.ok("menu", &["Audio/Mute"]).unwrap();
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["2"]).unwrap();
+    let before = player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
+    client.ok("menu", &[&format!("Audio/Audio Device/{name}")]).unwrap();
+    // Opened again, at the same place, still paused and muted.
+    let after = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["open"] != before["open"] && p["opening"] == false && p["audio_device"].is_string()
+    });
+    assert!(ms(&after, "position_ms").abs_diff(2000) <= 100, "{after}");
+    assert_eq!(
+        (after["paused"].clone(), after["muted"].clone()),
+        (true.into(), true.into())
+    );
+    let saved = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
+    assert!(saved.contains("audio_device"), "{saved}");
+    // System Default: the key goes.
+    client.ok("menu", &["Audio/Audio Device/System Default"]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["audio_device"].is_null() && p["opening"] == false
+    });
+    let saved = state_until(&mut client, Duration::from_secs(5), |_| {
+        !std::fs::read_to_string(home.path().join("settings.toml"))
+            .unwrap()
+            .contains("audio_device")
+    });
+    drop(saved);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
