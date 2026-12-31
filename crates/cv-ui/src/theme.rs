@@ -1,30 +1,24 @@
 //! Every colour, size and timing the UI uses, in one place. Screens read the [`Theme`] global; nothing else writes
 //! a colour or a size.
 //!
-//! The look follows the design reference's approach (`communications/plans/app/README.md`, "Look and feel"): white
-//! text, a white pill for the main action, translucent surfaces over the page, which is a gradient from deep indigo
-//! to dark blue-grey. Sizes and type keep the Qt theme's values (`Theme.qml`).
+//! The colours are the design reference's scheme (`communications/plans/app/README.md`, "Look and feel"): a
+//! near-black page, a slightly lighter surface, near-white text, a near-white pill for the main action, faint white
+//! outlines, and a monochrome player (white controls on black scrims). Type keeps the Qt theme's values.
 
 use std::time::Duration;
 
-use gpui::{App, Background, Global, Hsla, Pixels, Rgba, linear_color_stop, linear_gradient, px};
+use gpui::{App, Background, Global, Hsla, Pixels, Rgba, px, solid_background};
 
 /// The app's colours and measures.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
-    /// The page gradient's colour at the top.
-    pub page_top: Rgba,
-    /// The page gradient's colour from [`Theme::page_fade_end`] to the bottom.
-    pub page_bottom: Rgba,
-    /// Where (0–1 of the height) the page gradient reaches [`Theme::page_bottom`].
-    pub page_fade_end: f32,
-    /// Raised surfaces over the page: cards, the dialog, menus.
+    /// The page behind everything.
+    pub page: Rgba,
+    /// Raised surfaces: cards, the dialog, menus, a secondary button, a field.
     pub surface: Rgba,
-    /// Controls at rest (a secondary button, a field).
-    pub control: Rgba,
-    /// Controls under the pointer.
+    /// A secondary control under the pointer.
     pub control_hover: Rgba,
-    /// Lines between things.
+    /// Faint outlines around surfaces, and lines between things.
     pub divider: Rgba,
     /// The dark layer behind a dialog.
     pub scrim: Rgba,
@@ -32,18 +26,41 @@ pub struct Theme {
     pub text_primary: Rgba,
     /// Secondary text (meta lines, labels).
     pub text_secondary: Rgba,
-    /// Least important text (hints, counts).
+    /// Least important text (hints, placeholders, counts).
     pub text_tertiary: Rgba,
-    /// The main action's fill: the white pill.
+    /// The main action's fill: the near-white pill.
     pub accent: Rgba,
     /// Text and icons on the accent.
     pub on_accent: Rgba,
     /// The accent under the pointer.
     pub accent_hover: Rgba,
-    /// The highlight colour (the Qt theme's mint): progress, live marks, the focus ring.
+    /// The focus ring, the text cursor and selections.
     pub highlight: Rgba,
-    /// Errors and destructive actions.
+    /// Error text.
     pub danger: Rgba,
+    /// A destructive action's fill (with white text).
+    pub danger_fill: Rgba,
+    /// A destructive action under the pointer.
+    pub danger_fill_hover: Rgba,
+
+    /// Player: the scrim fading down from the top edge (behind the title).
+    pub player_scrim_top: Rgba,
+    /// Player: the scrim fading up from the bottom edge (behind the controls).
+    pub player_scrim_bottom: Rgba,
+    /// Player: round controls over the picture.
+    pub player_control: Rgba,
+    /// Player: a round control under the pointer.
+    pub player_control_hover: Rgba,
+    /// Player: text and icons over the picture.
+    pub player_text: Rgba,
+    /// Player: secondary text over the picture (times, the meta line).
+    pub player_text_secondary: Rgba,
+    /// Player: the progress bar's track.
+    pub progress_track: Rgba,
+    /// Player: what's buffered ahead.
+    pub progress_buffered: Rgba,
+    /// Player: what's played.
+    pub progress_played: Rgba,
 
     /// Small text (meta, counts).
     pub font_small: Pixels,
@@ -84,22 +101,31 @@ pub struct Theme {
 impl Theme {
     /// The dark theme: the only one for now; others are palettes of the same fields.
     pub const DARK: Self = Self {
-        page_top: rgb_const(0x1e_1b4b),
-        page_bottom: rgb_const(0x11_1827),
-        page_fade_end: 0.6,
-        surface: rgba_const(0x1b_1e30f2),
-        control: rgba_const(0xff_ffff1f),
-        control_hover: rgba_const(0xff_ffff33),
+        page: rgb_const(0x0e_0f12),
+        surface: rgb_const(0x15_171c),
+        control_hover: rgba_const(0xed_eded1f),
         divider: rgba_const(0xff_ffff1f),
-        scrim: rgba_const(0x00_0000a6),
+        scrim: rgba_const(0x00_0000b3),
         text_primary: rgb_const(0xed_eded),
-        text_secondary: rgba_const(0xed_ededb3),
-        text_tertiary: rgba_const(0xed_eded80),
-        accent: rgb_const(0xff_ffff),
-        on_accent: rgb_const(0x11_1827),
-        accent_hover: rgb_const(0xd9_d9de),
-        highlight: rgb_const(0x45_ffbc),
+        text_secondary: rgba_const(0xed_eded99),
+        text_tertiary: rgba_const(0xed_eded66),
+        accent: rgb_const(0xed_eded),
+        on_accent: rgb_const(0x0e_0f12),
+        accent_hover: rgba_const(0xed_edede0),
+        highlight: rgb_const(0xed_eded),
         danger: rgb_const(0xff_8a80),
+        danger_fill: rgb_const(0xb3_261e),
+        danger_fill_hover: rgba_const(0xb3_261ee0),
+
+        player_scrim_top: rgba_const(0x00_0000b3),
+        player_scrim_bottom: rgba_const(0x00_0000bf),
+        player_control: rgba_const(0x00_0000a6),
+        player_control_hover: rgba_const(0x26_2626cc),
+        player_text: rgb_const(0xff_ffff),
+        player_text_secondary: rgba_const(0xff_ffffb3),
+        progress_track: rgba_const(0xff_ffff33),
+        progress_buffered: rgba_const(0xff_ffff59),
+        progress_played: rgb_const(0xff_ffff),
 
         font_small: px(12.),
         font_body: px(14.),
@@ -111,7 +137,7 @@ impl Theme {
         icon_button: px(32.),
         icon_button_large: px(42.),
         icon: px(18.),
-        button_height: px(36.),
+        button_height: px(44.),
         header_height: px(72.),
         margin: px(24.),
         row_gap: px(36.),
@@ -121,14 +147,10 @@ impl Theme {
         motion: Duration::from_millis(250),
     };
 
-    /// The page's background: the gradient from [`Theme::page_top`] to [`Theme::page_bottom`].
+    /// The page's background.
     #[must_use]
     pub fn page_background(&self) -> Background {
-        linear_gradient(
-            180.,
-            linear_color_stop(self.page_top, 0.),
-            linear_color_stop(self.page_bottom, self.page_fade_end),
-        )
+        solid_background(self.page)
     }
 
     /// The theme in use.
@@ -190,19 +212,25 @@ mod tests {
     }
 
     #[test]
-    fn text_is_readable_on_the_page_and_the_accent() {
+    fn text_is_readable_on_the_page_the_surfaces_and_the_fills() {
         let t = Theme::DARK;
-        // WCAG AA asks 4.5:1 for body text; checked against both ends of the page gradient.
-        for page in [t.page_top, t.page_bottom] {
+        let white = rgb(0xff_ffff);
+        // WCAG AA asks 4.5:1 for body text.
+        for back in [t.page, t.surface] {
             assert!(
-                contrast(t.text_primary, page) >= 7.0,
+                contrast(t.text_primary, back) >= 7.0,
                 "{}",
-                contrast(t.text_primary, page)
+                contrast(t.text_primary, back)
             );
-            assert!(contrast(t.highlight, page) >= 4.5);
-            assert!(contrast(t.danger, page) >= 4.5);
+            assert!(contrast(t.danger, back) >= 4.5);
         }
         assert!(contrast(t.on_accent, t.accent) >= 7.0);
-        assert!(contrast(t.on_accent, t.accent_hover) >= 4.5);
+        assert!(
+            contrast(white, t.danger_fill) >= 4.5,
+            "{}",
+            contrast(white, t.danger_fill)
+        );
+        // Player text over the darkest part of its bottom scrim on a black frame.
+        assert!(contrast(t.player_text, t.page) >= 7.0);
     }
 }

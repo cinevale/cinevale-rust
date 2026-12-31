@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cv_ui::{
     Assets, ButtonKind, Dialog, DialogEvent, FONT_FAMILY, Icon, IconButtonSize, TextField, TextFieldEvent, Theme,
-    Toasts, button, icon_button,
+    Toasts, button, icon_button, player_button, progress_bar,
 };
 use gpui::{
     App, Bounds, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement, Render,
@@ -92,6 +92,7 @@ impl Gallery {
 }
 
 impl Render for Gallery {
+    #[allow(clippy::too_many_lines, reason = "the whole example screen, laid out in one place")]
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
         let label = |text: &'static str| div().text_size(t.font_small).text_color(t.text_tertiary).child(text);
@@ -170,6 +171,14 @@ impl Render for Gallery {
                             .flex()
                             .flex_col()
                             .gap(t.gap)
+                            .child(label("PLAYER"))
+                            .child(player_preview(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.gap)
                             .child(label("DIALOG AND TOAST"))
                             .child(
                                 row()
@@ -194,6 +203,98 @@ impl Render for Gallery {
     }
 }
 
+/// The player's colours over a stand-in picture: the top and bottom scrims, the title, the progress bar and the round
+/// controls.
+fn player_preview(cx: &mut Context<Gallery>) -> impl IntoElement {
+    let t = *Theme::get(cx);
+    let controls = [
+        Icon::Rewind,
+        Icon::Pause,
+        Icon::FastForward,
+        Icon::SpeakerHigh,
+        Icon::Subtitles,
+        Icon::CornersOut,
+    ];
+    div()
+        .relative()
+        .w(px(640.))
+        .h(px(360.))
+        .rounded(t.radius_tile)
+        .overflow_hidden()
+        // A stand-in for a frame of video: a dusk sky.
+        .bg(gpui::linear_gradient(
+            160.,
+            gpui::linear_color_stop(gpui::rgb(0x3d_6c8f), 0.),
+            gpui::linear_color_stop(gpui::rgb(0xc9_8a4b), 1.),
+        ))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(110.))
+                .bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(t.player_scrim_top, 0.),
+                    gpui::linear_color_stop(gpui::rgba(0x0000_0000), 1.),
+                ))
+                .p(px(16.))
+                .child(
+                    div()
+                        .text_size(t.font_title)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.player_text)
+                        .child("Sintel"),
+                )
+                .child(
+                    div()
+                        .text_size(t.font_small)
+                        .text_color(t.player_text_secondary)
+                        .child("2010 · 15 min"),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(140.))
+                .bg(gpui::linear_gradient(
+                    0.,
+                    gpui::linear_color_stop(t.player_scrim_bottom, 0.),
+                    gpui::linear_color_stop(gpui::rgba(0x0000_0000), 1.),
+                ))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .gap(px(10.))
+                .p(px(16.))
+                .child(progress_bar(0.42, 0.6, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .children(
+                            controls
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &c)| player_button(("player", i), c, px(40.), cx)),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(t.font_small)
+                                .text_color(t.player_text_secondary)
+                                .child("6:18 / 14:48"),
+                        ),
+                ),
+        )
+}
+
 fn main() {
     let open_dialog = std::env::args().any(|a| a == "--dialog");
     let show_toast = std::env::args().any(|a| a == "--toast");
@@ -204,7 +305,7 @@ fn main() {
             if let Err(e) = cv_ui::init(cx) {
                 eprintln!("the UI font couldn't be loaded: {e:#}");
             }
-            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            let bounds = Bounds::centered(None, size(px(1280.), px(1180.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..WindowOptions::default()

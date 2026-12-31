@@ -456,7 +456,7 @@ impl Render for TextField {
             .flex()
             .items_center()
             .rounded(t.radius_tile)
-            .bg(t.control)
+            .bg(t.surface)
             .border_1()
             .border_color(if focused { t.highlight } else { t.divider })
             .font_family(FONT_FAMILY)

@@ -20,11 +20,12 @@ pub enum ButtonKind {
 }
 
 impl ButtonKind {
+    /// Fill, fill under the pointer, text.
     fn colours(self, t: &Theme) -> (Rgba, Rgba, Rgba) {
         match self {
             Self::Primary => (t.accent, t.accent_hover, t.on_accent),
-            Self::Secondary => (t.control, t.control_hover, t.text_primary),
-            Self::Danger => (t.danger, t.accent_hover, t.on_accent),
+            Self::Secondary => (t.surface, t.control_hover, t.text_primary),
+            Self::Danger => (t.danger_fill, t.danger_fill_hover, t.player_text),
         }
     }
 }
@@ -56,6 +57,10 @@ pub fn button(
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(move |s| s.bg(hover));
+    // A secondary pill is the surface colour, set off from the page by a faint outline.
+    if kind == ButtonKind::Secondary {
+        b = b.border_1().border_color(t.divider);
+    }
     if let Some(i) = icon_before {
         b = b.child(icon(i, px(16.), fg));
     }
@@ -87,10 +92,64 @@ pub fn icon_button(id: impl Into<ElementId>, which: Icon, size: IconButtonSize, 
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(t.control)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.divider)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .child(icon(which, glyph, t.text_primary))
+}
+
+/// A round control over the video: a white icon on a dark, see-through disc.
+#[must_use]
+pub fn player_button(id: impl Into<ElementId>, which: Icon, diameter: Pixels, cx: &App) -> Stateful<Div> {
+    let t = Theme::get(cx);
+    let hover = t.player_control_hover;
+    div()
+        .id(id)
+        .size(diameter)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(t.player_control)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon(which, diameter * 0.5, t.player_text))
+}
+
+/// The player's progress bar: the track, what's buffered ahead and what's played, each a share of the whole (clamped
+/// to 0–1).
+#[must_use]
+pub fn progress_bar(played: f32, buffered: f32, cx: &App) -> Div {
+    let t = Theme::get(cx);
+    let share = |v: f32| gpui::relative(if v.is_finite() { v.clamp(0., 1.) } else { 0. });
+    div()
+        .relative()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .bg(t.progress_track)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .w(share(buffered))
+                .rounded_full()
+                .bg(t.progress_buffered),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .w(share(played))
+                .rounded_full()
+                .bg(t.progress_played),
+        )
 }
 
 /// An icon at `size`, drawn in `color`.
