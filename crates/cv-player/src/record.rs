@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use cv_app_api::player::RecordKind;
 use cv_core::time::UnixMillis;
 use cv_player_rules::LocalStamp;
-use cv_player_rules::limits::RECORDING_EMPTY;
 use cv_player_rules::recording_file_name;
+use gpui_video::Recorded;
 
 /// The recordings folder, in the app's home.
 pub const DIR: &str = "recordings";
@@ -63,6 +63,15 @@ pub enum Settled {
     Nothing,
     /// Writing failed (the reason, for the log); no file is left.
     Failed(String),
+}
+
+/// How wide a recording's picture is at most.
+pub const PICTURE_WIDTH: u32 = 640;
+
+/// The picture's path for the recording at `media`: the same name, `.jpg`.
+#[must_use]
+pub fn picture_path(media: &Path) -> PathBuf {
+    media.with_extension("jpg")
 }
 
 /// The note's path for the recording at `media`: the same name, `.json`.
@@ -118,7 +127,11 @@ pub fn free_path(dir: &Path, title: &str, stamp: &LocalStamp) -> io::Result<Path
     for n in 1..=100 {
         let path = dir.join(recording_file_name(title, stamp, n));
         let part = part_path(&path);
-        if !path.try_exists()? && !part.try_exists()? && !note_path(&path).try_exists()? {
+        let taken = [path.as_path(), part.as_path(), &note_path(&path), &picture_path(&path)];
+        if !taken
+            .iter()
+            .try_fold(false, |any, p| p.try_exists().map(|e| any || e))?
+        {
             return Ok(path);
         }
     }
@@ -132,21 +145,24 @@ fn part_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// After the finish: a file missing or smaller than [`RECORDING_EMPTY`] caught nothing (`MpvPlayer.cpp:998`) and is
-/// removed; otherwise its note is written beside it, atomically. The note last: it's what makes the recording
-/// "saved", so a crash before it leaves a recording without one, which the library lists by name and date.
+/// After the finish: nothing caught leaves nothing (gpui-video kept no file); a recording gets its picture
+/// (`<name>.jpg`, a frame near its end, G7) and then its note, atomically, with the length the recorder reports. The
+/// note last: it's what makes the recording "saved", so a crash before it leaves a recording without one, which the
+/// library lists by name and date. A picture that can't be made is only logged.
 #[must_use]
-pub fn settle(finished: Result<PathBuf, String>, note: &Note) -> Settled {
-    let path = match finished {
-        Ok(path) => path,
+pub fn settle(finished: Result<Recorded, String>, note: &Note) -> Settled {
+    let (path, length) = match finished {
+        Ok(Recorded::Saved { path, length }) => (path, length),
+        Ok(Recorded::Nothing) => return Settled::Nothing,
         Err(why) => return Settled::Failed(why),
     };
-    let size = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
-    if size < RECORDING_EMPTY {
-        // Ours (just written by the recorder); a missing file is fine.
-        let _ = std::fs::remove_file(&path);
-        return Settled::Nothing;
+    if let Err(e) = gpui_video::save_thumbnail(&path, &picture_path(&path), PICTURE_WIDTH) {
+        log::warn!("player: no picture for the recording: {e}");
     }
+    let note = Note {
+        duration: length.as_secs_f64(),
+        ..note.clone()
+    };
     match cv_core::fs::write_atomic(&note_path(&path), &note.to_json()) {
         Ok(()) => Settled::Saved(path),
         // The recording is kept: listed by its name and date without a note.
@@ -237,16 +253,17 @@ mod tests {
     #[test]
     fn nothing_caught_leaves_nothing_and_a_recording_gets_its_note() {
         let dir = tempfile::tempdir().unwrap();
-        let small = dir.path().join("small.mkv");
-        std::fs::write(&small, vec![0; 100]).unwrap();
-        assert_eq!(settle(Ok(small.clone()), &note()), Settled::Nothing);
-        assert!(!small.exists() && !note_path(&small).exists());
-        let missing = dir.path().join("missing.mkv");
-        assert_eq!(settle(Ok(missing), &note()), Settled::Nothing);
+        assert_eq!(settle(Ok(Recorded::Nothing), &note()), Settled::Nothing);
 
         let big = dir.path().join("big.mkv");
         std::fs::write(&big, vec![0; 8192]).unwrap();
-        assert_eq!(settle(Ok(big.clone()), &note()), Settled::Saved(big.clone()));
+        let saved = Recorded::Saved {
+            path: big.clone(),
+            length: std::time::Duration::from_millis(12_345_678 / 1000),
+        };
+        // Not a real video: no picture, which is only logged; the note is still written.
+        assert_eq!(settle(Ok(saved), &note()), Settled::Saved(big.clone()));
+        assert!(!picture_path(&big).exists());
         let written: serde_json::Value = serde_json::from_slice(&std::fs::read(note_path(&big)).unwrap()).unwrap();
         assert_eq!(
             written,
@@ -255,7 +272,8 @@ mod tests {
                 "title": "Big \"Buck\" Bunny",
                 "source": "stream",
                 "started": 1_798_700_000_000_i64,
-                "duration": 12.346,
+                // The length the recorder reports, not the note's own.
+                "duration": 12.345,
             })
         );
         assert_eq!(

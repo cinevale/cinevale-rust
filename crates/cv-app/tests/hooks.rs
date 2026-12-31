@@ -1151,8 +1151,10 @@ fn recording_saves_a_file_and_its_note_and_ends_with_what_plays() {
     client.ok("player.play", &[]).unwrap();
     client.ok("hover", &["player"]).unwrap();
     client.ok("key", &["r"]).unwrap();
-    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    let p = player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
     assert!(on_screen(&mut client, "player-rec"), "the REC badge");
+    // Past a keyframe (one a second in this clip): recordings start at the first after the press.
+    past_a_keyframe(&mut client, &p);
     client.ok("click", &["player-rec"]).unwrap();
     player_until(&mut client, Duration::from_secs(10), |p| {
         p["recording"] == false && p["finishing"] == 0
@@ -1164,6 +1166,12 @@ fn recording_saves_a_file_and_its_note_and_ends_with_what_plays() {
         "the toast's Show in folder button"
     );
     let files = saved_until(home.path(), 1, Duration::from_secs(10));
+    assert!(
+        files
+            .iter()
+            .any(|f| Path::new(f).extension().is_some_and(|x| x == "jpg")),
+        "the recording's picture: {files:?}"
+    );
     let note_name = files
         .iter()
         .find(|f| Path::new(f).extension().is_some_and(|x| x == "json"))
@@ -1185,8 +1193,11 @@ fn recording_saves_a_file_and_its_note_and_ends_with_what_plays() {
     }
 
     // A recording ends with a new open.
+    client.ok("player.seek", &["0"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
     client.ok("player.record", &["on"]).unwrap();
-    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    let p = player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    past_a_keyframe(&mut client, &p);
     open_clip(&mut client);
     player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == false);
     saved_until(home.path(), 2, Duration::from_secs(10));
@@ -1199,6 +1210,33 @@ fn recording_saves_a_file_and_its_note_and_ends_with_what_plays() {
     player_until(&mut client, Duration::from_secs(20), |p| p["recording"] == false);
     saved_until(home.path(), 3, Duration::from_secs(10));
     assert!(recordings(home.path()).contains(&"mine.txt".to_owned()));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// Waits until playback has moved 1.2 s past `p` (the test clip has a keyframe a second).
+fn past_a_keyframe(client: &mut Client, p: &Value) {
+    let at = ms(p, "position_ms");
+    player_until(client, Duration::from_secs(20), |p| ms(p, "position_ms") > at + 1200);
+}
+
+#[test]
+fn a_recording_stopped_at_once_says_nothing_was_recorded() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    open_clip(&mut client);
+    client.ok("player.seek", &["0.5"]).unwrap();
+    // Paused: no keyframe after the press is ever reached.
+    client.ok("player.record", &["on"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    client.ok("player.record", &["off"]).unwrap();
+    toast_until(&mut client, "Nothing could be recorded", Duration::from_secs(10));
+    player_until(&mut client, Duration::from_secs(10), |p| p["finishing"] == 0);
+    assert!(recordings(home.path()).is_empty(), "{:?}", recordings(home.path()));
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
