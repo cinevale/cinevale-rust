@@ -172,7 +172,7 @@ impl Render for Toasts {
                     .font_weight(FontWeight::NORMAL)
                     .child(message)
                     .child(
-                        icon_button("toast-close", Icon::X, IconButtonSize::Normal, cx).on_click(cx.listener(
+                        icon_button("toast-close", Icon::X, IconButtonSize::Normal, "Close", cx).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.queue.dismiss(Instant::now());
                                 this.schedule(cx);

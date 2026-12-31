@@ -162,6 +162,18 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
             })??;
             Ok(json!({ "x": f32::from(at.x), "y": f32::from(at.y) }))
         }
+        "hover" => {
+            let id = arg(command, 0, "an element id")?.to_owned();
+            fresh_frame(window, cx).await?;
+            let at = on_window(window, cx, |window, cx| -> Result<Point<gpui::Pixels>, String> {
+                let bounds = cv_ui::test_ids::find(cx, &id)
+                    .ok_or_else(|| format!("no element {id:?} on screen (see \"elements\" in state)"))?;
+                let at = bounds.center();
+                move_to(window, at, cx);
+                Ok(at)
+            })??;
+            Ok(json!({ "x": f32::from(at.x), "y": f32::from(at.y) }))
+        }
         "screenshot" => {
             let path = PathBuf::from(arg(command, 0, "an absolute path for the PNG")?);
             if !path.is_absolute() {
@@ -198,7 +210,7 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         name => match name.split_once('.') {
             Some((feature, cmd)) => feature_command(feature, cmd, &command.args, cx),
             None => Err(format!(
-                "unknown command {name:?}: ping, state, key, type, click, screenshot, wait, quit, or <feature>.<command>"
+                "unknown command {name:?}: ping, state, key, type, click, hover, screenshot, wait, quit, or <feature>.<command>"
             )),
         },
     }
@@ -274,16 +286,22 @@ async fn fresh_frame(window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<(
 }
 
 /// Moves the pointer to `at`, presses and releases the left button there.
-fn click(window: &mut gpui::Window, at: Point<gpui::Pixels>, cx: &mut App) {
-    let modifiers = Modifiers::default();
+/// Moves the pointer to `at`, as the mouse would (what's under it shows its hover state and, after a moment, its
+/// tooltip).
+fn move_to(window: &mut gpui::Window, at: Point<gpui::Pixels>, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position: at,
             pressed_button: None,
-            modifiers,
+            modifiers: Modifiers::default(),
         }),
         cx,
     );
+}
+
+fn click(window: &mut gpui::Window, at: Point<gpui::Pixels>, cx: &mut App) {
+    let modifiers = Modifiers::default();
+    move_to(window, at, cx);
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             button: MouseButton::Left,

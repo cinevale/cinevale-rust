@@ -75,6 +75,27 @@ fn has_display() -> bool {
     true
 }
 
+/// Whether element `id` is on screen now.
+fn on_screen(client: &mut Client, id: &str) -> bool {
+    let state = client.ok("state", &[]).unwrap();
+    state["elements"].as_array().unwrap().iter().any(|e| e == id)
+}
+
+/// Rests the pointer on element `target` until element `shows` comes on screen (a tooltip, after its delay), up to
+/// `limit`. The hover is repeated as it waits: on a desktop, a real mouse move sends the app the real pointer, which
+/// cancels the hover. (Repeating it doesn't restart the delay while the pointer stays put.)
+fn hover_until_shown(client: &mut Client, target: &str, shows: &str, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        client.ok("hover", &[target]).unwrap();
+        if on_screen(client, shows) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 fn page(client: &mut Client) -> String {
     client.ok("state", &[]).unwrap()["page"].as_str().unwrap().to_owned()
 }
@@ -120,6 +141,23 @@ fn the_hooks_drive_the_app_like_a_user() {
 
     client.ok("key", &["escape"]).unwrap();
     client.ok("wait", &["page==home", "5s"]).unwrap();
+    // Settings' Back button leaves it too.
+    client.ok("click", &["header-settings"]).unwrap();
+    client.ok("click", &["settings-back"]).unwrap();
+    client.ok("wait", &["page==home", "5s"]).unwrap();
+
+    // An icon button names itself in a tooltip when the pointer rests on it.
+    assert!(!on_screen(&mut client, "tooltip"));
+    assert!(
+        hover_until_shown(&mut client, "header-settings", "tooltip", Duration::from_secs(10)),
+        "no tooltip"
+    );
+    let hovered = home.path().join("tooltip.png");
+    client.ok("screenshot", &[hovered.to_str().unwrap()]).unwrap();
+    if let Some(keep) = std::env::var_os("CV_KEEP_SCREENSHOTS") {
+        std::fs::copy(&hovered, Path::new(&keep).join("tooltip.png")).unwrap();
+        std::fs::copy(&shot, Path::new(&keep).join("settings.png")).unwrap();
+    }
 
     // An element that isn't on screen is an error, not a click somewhere else.
     let err = client.call("click", &["settings-tab-0"]).unwrap().unwrap_err();

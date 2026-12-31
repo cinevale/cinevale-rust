@@ -98,9 +98,11 @@ impl Render for Gallery {
         let label = |text: &'static str| div().text_size(t.font_small).text_color(t.text_tertiary).child(text);
         let row = || div().flex().flex_row().flex_wrap().items_center().gap(t.gap);
         let icons = Icon::ALL.iter().enumerate().map(|(i, &icon)| {
-            icon_button(("icon", i), icon, IconButtonSize::Normal, cx).on_click(cx.listener(move |this, _, _, cx| {
-                this.toasts.update(cx, |t, cx| t.show(format!("{icon:?}"), cx));
-            }))
+            icon_button(("icon", i), icon, IconButtonSize::Normal, format!("{icon:?}"), cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.toasts.update(cx, |t, cx| t.show(format!("{icon:?}"), cx));
+                },
+            ))
         });
 
         div()
@@ -152,8 +154,20 @@ impl Render for Gallery {
                     .child(
                         div().flex().flex_col().gap(t.gap).child(label("ICON BUTTONS")).child(
                             row()
-                                .child(icon_button("drawer", Icon::CaretLeft, IconButtonSize::Large, cx))
-                                .child(icon_button("settings", Icon::Gear, IconButtonSize::Large, cx))
+                                .child(icon_button(
+                                    "drawer",
+                                    Icon::CaretLeft,
+                                    IconButtonSize::Large,
+                                    "More",
+                                    cx,
+                                ))
+                                .child(icon_button(
+                                    "settings",
+                                    Icon::Gear,
+                                    IconButtonSize::Large,
+                                    "Settings",
+                                    cx,
+                                ))
                                 .children(icons),
                         ),
                     )
@@ -282,7 +296,7 @@ fn player_preview(cx: &mut Context<Gallery>) -> impl IntoElement {
                             controls
                                 .iter()
                                 .enumerate()
-                                .map(|(i, &c)| player_button(("player", i), c, px(40.), cx)),
+                                .map(|(i, &c)| player_button(("player", i), c, px(40.), format!("{c:?}"), cx)),
                         )
                         .child(div().flex_1())
                         .child(

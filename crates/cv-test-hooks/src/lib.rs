@@ -1,6 +1,6 @@
 //! Cinevale's test hooks (`foundation/PLAN.md` §3.8): a socket in the app's home that drives the app the way a user
-//! would (keys, typing, clicks on elements by their id), reads its state as JSON, waits on that state and takes
-//! screenshots. Only in builds with the `test-hooks` feature, never in a build for users.
+//! would (keys, typing, clicks and pointer moves on elements by their id), reads its state as JSON, waits on that
+//! state and takes screenshots. Only in builds with the `test-hooks` feature, never in a build for users.
 //!
 //! The protocol: connect to the socket named in `<home>/hooks.json`, send the token from that file as the first
 //! line, then one JSON command per line (`{"cmd":"click","args":["header-settings"]}`); each gets one JSON answer

@@ -24,8 +24,8 @@ contract (and how to add a feature); `docs/build.md` covers building, the checks
 
 Development-only features (never in a build for users):
 
-- `test-hooks`: a socket in the app's home that drives the app as a user would, for tests: click elements by id,
-  press keys, type, read the state as JSON, wait on it, take screenshots. `tests/hooks.py` drives it from Python,
+- `test-hooks`: a socket in the app's home that drives the app as a user would, for tests: click or hover elements
+  by id, press keys, type, read the state as JSON, wait on it, take screenshots. `tests/hooks.py` drives it from Python,
   `cv_test_hooks::client` from Rust (`crates/cv-app/tests/hooks.rs`). Always run it with a scratch home:
 
   ```sh

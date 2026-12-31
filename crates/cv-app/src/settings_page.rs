@@ -1,11 +1,11 @@
-//! Settings: a title, a row of tabs, the open tab. A tab shows only when the build has something for it: features add
+//! Settings: a title, a row of tabs, the open tab, and Back (as Escape). A tab shows only when the build has something for it: features add
 //! theirs ([`cv_app_api::SettingsTabSpec`]), and About is always last.
 //!
 //! When the settings file couldn't be used as written, or a feature couldn't start, the page says so (AGENTS.md
 //! section 8).
 
 use cv_app_api::{SettingsTabSpec, ViewBuilder};
-use cv_ui::{Theme, faded};
+use cv_ui::{ButtonKind, Theme, button, faded};
 use gpui::{
     AnyView, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, px,
@@ -156,7 +156,12 @@ impl Render for SettingsPage {
                     ),
             );
         }
-        page.child(self.content(window, cx))
+        page.child(self.content(window, cx)).child(
+            div().flex().flex_row().child(
+                button("settings-back", "Back", None, ButtonKind::Secondary, cx)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::shell::Back), cx)),
+            ),
+        )
     }
 }
 

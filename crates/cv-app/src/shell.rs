@@ -136,13 +136,14 @@ impl Shell {
                     SharedString::from(format!("header-{}", b.opens)),
                     b.icon,
                     IconButtonSize::Normal,
+                    b.label.clone(),
                     cx,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(page, cx))),
             );
         }
         bar.child(
-            icon_button("header-settings", Icon::Gear, IconButtonSize::Normal, cx)
+            icon_button("header-settings", Icon::Gear, IconButtonSize::Normal, "Settings", cx)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle(Page::Settings, cx))),
         )
     }

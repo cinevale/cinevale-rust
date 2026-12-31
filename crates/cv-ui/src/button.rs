@@ -1,13 +1,14 @@
 //! Buttons and icons. Each returns a GPUI element styled from the [`Theme`]; the caller adds `.on_click(...)`.
 
 use gpui::{
-    App, Div, ElementId, FontWeight, InteractiveElement, ParentElement, Pixels, Rgba, SharedString, Stateful, Styled,
-    Svg, div, px, svg,
+    App, Div, ElementId, FontWeight, InteractiveElement, ParentElement, Pixels, Rgba, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Svg, div, px, svg,
 };
 
 use crate::assets::{FONT_FAMILY, Icon};
 use crate::test_ids::tracked_div;
 use crate::theme::Theme;
+use crate::tooltip::Tooltip;
 
 /// What a button does, which decides its look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,10 @@ pub fn button(
 ) -> Stateful<Div> {
     let t = Theme::get(cx);
     let (bg, hover, fg) = kind.colours(t);
+    let label = label.into();
     let mut b = tracked_div(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .h(t.button_height)
         .px(px(18.))
         .flex()
@@ -64,7 +68,7 @@ pub fn button(
     if let Some(i) = icon_before {
         b = b.child(icon(i, px(16.), fg));
     }
-    b.child(label.into())
+    b.child(label)
 }
 
 /// How big a round icon button is.
@@ -76,9 +80,16 @@ pub enum IconButtonSize {
     Large,
 }
 
-/// A round button showing one icon.
+/// A round button showing one icon. `label` says what it does: it's the button's name for screen readers and its
+/// tooltip (an icon alone says nothing to someone who can't see it, and little to someone new).
 #[must_use]
-pub fn icon_button(id: impl Into<ElementId>, which: Icon, size: IconButtonSize, cx: &App) -> Stateful<Div> {
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    which: Icon,
+    size: IconButtonSize,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let t = Theme::get(cx);
     let (diameter, glyph) = match size {
         IconButtonSize::Normal => (t.icon_button, t.icon),
@@ -97,11 +108,18 @@ pub fn icon_button(id: impl Into<ElementId>, which: Icon, size: IconButtonSize, 
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .child(icon(which, glyph, t.text_primary))
+        .named(label)
 }
 
-/// A round control over the video: a white icon on a dark, see-through disc.
+/// A round control over the video: a white icon on a dark, see-through disc. `label` as for [`icon_button`].
 #[must_use]
-pub fn player_button(id: impl Into<ElementId>, which: Icon, diameter: Pixels, cx: &App) -> Stateful<Div> {
+pub fn player_button(
+    id: impl Into<ElementId>,
+    which: Icon,
+    diameter: Pixels,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let t = Theme::get(cx);
     let hover = t.player_control_hover;
     tracked_div(id)
@@ -114,6 +132,21 @@ pub fn player_button(id: impl Into<ElementId>, which: Icon, diameter: Pixels, cx
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .child(icon(which, diameter * 0.5, t.player_text))
+        .named(label)
+}
+
+/// Gives an icon-only button its name: the button role, the name for screen readers, and the same text as tooltip.
+trait Named {
+    fn named(self, label: impl Into<SharedString>) -> Self;
+}
+
+impl Named for Stateful<Div> {
+    fn named(self, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        self.role(Role::Button)
+            .aria_label(label.clone())
+            .tooltip(Tooltip::text(label))
+    }
 }
 
 /// The player's progress bar: the track, what's buffered ahead and what's played, each a share of the whole (clamped
