@@ -63,3 +63,10 @@ path = "fuzz_targets/codec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ledger"
+path = "fuzz_targets/ledger.rs"
+test = false
+doc = false
+bench = false
