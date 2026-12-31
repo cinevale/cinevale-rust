@@ -31,6 +31,12 @@ toml = { version = "1", default-features = false, features = ["parse", "display"
 unicode-segmentation = "1"
 log = "0.4"
 async-channel = "2"
+# The database (cv-db): SQLite through rusqlite, with SQLite's C source compiled in ("bundled"), so no system
+# library is needed and every build has the same SQLite. **C code**: SQLite (public domain); rusqlite MIT. The one
+# pure-Rust SQLite (turso) is a pre-release, not yet for keeping users' data.
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Waiting on a future in tests and at start-up. Already in the tree through GPUI; Apache-2.0/MIT.
+futures-lite = "2"
 
 # Tests only.
 tempfile = "3"

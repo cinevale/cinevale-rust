@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use cv_app_api::{Feature, InitContext, Services, UiContributions, order};
+use cv_app_api::{Db, Feature, InitContext, Migration, Services, UiContributions, order};
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
 use gpui::{App, SharedString};
@@ -15,7 +15,7 @@ use gpui::{App, SharedString};
 pub fn built() -> Vec<Rc<dyn Feature>> {
     vec![
         #[cfg(feature = "demo")]
-        Rc::new(crate::demo::Demo),
+        Rc::new(crate::demo::Demo::default()),
     ]
 }
 
@@ -31,6 +31,16 @@ pub struct Started {
     pub problems: Vec<SharedString>,
 }
 
+/// Every built feature's migrations, in start order (a feature's after those of the features it implies). A broken
+/// feature list gives none: [`start`] then starts nothing and says why.
+#[must_use]
+pub fn migrations(features: &[Rc<dyn Feature>]) -> Vec<Migration> {
+    order(features).map_or_else(
+        |_| Vec::new(),
+        |list| list.iter().flat_map(|f| f.migrations().iter().copied()).collect(),
+    )
+}
+
 /// Starts `features` in order. A feature that can't start is left out (and so are those that imply it), and why is
 /// reported; the rest carry on.
 pub fn start(
@@ -38,6 +48,7 @@ pub fn start(
     home: &AppHome,
     settings: &mut Settings,
     secrets: &mut Secrets,
+    db: Option<&Db>,
     cx: &mut App,
 ) -> Started {
     let mut services = Services::new();
@@ -47,6 +58,7 @@ pub fn start(
             settings,
             secrets,
             services: &mut services,
+            db,
         };
         feature.init(&mut ctx, cx).map_err(|e| e.to_string())
     });

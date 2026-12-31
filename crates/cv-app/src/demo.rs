@@ -2,15 +2,17 @@
 //! the feature contract, so a change to the contract shows here first: its own settings section, a migration, a
 //! service it provides and uses through [`Services`], a page with a header button, a Settings tab, and a shutdown.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use cv_app_api::{
-    Feature, HeaderButton, InitContext, InitError, Migration, PageSpec, Services, SettingsTabSpec, UiContributions,
+    Db, Feature, HeaderButton, InitContext, InitError, Migration, PageSpec, Services, SettingsTabSpec, UiContributions,
 };
 use cv_core::settings::{Fix, SettingsSection};
 use cv_ui::{Icon, Theme};
 use gpui::{
-    App, AppContext as _, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Window, div,
+    App, AppContext as _, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Task, Window,
+    div,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,8 +63,11 @@ const MIGRATIONS: &[Migration] = &[Migration {
     sql: "CREATE TABLE demo_visit (at INTEGER NOT NULL) STRICT",
 }];
 
-/// The demo feature.
-pub struct Demo;
+/// The demo feature. It keeps the database handle `init` gives it, for its page.
+#[derive(Default)]
+pub struct Demo {
+    db: RefCell<Option<Db>>,
+}
 
 impl Feature for Demo {
     fn id(&self) -> &'static str {
@@ -74,6 +79,7 @@ impl Feature for Demo {
     }
 
     fn init(&self, ctx: &mut InitContext<'_>, _cx: &mut App) -> Result<(), InitError> {
+        *self.db.borrow_mut() = ctx.db.cloned();
         let (settings, fixes) = ctx.settings.section::<DemoSettings>();
         for fix in fixes {
             log::warn!("{fix}");
@@ -91,12 +97,13 @@ impl Feature for Demo {
         UiContributions {
             pages: vec![PageSpec {
                 id: "demo",
-                view: Rc::new(move |_, cx| {
-                    cx.new(|_| DemoPage {
-                        text: page_text.clone(),
+                view: {
+                    let db = self.db.borrow().clone();
+                    Rc::new(move |_, cx| {
+                        let (text, db) = (page_text.clone(), db.clone());
+                        cx.new(|cx| DemoPage::new(text, db, cx)).into()
                     })
-                    .into()
-                }),
+                },
             }],
             header_buttons: vec![HeaderButton {
                 opens: "demo",
@@ -108,8 +115,12 @@ impl Feature for Demo {
                 title: "Demo".into(),
                 order: 900,
                 view: Rc::new(|_, cx| {
-                    cx.new(|_| DemoPage {
-                        text: "The demo feature's settings tab: it has nothing to set.".into(),
+                    cx.new(|cx| {
+                        DemoPage::new(
+                            "The demo feature's settings tab: it has nothing to set.".into(),
+                            None,
+                            cx,
+                        )
                     })
                     .into()
                 }),
@@ -124,6 +135,41 @@ impl Feature for Demo {
 
 struct DemoPage {
     text: SharedString,
+    /// How many times the page was opened, from the database; `None` until the query answers (or without one).
+    visits: Option<i64>,
+    /// Recording this visit: owned by the page, dropped with it.
+    _visit: Option<Task<()>>,
+}
+
+impl DemoPage {
+    /// The page; with a database, it records this visit and reads the count, without blocking the window.
+    fn new(text: SharedString, db: Option<Db>, cx: &mut Context<Self>) -> Self {
+        let visit = db.map(|db| {
+            cx.spawn(async move |this, cx| {
+                let count = db
+                    .call(|c| {
+                        c.execute("INSERT INTO demo_visit (at) VALUES (unixepoch('subsec') * 1000)", [])?;
+                        c.query_row("SELECT count(*) FROM demo_visit", [], |r| r.get::<_, i64>(0))
+                    })
+                    .await;
+                match count {
+                    // The page may be gone by now; then there's nothing to show it on.
+                    Ok(n) => {
+                        let _ = this.update(cx, |page, cx| {
+                            page.visits = Some(n);
+                            cx.notify();
+                        });
+                    }
+                    Err(e) => log::warn!("demo: {e}"),
+                }
+            })
+        });
+        Self {
+            text,
+            visits: None,
+            _visit: visit,
+        }
+    }
 }
 
 impl Render for DemoPage {
@@ -146,6 +192,12 @@ impl Render for DemoPage {
                     .text_color(t.text_secondary)
                     .child(self.text.clone()),
             )
+            .children(self.visits.map(|n| {
+                div()
+                    .text_size(t.font_body)
+                    .text_color(t.text_tertiary)
+                    .child(format!("Opened {n} times (from the database)."))
+            }))
     }
 }
 
@@ -168,7 +220,7 @@ mod tests {
 
     #[test]
     fn its_migration_ids_follow_the_rule() {
-        for m in Demo.migrations() {
+        for m in Demo::default().migrations() {
             assert!(m.id.starts_with("demo/"), "{}", m.id);
         }
     }

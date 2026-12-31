@@ -15,7 +15,7 @@ mod shell;
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use cv_app_api::{Feature, Services};
+use cv_app_api::{Db, Feature, Services};
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
 use gpui::{
@@ -38,6 +38,8 @@ struct AppState {
     features: Vec<Rc<dyn Feature>>,
     /// Their services, alive for the whole run.
     _services: Services,
+    /// The database, closed after the features stop.
+    db: Option<Db>,
 }
 
 impl Global for AppState {}
@@ -47,6 +49,10 @@ struct Boot {
     home: AppHome,
     settings: Settings,
     secrets: Secrets,
+    /// The features built in.
+    built: Vec<Rc<dyn Feature>>,
+    /// The database, if it opened.
+    db: Option<Db>,
     listener: Option<instance::Listener>,
     problems: Vec<SharedString>,
     /// `--settings`: open Settings at start (for screenshots, until the test hooks can).
@@ -84,6 +90,16 @@ fn main() -> ExitCode {
         log::warn!("settings: {why}");
         problems.push(why.to_string().into());
     }
+    // The database, with every built feature's migrations: before the window, since opening may migrate.
+    let built = features::built();
+    let db = match Db::open(&home.root().join("library.db"), &features::migrations(&built)) {
+        Ok(db) => Some(db),
+        Err(e) => {
+            log::warn!("{e}");
+            problems.push(e.to_string().into());
+            None
+        }
+    };
     let args: Vec<String> = std::env::args().collect();
     let boot = Boot {
         start_in_settings: args.iter().any(|a| a == "--settings"),
@@ -95,6 +111,8 @@ fn main() -> ExitCode {
         home,
         settings,
         secrets,
+        built,
+        db,
         listener,
         problems,
     };
@@ -110,6 +128,8 @@ fn run_app(boot: Boot, cx: &mut App) {
         home,
         mut settings,
         mut secrets,
+        built,
+        db,
         listener,
         mut problems,
         start_in_settings,
@@ -122,7 +142,7 @@ fn run_app(boot: Boot, cx: &mut App) {
     shell::bind_keys(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
 
-    let started = features::start(&features::built(), &home, &mut settings, &mut secrets, cx);
+    let started = features::start(&built, &home, &mut settings, &mut secrets, db.as_ref(), cx);
     problems.extend(started.problems);
     let ui = started.ui;
     let home_text: SharedString = home.root().display().to_string().into();
@@ -191,6 +211,11 @@ fn run_app(boot: Boot, cx: &mut App) {
             if cx.has_global::<AppState>() {
                 let state = cx.remove_global::<AppState>();
                 features::shut_down(&state.features, cx);
+                if let Some(db) = &state.db
+                    && !db.close()
+                {
+                    log::warn!("the database didn't close in time");
+                }
                 drop(state);
             }
             log::info!("Cinevale quitting");
@@ -204,6 +229,7 @@ fn run_app(boot: Boot, cx: &mut App) {
         _instance: listener,
         features: started.features,
         _services: started.services,
+        db,
     });
     cx.activate(true);
 }

@@ -17,17 +17,9 @@ use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
 use gpui::{App, SharedString};
 
+pub use cv_db::{Db, DbError, Migration};
 pub use services::{ServiceError, Services};
 pub use ui::{HeaderButton, PageId, PageSpec, SettingsTabSpec, UiContributions, ViewBuilder};
-
-/// A database migration a feature brings (applied by the database in slice 7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Migration {
-    /// A unique id, `<feature>/<number>-<what>` ("local-files/0001-media-file"). Never changed once merged.
-    pub id: &'static str,
-    /// The SQL, run in one transaction.
-    pub sql: &'static str,
-}
 
 /// What [`Feature::init`] gets.
 pub struct InitContext<'a> {
@@ -39,6 +31,9 @@ pub struct InitContext<'a> {
     pub secrets: &'a mut Secrets,
     /// Services provided by the features before this one, and where this one registers its own.
     pub services: &'a mut Services,
+    /// The database, with every built feature's migrations applied; `None` when it couldn't be opened (a feature
+    /// that needs it fails its `init` saying so).
+    pub db: Option<&'a Db>,
 }
 
 /// Why a feature couldn't start. The app carries on without it and says why in Settings.
