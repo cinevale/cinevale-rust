@@ -5,9 +5,12 @@
 #![cfg(all(unix, feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
 
+use std::cell::RefCell;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::rc::{Rc, Weak};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use cv_test_hooks::client::Client;
@@ -16,18 +19,59 @@ use serde_json::Value;
 /// The first start on macOS compiles the GPU shaders.
 const START: Duration = Duration::from_secs(60);
 
-/// The app, killed if a test fails before it quits.
-struct App(Option<Child>);
+/// The screen, shared by the apps the tests run side by side. A full-screen window has the screen to itself: on
+/// macOS it moves to its own Space, and the windows left behind stop drawing.
+static SCREEN: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    /// This test's shared hold, while any of its apps runs: a test that starts the app again before the first
+    /// `App` drops (a restart after a crash) reuses it, since asking twice would wait behind a queued full-screen
+    /// test that waits for this one.
+    static SHARED: RefCell<Weak<RwLockReadGuard<'static, ()>>> = const { RefCell::new(Weak::new()) };
+}
+
+/// A hold on the screen, shared or alone.
+enum Screen {
+    Shared(#[allow(dead_code, reason = "held, not read")] Rc<RwLockReadGuard<'static, ()>>),
+    Alone(#[allow(dead_code, reason = "held, not read")] RwLockWriteGuard<'static, ()>),
+}
+
+impl Screen {
+    fn shared() -> Self {
+        Self::Shared(SHARED.with_borrow_mut(|held| {
+            held.upgrade().unwrap_or_else(|| {
+                let guard = Rc::new(SCREEN.read().unwrap_or_else(PoisonError::into_inner));
+                *held = Rc::downgrade(&guard);
+                guard
+            })
+        }))
+    }
+}
+
+/// The app, killed if a test fails before it quits. Its hold on the screen goes after it.
+struct App(Option<Child>, #[allow(dead_code, reason = "held, not read")] Screen);
 
 impl App {
     fn start(home: &Path) -> Self {
+        Self::launch(home, Screen::shared())
+    }
+
+    /// Starts the app with no other test's app on the screen (for full screen).
+    fn start_alone(home: &Path) -> Self {
+        Self::launch(
+            home,
+            Screen::Alone(SCREEN.write().unwrap_or_else(PoisonError::into_inner)),
+        )
+    }
+
+    fn launch(home: &Path, screen: Screen) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_cinevale"))
             .env("CINEVALE_HOME", home)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        Self(Some(child))
+        Self(Some(child), screen)
     }
 
     /// Waits for the app to exit, up to `limit`.
@@ -654,6 +698,9 @@ fn the_controls_hide_while_playing_and_come_back_on_a_move() {
     // Paused: they stay.
     std::thread::sleep(cv_player_rules_hide() + Duration::from_millis(500));
     assert_eq!(player(&mut client)["controls"], true, "paused, the controls stay");
+    // A quarter speed makes the 4 s clip last 16 s: it mustn't end (and pause, showing the controls) before they
+    // hide, on a loaded machine too.
+    client.ok("player.rate", &["0.25"]).unwrap();
     client.ok("player.play", &[]).unwrap();
     // The pointer to the middle of the picture, off the bar (the controls stay while it's on the bar; on a desktop
     // the real pointer may be resting there).
@@ -680,7 +727,7 @@ fn f_makes_the_player_full_screen_with_the_floating_panel() {
         return;
     }
     let home = tempfile::tempdir().unwrap();
-    let mut app = App::start(home.path());
+    let mut app = App::start_alone(home.path());
     let mut client = Client::connect(home.path(), START).unwrap();
     open_clip(&mut client);
     client.ok("key", &["f"]).unwrap();
