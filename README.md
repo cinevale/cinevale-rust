@@ -18,7 +18,9 @@ On macOS no Xcode is needed: the Command Line Tools are enough (GPUI's shaders a
 
 ## Developing
 
-Read `AGENTS.md` first: the rules every change follows. `scripts/check.sh` runs every check a change must pass.
+Read `AGENTS.md` first: the rules every change follows. `docs/development.md` maps the code and the feature
+contract (and how to add a feature); `docs/build.md` covers building, the checks and the fuzz targets.
+`scripts/check.sh` runs every check a change must pass; `scripts/fuzz.sh` runs the fuzz targets.
 
 Development-only features (never in a build for users):
 
