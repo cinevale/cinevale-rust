@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "GPL-3.0-only"
+repository = "http://thinkcentre-2.dunker-draco.ts.net:30300/cinevale/cinevale"
+publish = false
+
+# Every external dependency is pinned here once and used with `workspace = true` (AGENTS.md section 3). Our forks are
+# git dependencies at an exact rev, through the GitHub mirrors (a pin resolves once the mirror has the commit).
+[workspace.dependencies]
+# Our GPUI fork: the UI toolkit (Apache-2.0). The rev gpui-video pins, so one copy is built.
+gpui = { git = "https://github.com/cinevale/gpui", rev = "0250a9bb0a67cfa00ec54a74fe2274e540fd0c33", default-features = false }
+# GPUI's platform backends (windows, input, the renderer per OS).
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "0250a9bb0a67cfa00ec54a74fe2274e540fd0c33", default-features = false }
+
+# The lint floor from AGENTS.md section 4. A lint is allowed only per item, with a reason.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+unimplemented = "deny"
+cast_possible_truncation = "deny"
+
+[profile.release]
+# Symbols stay out of the binary; panics unwind so a bug in one task can be reported instead of taking the app down
+# silently.
+strip = "symbols"
+lto = "thin"

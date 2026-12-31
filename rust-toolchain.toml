@@ -1,0 +1,4 @@
+[toolchain]
+# The toolchain every machine and CI builds with, so results match.
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
