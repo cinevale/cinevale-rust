@@ -3,9 +3,13 @@
 A video player. Everything beyond the player is a build feature you choose when you build it; a part you leave out
 isn't in the program at all. Free software under the GPL-3.0; source only, you build it yourself.
 
-**Status: early.** This is a new program written in Rust. Today it plays a video file, with hardware decoding,
-through its test hooks (`player.file <path>`); the player's controls and menus come next, then the other parts one by
-one. Building it needs FFmpeg and libass: see `docs/build.md`.
+**Status: early.** This is a new program written in Rust. The player works: files, folders and links (live TV
+too), hardware decoding, tracks and subtitles, recording, snapshots, a playlist and VLC's menus. The other parts come
+next, one by one. Building it needs FFmpeg and libass: see `docs/build.md`.
+
+- **Player:** files, folders as playlists, links and live streams; controls, keys and a menu bar (the system's on
+  macOS, in the window on Linux and Windows); tracks, subtitle files and delay; chapters, Jump to Time, A→B loop,
+  next frame; recording and snapshots; audio device; volume to 125 %. What each does: `docs/features.md`.
 
 ## Building
 
