@@ -773,6 +773,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "log",
+ "rustix",
  "tempfile",
 ]
 

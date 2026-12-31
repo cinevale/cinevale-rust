@@ -22,6 +22,10 @@ async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The current user id, to trust or replace only this user's socket (src/instance.rs). Already in the tree.
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 
