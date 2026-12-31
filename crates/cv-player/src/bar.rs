@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::core::{Control, PlayerCore};
-use crate::lists::{List, speed_text};
+use crate::lists::{BUTTONS, List, speed_text};
 
 /// A slider's bounds, as last drawn (where a click lands on it).
 pub type Area = Rc<Cell<Bounds<Pixels>>>;
@@ -124,8 +124,8 @@ pub struct Look<'a> {
     pub seek_area: &'a Area,
     /// The volume bar's bounds.
     pub volume_area: &'a Area,
-    /// Each list button's bounds, by [`List::index`] (the list opens above it).
-    pub list_areas: &'a [Area; 3],
+    /// Each list button's bounds, by [`List::anchor`] (the list opens above it).
+    pub list_areas: &'a [Area; BUTTONS],
 }
 
 /// What a list button shows.
@@ -140,13 +140,14 @@ fn list_button(look: &Look<'_>, list: List, face: Face, cx: &mut Context<PlayerC
         List::Audio => "Audio track",
         List::Subtitles => "Subtitles",
         List::Speed => "Playback speed",
+        List::More | List::Aspect | List::Crop => "Aspect ratio and crop",
     };
     let id = ElementId::from(gpui::SharedString::from(format!("player-{}-button", list.name())));
     let button = match face {
         Face::Text(text) => text_bar_button(id, text, px(20.), label, cx),
         Face::Icon(which) => bar_button(id, which, px(20.), label, cx),
     };
-    let record = look.list_areas[list.index()].clone();
+    let record = look.list_areas[list.anchor()].clone();
     button
         .relative()
         .child(
@@ -279,6 +280,7 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             Control::Fullscreen,
             cx,
         ))
+        .child(list_button(look, List::More, Face::Icon(Icon::CaretUp), cx))
         .into_any_element()
 }
 
@@ -414,6 +416,7 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                                 .justify_end()
                                 .gap(px(4.))
                                 .children(list_buttons(look, cx))
+                                .child(list_button(look, List::More, Face::Icon(Icon::CaretUp), cx))
                                 .child(control(
                                     "player-fullscreen",
                                     Icon::CornersIn,

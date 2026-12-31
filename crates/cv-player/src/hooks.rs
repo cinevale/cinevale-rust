@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cv_app_api::player::{MediaIdentity, OpenOptions, PlayerApi, PlayerState, SeekMode, Source, Track};
+use cv_app_api::player::{MediaIdentity, OpenOptions, PlayerApi, PlayerState, SeekMode, Shape, Source, Track};
 use cv_app_api::serde_json::{Value, json};
 use gpui::App;
 
@@ -34,6 +34,8 @@ pub fn state(s: &PlayerState, ui: crate::core::Ui) -> Value {
         "fullscreen": ui.fullscreen,
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
+        "aspect": s.aspect.map(|a| a.to_string()),
+        "crop": s.crop.map(|c| c.to_string()),
     })
 }
 
@@ -164,7 +166,20 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
                 Err("subfile takes an absolute path".to_owned())
             }
         }
-        // Opens a list over the bar (audio, subtitles, speed), or closes it (none).
+        // The picture's shape: 16:9, 2.35:1... or default.
+        "aspect" | "crop" => match arg() {
+            "default" => Ok(None),
+            text => Shape::parse(text).map_err(|e| e.to_string()),
+        }
+        .map(|shape| {
+            if name == "aspect" {
+                player.set_aspect(shape, cx);
+            } else {
+                player.set_crop(shape, cx);
+            }
+            Value::Null
+        }),
+        // Opens a list over the bar (audio, subtitles, speed, more, aspect, crop), or closes it (none).
         "list" => match arg() {
             "none" => {
                 handle.toggle_list(None, cx);
@@ -177,7 +192,7 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
                     }
                     Value::Null
                 })
-                .ok_or_else(|| format!("list takes audio, subtitles, speed or none, not {name:?}")),
+                .ok_or_else(|| format!("list takes audio, subtitles, speed, more, aspect, crop or none, not {name:?}")),
         },
         _ => return None,
     })

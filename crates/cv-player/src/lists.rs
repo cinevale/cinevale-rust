@@ -2,8 +2,9 @@
 //! names as the files give them. Which rows a list has comes from the player's state ([`rows`]); what a row does is
 //! the core's ([`PlayerCore::pick`]).
 
-use cv_app_api::player::PlayerState;
+use cv_app_api::player::{PlayerState, Shape};
 use cv_player_rules::limits::SPEEDS;
+use cv_player_rules::shape::{ASPECTS, CROPS};
 use cv_ui::{FONT_FAMILY, Icon, Theme, faded, icon};
 use gpui::{
     Anchor, AnyElement, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
@@ -21,19 +22,37 @@ pub enum List {
     Subtitles,
     /// The playback speeds.
     Speed,
+    /// The caret's list: the aspect ratio and crop (the C++ app's second row; the Video menu with slice 14).
+    More,
+    /// The aspect ratios, VLC's list.
+    Aspect,
+    /// The crops, VLC's list.
+    Crop,
 }
 
-impl List {
-    /// Every list, in the order of [`List::index`].
-    pub const ALL: [Self; 3] = [Self::Audio, Self::Subtitles, Self::Speed];
+/// How many list buttons there are (where the lists open).
+pub const BUTTONS: usize = 4;
 
-    /// Its place in [`List::ALL`] (where its button's bounds are kept).
+impl List {
+    /// Every list.
+    pub const ALL: [Self; 6] = [
+        Self::Audio,
+        Self::Subtitles,
+        Self::Speed,
+        Self::More,
+        Self::Aspect,
+        Self::Crop,
+    ];
+
+    /// The button it opens above, below [`BUTTONS`] (where that button's bounds are kept): the aspect and crop lists
+    /// open where the caret's list was.
     #[must_use]
-    pub fn index(self) -> usize {
+    pub fn anchor(self) -> usize {
         match self {
             Self::Audio => 0,
             Self::Subtitles => 1,
             Self::Speed => 2,
+            Self::More | Self::Aspect | Self::Crop => 3,
         }
     }
 
@@ -44,6 +63,9 @@ impl List {
             Self::Audio => "audio",
             Self::Subtitles => "subtitles",
             Self::Speed => "speed",
+            Self::More => "more",
+            Self::Aspect => "aspect",
+            Self::Crop => "crop",
         }
     }
 
@@ -65,6 +87,12 @@ pub enum Pick {
     SubtitleFile,
     /// Plays at this speed.
     Speed(f64),
+    /// Shows the picture in this shape (`None`: its own).
+    Aspect(Option<Shape>),
+    /// Crops the picture to this shape (`None`: no crop).
+    Crop(Option<Shape>),
+    /// Opens another list in this one's place.
+    Open(List),
 }
 
 /// One row of a list.
@@ -110,6 +138,20 @@ pub fn rows(list: List, state: &PlayerState) -> Vec<Row> {
             }))
             .collect()
         }
+        List::More => vec![
+            Row {
+                text: format!("Aspect ratio · {}", shape_text(state.aspect, &ASPECTS)).into(),
+                checked: false,
+                pick: Pick::Open(List::Aspect),
+            },
+            Row {
+                text: format!("Crop · {}", shape_text(state.crop, &CROPS)).into(),
+                checked: false,
+                pick: Pick::Open(List::Crop),
+            },
+        ],
+        List::Aspect => shape_rows(&ASPECTS, state.aspect, Pick::Aspect),
+        List::Crop => shape_rows(&CROPS, state.crop, Pick::Crop),
         List::Speed => SPEEDS
             .iter()
             .map(|&s| Row {
@@ -118,6 +160,48 @@ pub fn rows(list: List, state: &PlayerState) -> Vec<Row> {
                 pick: Pick::Speed(s),
             })
             .collect(),
+    }
+}
+
+/// The rows of a shape list: each of `names` (`""` is Default), the one matching `current` checked.
+fn shape_rows(names: &[&str], current: Option<Shape>, pick: fn(Option<Shape>) -> Pick) -> Vec<Row> {
+    names
+        .iter()
+        // The lists are ours and all parse; one that didn't would be left out, not shown wrong.
+        .filter_map(|name| Shape::parse(name).ok().map(|shape| (*name, shape)))
+        .map(|(name, shape)| Row {
+            text: if name.is_empty() {
+                "Default".into()
+            } else {
+                name.to_owned().into()
+            },
+            checked: same_shape(shape, current),
+            pick: pick(shape),
+        })
+        .collect()
+}
+
+/// `current` as its list names it, or as a ratio if the list hasn't it (set through the API).
+fn shape_text(current: Option<Shape>, names: &[&str]) -> String {
+    let Some(current) = current else {
+        return "Default".to_owned();
+    };
+    names
+        .iter()
+        .find(|name| {
+            Shape::parse(name)
+                .ok()
+                .flatten()
+                .is_some_and(|s| same_shape(Some(s), Some(current)))
+        })
+        .map_or_else(|| current.to_string(), |name| (*name).to_owned())
+}
+
+fn same_shape(a: Option<Shape>, b: Option<Shape>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a.ratio() - b.ratio()).abs() < 1e-4,
+        _ => false,
     }
 }
 
@@ -249,8 +333,60 @@ mod tests {
     fn names_round_trip() {
         for list in List::ALL {
             assert_eq!(List::named(list.name()), Some(list));
-            assert_eq!(List::ALL[list.index()], list);
+            assert!(list.anchor() < BUTTONS);
         }
         assert_eq!(List::named("nope"), None);
+    }
+
+    #[test]
+    fn every_shape_in_the_lists_is_offered_with_default_first() {
+        let state = PlayerState::default();
+        let aspect = rows(List::Aspect, &state);
+        assert_eq!(aspect.len(), ASPECTS.len(), "every aspect parses");
+        assert_eq!(aspect[0].text, "Default");
+        assert!(aspect[0].checked, "the picture's own shape to start");
+        assert_eq!(rows(List::Crop, &state).len(), CROPS.len(), "every crop parses");
+    }
+
+    #[test]
+    fn the_shape_chosen_is_checked_and_named_in_the_caret_list() {
+        let state = PlayerState {
+            aspect: Shape::parse("4:3").unwrap(),
+            crop: Shape::parse("2.39:1").unwrap(),
+            ..PlayerState::default()
+        };
+        let checked: Vec<_> = rows(List::Aspect, &state)
+            .into_iter()
+            .filter(|r| r.checked)
+            .map(|r| r.text.to_string())
+            .collect();
+        assert_eq!(checked, ["4:3"]);
+        let more: Vec<_> = rows(List::More, &state)
+            .into_iter()
+            .map(|r| r.text.to_string())
+            .collect();
+        assert_eq!(more, ["Aspect ratio · 4:3", "Crop · 2.39:1"]);
+        // 16:9 and 16:10 are close; only the right one is checked.
+        let state = PlayerState {
+            crop: Shape::parse("16:10").unwrap(),
+            ..PlayerState::default()
+        };
+        let checked: Vec<_> = rows(List::Crop, &state)
+            .into_iter()
+            .filter(|r| r.checked)
+            .map(|r| r.text.to_string())
+            .collect();
+        assert_eq!(checked, ["16:10"]);
+    }
+
+    #[test]
+    fn a_shape_not_in_the_list_is_named_by_its_ratio() {
+        let state = PlayerState {
+            aspect: Shape::parse("3:1").unwrap(),
+            ..PlayerState::default()
+        };
+        let more = rows(List::More, &state);
+        assert_eq!(more[0].text, "Aspect ratio · 3.00:1");
+        assert!(rows(List::Aspect, &state).iter().all(|r| !r.checked));
     }
 }

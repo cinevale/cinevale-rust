@@ -844,3 +844,45 @@ fn the_track_lists_choose_audio_and_subtitles_and_load_a_file() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn the_caret_sets_the_aspect_ratio_and_crop() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    open_clip(&mut client);
+    client.ok("hover", &["player"]).unwrap();
+    // The caret's list names what's chosen, and opens each list in its place.
+    client.ok("click", &["player-more-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "more");
+    client.ok("click", &["player-more-0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "aspect");
+    client.ok("click", &["player-aspect-2"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["aspect"] == "1.33:1");
+    assert!(p["list"].is_null(), "choosing closes the list: {p}");
+    client.ok("click", &["player-more-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "more");
+    client.ok("click", &["player-more-1"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "crop");
+    client.ok("click", &["player-crop-7"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["crop"] == "2.39:1");
+    // Default undoes each.
+    client.ok("player.list", &["aspect"]).unwrap();
+    client.ok("click", &["player-aspect-0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["aspect"].is_null());
+    // A shape that isn't one is refused, and changes nothing.
+    for bad in ["0:1", "16-9", "1e40:1", "NaN:1", "16:9:1"] {
+        let reply = client.call("player.crop", &[bad]).unwrap();
+        assert!(reply.is_err(), "{bad:?} refused: {reply:?}");
+    }
+    assert_eq!(player(&mut client)["crop"], "2.39:1");
+    // A new video starts in its own shape.
+    open_clip(&mut client);
+    let p = player(&mut client);
+    assert!(p["crop"].is_null() && p["aspect"].is_null(), "{p}");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

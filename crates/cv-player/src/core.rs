@@ -23,7 +23,7 @@ use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, 
 use cv_player_rules::{controls_hide, track_label};
 
 use crate::bar::{self, Area};
-use crate::lists::{self, List, Pick};
+use crate::lists::{self, BUTTONS, List, Pick};
 use cv_ui::Theme;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton,
@@ -194,8 +194,8 @@ pub struct PlayerCore {
     wants_focus: bool,
     /// The pick list open over the bar.
     list: Option<List>,
-    /// Each list button's bounds, by [`List::index`].
-    list_areas: [Area; 3],
+    /// Each list button's bounds, by [`List::anchor`].
+    list_areas: [Area; BUTTONS],
     /// Waiting for the subtitle file dialog; dropped (cancelled) with the core or a new open.
     subtitle_prompt: Option<Task<()>>,
     /// The subtitle track that couldn't be read, already told to the user (told once per track).
@@ -688,6 +688,19 @@ impl PlayerCore {
             Pick::Audio(id) => self.select_audio(id, cx),
             Pick::Subtitle(id) => self.select_subtitle(id, cx),
             Pick::Speed(speed) => self.set_speed(speed, cx),
+            Pick::Aspect(shape) => {
+                self.set_aspect(shape, cx);
+                Ok(())
+            }
+            Pick::Crop(shape) => {
+                self.set_crop(shape, cx);
+                Ok(())
+            }
+            Pick::Open(list) => {
+                self.list = Some(list);
+                self.wake(cx);
+                Ok(())
+            }
             Pick::SubtitleFile => {
                 self.ask_subtitle_file(window, cx);
                 Ok(())
@@ -1049,7 +1062,7 @@ impl Render for PlayerCore {
             lists::render(
                 list,
                 lists::rows(list, &self.state),
-                self.list_areas[list.index()].get(),
+                self.list_areas[list.anchor()].get(),
                 cx,
             )
         });
