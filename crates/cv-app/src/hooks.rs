@@ -164,6 +164,9 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         }
         // Presses on an element's middle, moves by dx, dy with the button held (in steps, as a hand would), releases.
         "drag" => drag_command(command, window, cx).await,
+        // Runs a menu bar item by its path ("Playback/Playback Speed/1.5×"), as a click on it would.
+        "menu" => menu_command(command, window, cx),
+
         "hover" => {
             let id = arg(command, 0, "an element id")?.to_owned();
             fresh_frame(window, cx).await?;
@@ -311,6 +314,41 @@ async fn drag_command(command: &Command, window: WindowHandle<Shell>, cx: &mut A
         Ok(to)
     })??;
     Ok(json!({ "x": f32::from(to.x), "y": f32::from(to.y) }))
+}
+
+/// `menu <path>`.
+fn menu_command(command: &Command, window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
+    let path = arg(command, 0, "a menu path, like Playback/Stop")?.to_owned();
+    on_window(window, cx, |window, cx| -> Result<Value, String> {
+        let menus = cx.get_menus().ok_or("no menu bar")?;
+        let action =
+            find_menu_action(&menus, &path).ok_or_else(|| format!("no menu item {path:?} (or it's greyed)"))?;
+        window.dispatch_action(action, cx);
+        Ok(json!({ "ran": path }))
+    })?
+}
+
+/// The action of the menu bar item at `path` (menu, submenus, item, by name), unless it's greyed.
+fn find_menu_action(menus: &[gpui::Menu], path: &str) -> Option<Box<dyn gpui::Action>> {
+    let mut parts = path.split('/');
+    let first = parts.next()?;
+    let mut items = &menus.iter().find(|m| m.name == first)?.items;
+    let mut part = parts.next()?;
+    loop {
+        let item = items.iter().find(|i| match i {
+            gpui::MenuItem::Action { name, .. } => name == part,
+            gpui::MenuItem::Submenu(m) => m.name == part,
+            _ => false,
+        })?;
+        match item {
+            gpui::MenuItem::Action { action, disabled, .. } => return (!disabled).then(|| action.boxed_clone()),
+            gpui::MenuItem::Submenu(m) => {
+                items = &m.items;
+                part = parts.next()?;
+            }
+            _ => return None,
+        }
+    }
 }
 
 fn move_to(window: &mut gpui::Window, at: Point<gpui::Pixels>, cx: &mut App) {

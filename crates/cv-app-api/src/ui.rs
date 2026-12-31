@@ -48,6 +48,21 @@ pub struct SettingsTabSpec {
     pub view: ViewBuilder,
 }
 
+/// Builds a feature's menus for the menu bar from the app's state now; called again whenever a feature asks
+/// ([`refresh_menus`]). The shell merges menus of the same name and adds its own (the app menu, Edit, Window, Help).
+pub type MenuBuilder = Rc<dyn Fn(&App) -> Vec<gpui::Menu>>;
+
+/// Asks the shell to build the menu bar again: something a feature's menus show changed. Each ask counts one up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MenusChanged(pub u64);
+
+impl gpui::Global for MenusChanged {}
+
+/// Asks for the menu bar to be built again (once this update is over).
+pub fn refresh_menus(cx: &mut App) {
+    cx.default_global::<MenusChanged>().0 += 1;
+}
+
 /// Everything one feature adds to the window.
 #[derive(Clone, Default)]
 pub struct UiContributions {
@@ -60,6 +75,8 @@ pub struct UiContributions {
     /// Views drawn over the stage, filling it (the player). One draws nothing, and so takes no clicks, while it has
     /// nothing to show.
     pub overlays: Vec<ViewBuilder>,
+    /// Menus for the menu bar (VLC's: the player's File, Playback, Audio, Video and Subtitles).
+    pub menus: Vec<MenuBuilder>,
 }
 
 /// Whether a view covers the whole stage and window (the full player with something open): the shell then draws the

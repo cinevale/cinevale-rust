@@ -11,6 +11,7 @@ mod bar;
 mod core;
 mod dialogs;
 mod lists;
+pub mod menus;
 mod record;
 mod settings;
 
@@ -87,6 +88,26 @@ impl PlayerHandle {
             core.dismiss_error(cx);
             core.dismiss_open_dialog(cx);
         });
+    }
+
+    /// File ▸ Open File…: the file dialog, then the file opens paused.
+    pub fn menu_open_file(&self, cx: &mut App) {
+        self.core.update(cx, PlayerCore::ask_video_file);
+    }
+
+    /// File ▸ Add Subtitle File….
+    pub fn menu_subtitle_file(&self, cx: &mut App) {
+        self.core.update(cx, PlayerCore::ask_subtitle_file);
+    }
+
+    /// File/Playback ▸ Record.
+    pub fn menu_record(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::toggle_recording);
+    }
+
+    /// Playback ▸ Playback Speed ▸ Slower (`direction` < 0) or Faster.
+    pub fn step_speed(&self, direction: i8, cx: &mut App) {
+        self.run(cx, |core, cx| core.step_speed(direction, cx));
     }
 
     /// Settings → Playback changed: they apply to the next open.
@@ -293,6 +314,7 @@ impl Feature for PlayerFeature {
     fn init(&self, ctx: &mut InitContext<'_>, cx: &mut App) -> Result<(), InitError> {
         crate::core::bind_keys(cx);
         let handle = Rc::new(PlayerHandle::new(cx));
+        menus::bind(&handle, cx);
         let (settings, fixes) = ctx.settings.section::<PlayerSettings>();
         for fix in fixes {
             log::warn!("settings: {}", fix.message);
@@ -316,8 +338,12 @@ impl Feature for PlayerFeature {
         *handle.link_handlers.borrow_mut() = services.all::<dyn LinkHandler>();
         let pause_screen = !services.all::<dyn cv_app_api::player::PauseScreenSource>().is_empty();
         let tab_player = Rc::clone(&handle);
+        let menu_player = Rc::clone(&handle);
         UiContributions {
             overlays: vec![Rc::new(move |_, cx| handle.view(cx))],
+            menus: vec![Rc::new(move |cx| {
+                menus::menus(&menus::MenuView::of(&PlayerApi::state(&*menu_player, cx)))
+            })],
             settings_tabs: vec![cv_app_api::SettingsTabSpec {
                 title: "Playback".into(),
                 order: 100,

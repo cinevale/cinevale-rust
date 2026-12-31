@@ -1638,3 +1638,50 @@ fn the_playback_tab_saves_the_live_cushion_and_keeps_it() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn the_menu_bar_drives_the_player_and_shows_its_state() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    // Nothing open: only opening acts; Close is greyed.
+    assert!(
+        client.call("menu", &["File/Close"]).unwrap().is_err(),
+        "greyed with nothing open"
+    );
+    client.ok("menu", &["File/Open Link…"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
+    client.ok("key", &["escape"]).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["audio_tracks"].as_array().is_some_and(|a| a.len() == 2)
+    });
+    client.ok("menu", &["Playback/Play"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
+    client.ok("menu", &["Playback/Pause"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == true);
+    client.ok("menu", &["Playback/Playback Speed/1.5×"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 1.5);
+    client.ok("menu", &["Playback/Playback Speed/Faster"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 2.0);
+    client.ok("menu", &["Audio/Mute"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["muted"] == true);
+    client.ok("menu", &["Audio/Audio Track/fr · High tone"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["audio"].as_str().is_some_and(|a| a.contains("High tone"))
+    });
+    client.ok("menu", &["Video/Aspect Ratio/4:3"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["aspect"] == "1.33:1");
+    client.ok("menu", &["Subtitles/Subtitle Track/eng · Embedded"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle"].is_string());
+    client.ok("menu", &["File/Close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["open"].is_null());
+    // The app's own: Settings and About.
+    client.ok("menu", &["Help/About Cinevale"]).unwrap();
+    assert_eq!(page(&mut client), "settings");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

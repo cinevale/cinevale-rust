@@ -203,7 +203,7 @@ fn run_app(boot: Boot, cx: &mut App) {
     let ui = started.ui;
     let home_text: SharedString = home.root().display().to_string().into();
     let settings_page = cx.new(|_| SettingsPage::new(home_text, ui.settings_tabs, problems));
-    let (pages, buttons, overlays) = (ui.pages, ui.header_buttons, ui.overlays);
+    let (pages, buttons, overlays, menus) = (ui.pages, ui.header_buttons, ui.overlays, ui.menus);
 
     let bounds = Bounds::centered(None, size(px(1024.0), px(640.0)), cx);
     let options = WindowOptions {
@@ -215,7 +215,8 @@ fn run_app(boot: Boot, cx: &mut App) {
     let opening = cx.open_window(options, move |window, cx| {
         let shell = cx.new(|cx| {
             let ids: Vec<&'static str> = pages.iter().map(|p| p.id).collect();
-            let mut shell = Shell::new(settings_page, pages, buttons, overlays, cx);
+            let mut shell = Shell::new(settings_page, pages, buttons, overlays, menus, cx);
+            shell.install_menus(cx);
             if start_in_settings {
                 shell.show(shell::Page::Settings, cx);
             }

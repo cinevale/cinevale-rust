@@ -22,6 +22,11 @@ pub use dialog::{CloseReason, Dialog, DialogEvent, DialogState};
 pub use test_ids::tracked_div;
 pub use text_buffer::{DEFAULT_MAX_CHARS, SECRET_DOT, TextBuffer};
 pub use text_field::{TextField, TextFieldEvent};
+
+/// The text field's editing actions, for the Edit menu.
+pub mod edit {
+    pub use crate::text_field::{Copy, Cut, Paste, SelectAll};
+}
 pub use theme::{Theme, faded};
 pub use toast::{MAX_WAITING, Toast, ToastQueue, ToastRun, Toasts};
 pub use tooltip::Tooltip;

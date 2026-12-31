@@ -58,6 +58,16 @@ impl SettingsPage {
         }
     }
 
+    /// Opens on About (Help ▸ About Cinevale).
+    pub fn show_about(&mut self) {
+        self.open = self.tabs.len().saturating_sub(1);
+    }
+
+    /// Opens on the first tab (Settings…).
+    pub fn show_first(&mut self) {
+        self.open = 0;
+    }
+
     fn about(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let t = *Theme::get(cx);
         let para = |text: SharedString| div().text_size(t.font_body).text_color(t.text_secondary).child(text);

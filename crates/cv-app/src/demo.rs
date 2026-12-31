@@ -131,6 +131,7 @@ impl Feature for Demo {
                 }),
             }],
             overlays: Vec::new(),
+            menus: Vec::new(),
         }
     }
 

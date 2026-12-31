@@ -32,6 +32,7 @@ use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, mini_fram
 use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
 use crate::lists::{self, BUTTONS, List, Pick};
+use crate::menus::MenuView;
 use crate::record;
 use cv_ui::Theme;
 use gpui::{
@@ -243,6 +244,8 @@ pub struct PlayerCore {
     unchecked: Option<OpenId>,
     /// Settings → Playback (`[player]`).
     settings: PlayerSettings,
+    /// What the menu bar last showed of the player.
+    menu_view: Option<crate::menus::MenuView>,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
     live: Option<LiveClock>,
     /// The live clock's zero.
@@ -332,6 +335,7 @@ impl PlayerCore {
             cleanup: None,
             unchecked: None,
             settings: PlayerSettings::default(),
+            menu_view: None,
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -513,6 +517,41 @@ impl PlayerCore {
             .size_full()
             .child(deferred(anchored().position(gpui::point(px(f.x), px(f.y))).child(mini)))
             .into_any_element()
+    }
+
+    /// File/Playback ▸ Record: starts or stops, saying why it can't start.
+    pub(crate) fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            self.stop_recording(cx);
+        } else if let Err(e) = self.start_recording(cx) {
+            cv_app_api::notify_user(e.what, cx);
+        }
+        self.send_later(cx);
+    }
+
+    /// Playback ▸ Playback Speed ▸ Slower or Faster: the next preset down or up.
+    pub(crate) fn step_speed(&mut self, direction: i8, cx: &mut Context<Self>) {
+        use cv_player_rules::limits::SPEEDS;
+        let now = self.state.speed;
+        let next = if direction < 0 {
+            SPEEDS.iter().rev().find(|&&s| s < now - 1e-9)
+        } else {
+            SPEEDS.iter().find(|&&s| s > now + 1e-9)
+        };
+        if let Some(&speed) = next {
+            // A preset: in range.
+            let _ = self.set_speed(speed, cx);
+            self.send_later(cx);
+        }
+    }
+
+    /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
+    fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
+        let menus = MenuView::of(&self.state);
+        if self.menu_view.as_ref() != Some(&menus) {
+            self.menu_view = Some(menus);
+            cv_app_api::refresh_menus(cx);
+        }
     }
 
     /// Settings → Playback changed (or were read at start): they apply to the next open.
@@ -1177,6 +1216,7 @@ impl PlayerCore {
                 gpui::PathFilter::new("All files", &[]),
             ],
         });
+        let asked_after = self.last;
         self.dialogs.file_prompt = Some(cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = answer.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
@@ -1186,13 +1226,20 @@ impl PlayerCore {
                 .background_executor()
                 .spawn(async move { std::fs::metadata(&stat_path).map(|m| m.len()) })
                 .await;
-            let _ = this.update(cx, |core, cx| core.open_chosen_file(path, size, cx));
+            let _ = this.update(cx, |core, cx| core.open_chosen_file(path, size, asked_after, cx));
         }));
     }
 
-    /// Opens the file chosen in the Open dialog, paused.
-    pub(crate) fn open_chosen_file(&mut self, path: PathBuf, size: std::io::Result<u64>, cx: &mut Context<Self>) {
-        if !self.dialogs.open.is_open() && self.state.open.is_some() {
+    /// Opens the file chosen (from the Open dialog or File ▸ Open File…), paused. Dropped if something else
+    /// opened after it was asked for (`asked_after`, the open then).
+    pub(crate) fn open_chosen_file(
+        &mut self,
+        path: PathBuf,
+        size: std::io::Result<u64>,
+        asked_after: OpenId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.last != asked_after {
             return;
         }
         let size = match size {
@@ -1513,7 +1560,7 @@ impl PlayerCore {
                 Ok(())
             }
             Pick::SubtitleFile => {
-                self.ask_subtitle_file(window, cx);
+                self.ask_subtitle_file(cx);
                 Ok(())
             }
         };
@@ -1524,7 +1571,7 @@ impl PlayerCore {
     }
 
     /// Asks for a subtitle file, then shows it. The answer is for the video open when asked: a new open drops it.
-    fn ask_subtitle_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask_subtitle_file(&mut self, cx: &mut Context<Self>) {
         let Some(asked_for) = self.state.open else {
             return;
         };
@@ -1714,6 +1761,7 @@ impl PlayerCore {
             )
         };
         self.tell_subtitle_error(subtitle_error, cx);
+        self.refresh_menus_if_changed(cx);
         if read_tracks {
             self.tracks_read = Some(Instant::now());
         }

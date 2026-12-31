@@ -79,6 +79,7 @@ pub fn start(
         ui.header_buttons.extend(more.header_buttons);
         ui.settings_tabs.extend(more.settings_tabs);
         ui.overlays.extend(more.overlays);
+        ui.menus.extend(more.menus);
     }
     for p in &problems {
         log::warn!("{p}");

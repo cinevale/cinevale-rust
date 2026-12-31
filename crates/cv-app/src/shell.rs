@@ -1,17 +1,48 @@
 //! The main window: the header (logo, title, the features' buttons, Settings) over the stage, which shows the current
 //! page with the features' overlays (the player) over it, and the toasts over everything. Esc goes back; Cmd+Q (Ctrl+Q elsewhere) quits.
 
-use cv_app_api::{HeaderButton, Notices, PageId, PageSpec, ShowHome, StageCover, StagePage, ViewBuilder};
+use cv_app_api::{
+    HeaderButton, MenuBuilder, MenusChanged, Notices, PageId, PageSpec, ShowHome, StageCover, StagePage, ViewBuilder,
+};
 use cv_ui::{FONT_FAMILY, Icon, IconButtonSize, Theme, Toasts, icon_button, logo};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Window,
-    actions, div, px,
+    IntoElement, KeyBinding, Menu, MenuItem, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
+    Styled, Window, actions, div, px,
 };
 
 use crate::settings_page::SettingsPage;
 
-actions!(shell, [Back, Quit]);
+actions!(
+    shell,
+    [
+        /// Esc: back to the start page.
+        Back,
+        /// Quit Cinevale.
+        Quit,
+        /// The app menu's (or File's) Settings….
+        ShowSettings,
+        /// Help ▸ About Cinevale.
+        ShowAbout,
+        /// Window ▸ Minimize.
+        Minimize,
+        /// Window ▸ Zoom.
+        Zoom
+    ]
+);
+
+/// The menu bar's menus in VLC's order; a feature's menu of another name goes before Window.
+const MENU_ORDER: [&str; 9] = [
+    "File",
+    "Edit",
+    "View",
+    "Playback",
+    "Audio",
+    "Video",
+    "Subtitles",
+    "Window",
+    "Help",
+];
 
 /// The header's title shows only above this window width (the Qt app's rule).
 pub const TITLE_MIN_WIDTH: f32 = 900.;
@@ -21,9 +52,16 @@ pub fn bind_keys(cx: &mut App) {
     // In the Shell context, not none: a binding without one outranks every view's own Esc (the player's dialogs).
     cx.bind_keys([KeyBinding::new("escape", Back, Some("Shell"))]);
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-,", ShowSettings, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+    ]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-,", ShowSettings, None),
+    ]);
 }
 
 /// What the stage shows.
@@ -57,6 +95,9 @@ pub struct Shell {
     _cover: gpui::Subscription,
     /// Shows the features' notices as toasts.
     _notices: gpui::Subscription,
+    /// The features' menus, and the rebuild when they ask.
+    menus: Vec<MenuBuilder>,
+    _menus: gpui::Subscription,
     /// Shows the start page when the player asks (a new open, the mini player clicked).
     _show_home: gpui::Subscription,
 }
@@ -69,6 +110,7 @@ impl Shell {
         pages: Vec<PageSpec>,
         mut buttons: Vec<HeaderButton>,
         overlays: Vec<ViewBuilder>,
+        menus: Vec<MenuBuilder>,
         cx: &mut Context<Self>,
     ) -> Self {
         buttons.retain(|b| pages.iter().any(|p| p.id == b.opens));
@@ -85,6 +127,8 @@ impl Shell {
             _cover: cx.observe_global::<StageCover>(|_, cx| cx.notify()),
             _notices: cx.observe_global::<Notices>(Self::show_notices),
             _show_home: cx.observe_global::<ShowHome>(|this, cx| this.show(Page::Home, cx)),
+            menus,
+            _menus: cx.observe_global::<MenusChanged>(Self::install_menus),
         }
     }
 
@@ -100,6 +144,57 @@ impl Shell {
                 toasts.show(notice, cx);
             }
         });
+    }
+
+    /// Builds the menu bar: the shell's menus and the features', merged by name in VLC's order.
+    pub fn install_menus(&mut self, cx: &mut Context<Self>) {
+        let mut menus: Vec<Menu> = Vec::new();
+        for builder in &self.menus {
+            for menu in builder(cx) {
+                match menus.iter_mut().find(|m| m.name == menu.name) {
+                    Some(same) => same.items.extend(menu.items),
+                    None => menus.push(menu),
+                }
+            }
+        }
+        for (name, items) in shell_menus() {
+            match menus.iter_mut().find(|m| m.name == name) {
+                Some(same) => same.items.extend(items),
+                None => menus.push(Menu::new(name).items(items)),
+            }
+        }
+        let rank = |name: &str| {
+            MENU_ORDER
+                .iter()
+                .position(|n| *n == name)
+                .unwrap_or(MENU_ORDER.len() - 2)
+        };
+        menus.sort_by_key(|m| rank(&m.name));
+        // macOS: the first menu is the app's (About, Settings…, Services, Quit).
+        #[cfg(target_os = "macos")]
+        menus.insert(
+            0,
+            Menu::new("Cinevale").items([
+                MenuItem::action("About Cinevale", ShowAbout),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", ShowSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", gpui::SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit Cinevale", Quit),
+            ]),
+        );
+        cx.set_menus(menus);
+    }
+
+    fn show_settings(&mut self, _: &ShowSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |page, _| page.show_first());
+        self.show(Page::Settings, cx);
+    }
+
+    fn show_about(&mut self, _: &ShowAbout, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |page, _| page.show_about());
+        self.show(Page::Settings, cx);
     }
 
     /// Shows `page` on the stage.
@@ -200,6 +295,39 @@ impl Shell {
     }
 }
 
+/// The shell's own menu items: Edit (for text fields), Window, Help; elsewhere than macOS, File's Settings… and
+/// Quit (macOS has them in the app menu).
+fn shell_menus() -> Vec<(&'static str, Vec<MenuItem>)> {
+    use cv_ui::edit::{Copy, Cut, Paste, SelectAll};
+    let mut menus = vec![
+        (
+            "Edit",
+            vec![
+                MenuItem::os_action("Cut", Cut, gpui::OsAction::Cut),
+                MenuItem::os_action("Copy", Copy, gpui::OsAction::Copy),
+                MenuItem::os_action("Paste", Paste, gpui::OsAction::Paste),
+                MenuItem::os_action("Select All", SelectAll, gpui::OsAction::SelectAll),
+            ],
+        ),
+        (
+            "Window",
+            vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)],
+        ),
+        ("Help", vec![MenuItem::action("About Cinevale", ShowAbout)]),
+    ];
+    if !cfg!(target_os = "macos") {
+        menus.push((
+            "File",
+            vec![
+                MenuItem::separator(),
+                MenuItem::action("Settings…", ShowSettings),
+                MenuItem::action("Quit", Quit),
+            ],
+        ));
+    }
+    menus
+}
+
 impl Focusable for Shell {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -231,6 +359,10 @@ impl Render for Shell {
             .key_context("Shell")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::back))
+            .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::show_about))
+            .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
+            .on_action(cx.listener(|_, _: &Zoom, window, _| window.zoom_window()))
             .relative()
             .size_full()
             .flex()
@@ -246,5 +378,53 @@ impl Render for Shell {
             root.children(header).child(stage.flex_1().min_h_0())
         };
         root.child(self.toasts.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[gpui::test]
+    fn the_menu_bar_merges_the_features_menus_in_vlcs_order(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::DARK));
+        let player: MenuBuilder = Rc::new(|_| {
+            vec![
+                Menu::new("Playback").items([MenuItem::action("Play", Back)]),
+                Menu::new("File").items([MenuItem::action("Open File…", Back)]),
+                Menu::new("Video").items([MenuItem::action("Full Screen", Back)]),
+            ]
+        });
+        let other: MenuBuilder = Rc::new(|_| vec![Menu::new("File").items([MenuItem::action("Open Folder…", Back)])]);
+        cx.add_window(|_, cx| {
+            let settings = cx.new(|_| SettingsPage::new("".into(), Vec::new(), Vec::new()));
+            let mut shell = Shell::new(settings, Vec::new(), Vec::new(), Vec::new(), vec![player, other], cx);
+            shell.install_menus(cx);
+            shell
+        });
+        let menus = cx.update(|cx| cx.get_menus()).expect("a menu bar");
+        let names: Vec<String> = menus.iter().map(|m| m.name.to_string()).collect();
+        let expected: &[&str] = if cfg!(target_os = "macos") {
+            &["Cinevale", "File", "Edit", "Playback", "Video", "Window", "Help"]
+        } else {
+            &["File", "Edit", "Playback", "Video", "Window", "Help"]
+        };
+        assert_eq!(names, expected);
+        let file = menus.iter().find(|m| m.name == "File").expect("File");
+        let items: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items[..2],
+            ["Open File…", "Open Folder…"],
+            "two features' File menus are one"
+        );
     }
 }

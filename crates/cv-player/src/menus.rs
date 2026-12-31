@@ -1,0 +1,463 @@
+//! The player's menus in the menu bar (`PLAN.md` §1.1, VLC's): File, Playback, Audio, Video and Subtitles, built
+//! from the player's state (checks on the chosen speed, track and shape; items that can't act now greyed), with
+//! VLC's shortcuts. The shell adds its own (the app menu, Edit, Window, Help) and puts the bar together.
+//!
+//! Items that need a feature not built yet aren't shown (VLC greys what doesn't apply now; what can't exist in this
+//! build isn't listed).
+
+use std::rc::Rc;
+
+use cv_app_api::player::{PlayerApi as _, PlayerState, Shape};
+use cv_player_rules::limits::SPEEDS;
+use cv_player_rules::shape::{ASPECTS, CROPS};
+use gpui::{Action, App, KeyBinding, Menu, MenuItem, actions};
+
+use crate::PlayerHandle;
+use crate::lists::speed_text;
+
+actions!(
+    player_menu,
+    [
+        /// File ▸ Open File…
+        OpenFile,
+        /// File ▸ Open Link… (the Open dialog).
+        OpenLink,
+        /// File ▸ Add Subtitle File… (also Subtitles ▸).
+        AddSubtitleFile,
+        /// File ▸ Close, Playback ▸ Stop.
+        Stop,
+        /// Playback ▸ Play/Pause.
+        PlayPause,
+        /// Playback ▸ Record.
+        Record,
+        /// Playback ▸ Playback Speed ▸ Slower.
+        Slower,
+        /// ... Normal.
+        NormalSpeed,
+        /// ... Faster.
+        Faster,
+        /// Playback ▸ Jump Forward.
+        JumpForward,
+        /// Playback ▸ Jump Back.
+        JumpBack,
+        /// Audio ▸ Increase Volume.
+        Louder,
+        /// Audio ▸ Decrease Volume.
+        Quieter,
+        /// Audio ▸ Mute.
+        Mute,
+        /// Video ▸ Full Screen.
+        FullScreen
+    ]
+);
+
+/// Playback ▸ Playback Speed ▸ a preset.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetSpeed {
+    /// The speed.
+    pub speed: f64,
+}
+
+/// Audio ▸ Audio Track ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SelectAudio {
+    /// The track's id.
+    pub id: u32,
+}
+
+/// Subtitles ▸ Subtitle Track ▸ one, or Off.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SelectSubtitle {
+    /// The track's id; `None` is Off.
+    pub id: Option<u32>,
+}
+
+/// Video ▸ Aspect Ratio ▸ one (`""` is Default).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetAspect {
+    /// As the list names it.
+    pub name: &'static str,
+}
+
+/// Video ▸ Crop ▸ one (`""` is Default).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetCrop {
+    /// As the list names it.
+    pub name: &'static str,
+}
+
+/// What the menus show, compared to rebuild them only when it changes (not at every position tick).
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent facts the menus show")]
+pub struct MenuView {
+    open: bool,
+    paused: bool,
+    muted: bool,
+    live: bool,
+    recording: bool,
+    speed: f64,
+    audio: Vec<(u32, String, bool)>,
+    subtitles: Vec<(u32, String, bool)>,
+    aspect: Option<Shape>,
+    crop: Option<Shape>,
+}
+
+impl MenuView {
+    /// What the menus show for the player in `state`.
+    #[must_use]
+    pub fn of(state: &PlayerState) -> Self {
+        let tracks = |list: &[cv_app_api::player::Track]| {
+            list.iter()
+                .map(|t| (t.id, t.label.clone(), t.selected))
+                .collect::<Vec<_>>()
+        };
+        Self {
+            open: state.open.is_some() && state.error.is_none(),
+            paused: state.paused,
+            muted: state.muted,
+            live: state.live.is_some(),
+            recording: state.recording.is_some(),
+            speed: state.speed,
+            audio: tracks(&state.audio_tracks),
+            subtitles: tracks(&state.subtitle_tracks),
+            aspect: state.aspect,
+            crop: state.crop,
+        }
+    }
+}
+
+fn same_shape(a: Option<Shape>, b: Option<Shape>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a.ratio() - b.ratio()).abs() < 1e-4,
+        _ => false,
+    }
+}
+
+fn shape_menu(
+    title: &'static str,
+    names: &[&'static str],
+    current: Option<Shape>,
+    open: bool,
+    pick: fn(&'static str) -> Box<dyn Action>,
+) -> MenuItem {
+    MenuItem::submenu(Menu::new(title).items(names.iter().map(|&name| {
+        let shape = Shape::parse(name).ok().flatten();
+        let mut item = MenuItem::Action {
+            name: if name.is_empty() { "Default".into() } else { name.into() },
+            action: pick(name),
+            os_action: None,
+            checked: false,
+            disabled: false,
+        };
+        item = item.checked(same_shape(shape, current)).disabled(!open);
+        item
+    })))
+}
+
+/// The player's menus for the menu bar.
+#[must_use]
+pub fn menus(view: &MenuView) -> Vec<Menu> {
+    let open = view.open;
+    let speed = MenuItem::submenu(
+        Menu::new("Playback Speed").items(
+            [
+                MenuItem::action("Slower", Slower).disabled(!open || view.live),
+                MenuItem::action("Normal", NormalSpeed).disabled(!open || view.live),
+                MenuItem::action("Faster", Faster).disabled(!open || view.live),
+                MenuItem::separator(),
+            ]
+            .into_iter()
+            .chain(SPEEDS.iter().map(|&s| {
+                MenuItem::action(speed_text(s), SetSpeed { speed: s })
+                    .checked((s - view.speed).abs() < 1e-9)
+                    .disabled(!open || view.live)
+            })),
+        ),
+    );
+    let audio_tracks = MenuItem::submenu(
+        Menu::new("Audio Track")
+            .items(view.audio.iter().map(|(id, label, selected)| {
+                MenuItem::action(label.clone(), SelectAudio { id: *id }).checked(*selected)
+            }))
+            .disabled(view.audio.is_empty()),
+    );
+    let subtitle_tracks = MenuItem::submenu(
+        Menu::new("Subtitle Track").items(
+            std::iter::once(
+                MenuItem::action("Off", SelectSubtitle { id: None })
+                    .checked(!view.subtitles.iter().any(|(_, _, s)| *s))
+                    .disabled(!open),
+            )
+            .chain(view.subtitles.iter().map(|(id, label, selected)| {
+                MenuItem::action(label.clone(), SelectSubtitle { id: Some(*id) }).checked(*selected)
+            })),
+        ),
+    );
+    vec![
+        Menu::new("File").items([
+            MenuItem::action("Open File…", OpenFile),
+            MenuItem::action("Open Link…", OpenLink),
+            MenuItem::separator(),
+            MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
+            MenuItem::action(if view.recording { "Stop Recording" } else { "Record" }, Record).disabled(!open),
+            MenuItem::separator(),
+            MenuItem::action("Close", Stop).disabled(!open),
+        ]),
+        Menu::new("Playback").items([
+            MenuItem::action(if view.paused { "Play" } else { "Pause" }, PlayPause).disabled(!open),
+            MenuItem::action("Stop", Stop).disabled(!open),
+            MenuItem::action(if view.recording { "Stop Recording" } else { "Record" }, Record).disabled(!open),
+            MenuItem::separator(),
+            speed,
+            MenuItem::separator(),
+            MenuItem::action("Jump Forward", JumpForward).disabled(!open),
+            MenuItem::action("Jump Back", JumpBack).disabled(!open),
+        ]),
+        Menu::new("Audio").items([
+            MenuItem::action("Increase Volume", Louder),
+            MenuItem::action("Decrease Volume", Quieter),
+            MenuItem::action("Mute", Mute).checked(view.muted),
+            MenuItem::separator(),
+            audio_tracks,
+        ]),
+        Menu::new("Video").items([
+            MenuItem::action("Full Screen", FullScreen).disabled(!open),
+            MenuItem::separator(),
+            shape_menu("Aspect Ratio", &ASPECTS, view.aspect, open, |name| {
+                Box::new(SetAspect { name })
+            }),
+            shape_menu("Crop", &CROPS, view.crop, open, |name| Box::new(SetCrop { name })),
+        ]),
+        Menu::new("Subtitles").items([
+            MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
+            subtitle_tracks,
+        ]),
+    ]
+}
+
+/// The menus' shortcuts (VLC's, Cmd on macOS and Ctrl elsewhere, where they don't clash with the C++ app's keys)
+/// and what their actions do, app-wide.
+pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
+    // Cmd on macOS, Ctrl elsewhere.
+    macro_rules! keys {
+        ($m:literal, $alt_m:literal) => {
+            [
+                KeyBinding::new(concat!($m, "-o"), OpenFile, None),
+                KeyBinding::new(concat!($m, "-n"), OpenLink, None),
+                KeyBinding::new(concat!($m, "-w"), Stop, None),
+                KeyBinding::new(concat!($m, "-."), Stop, None),
+                KeyBinding::new(concat!($m, "-p"), PlayPause, None),
+                KeyBinding::new(concat!($alt_m, "-r"), Record, None),
+                KeyBinding::new(concat!($m, "-up"), Louder, None),
+                KeyBinding::new(concat!($m, "-down"), Quieter, None),
+                KeyBinding::new(concat!($alt_m, "-down"), Mute, None),
+                KeyBinding::new(concat!($m, "-f"), FullScreen, None),
+                KeyBinding::new(concat!($m, "--"), Slower, None),
+                KeyBinding::new(concat!($m, "-="), NormalSpeed, None),
+                KeyBinding::new(concat!($m, "-+"), Faster, None),
+            ]
+        };
+    }
+    #[cfg(target_os = "macos")]
+    cx.bind_keys(keys!("cmd", "alt-cmd"));
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys(keys!("ctrl", "alt-ctrl"));
+    macro_rules! on {
+        ($action:ty, |$h:ident, $a:ident, $cx:ident| $body:expr) => {{
+            let $h = Rc::clone(handle);
+            cx.on_action(move |$a: &$action, $cx: &mut App| {
+                let _ = $a;
+                $body;
+            });
+        }};
+    }
+    on!(OpenFile, |h, a, cx| h.menu_open_file(cx));
+    on!(OpenLink, |h, a, cx| h.show_open_dialog(cx));
+    on!(AddSubtitleFile, |h, a, cx| h.menu_subtitle_file(cx));
+    on!(Stop, |h, a, cx| h.stop(cx));
+    on!(PlayPause, |h, a, cx| {
+        if h.state(cx).paused {
+            h.play(cx);
+        } else {
+            h.pause(cx);
+        }
+    });
+    on!(Record, |h, a, cx| h.menu_record(cx));
+    on!(Slower, |h, a, cx| h.step_speed(-1, cx));
+    on!(NormalSpeed, |h, a, cx| {
+        // In range: 1 is.
+        let _ = h.set_speed(1.0, cx);
+    });
+    on!(Faster, |h, a, cx| h.step_speed(1, cx));
+    on!(JumpForward, |h, a, cx| h.skip(cv_player_rules::limits::SKIP, cx));
+    on!(JumpBack, |h, a, cx| h.skip(-cv_player_rules::limits::SKIP, cx));
+    on!(Louder, |h, a, cx| {
+        let v = h.state(cx).volume;
+        h.set_volume(v.saturating_add(cv_player_rules::limits::VOLUME_STEP), cx);
+    });
+    on!(Quieter, |h, a, cx| {
+        let v = h.state(cx).volume;
+        h.set_volume(v.saturating_sub(cv_player_rules::limits::VOLUME_STEP), cx);
+    });
+    on!(Mute, |h, a, cx| {
+        let muted = h.state(cx).muted;
+        h.set_muted(!muted, cx);
+    });
+    on!(FullScreen, |h, a, cx| h.toggle_fullscreen(cx));
+    on!(SetSpeed, |h, a, cx| {
+        // From the presets: in range.
+        let _ = h.set_speed(a.speed, cx);
+    });
+    on!(SelectAudio, |h, a, cx| {
+        if let Err(e) = h.select_audio(a.id, cx) {
+            cv_app_api::notify_user(e.to_string(), cx);
+        }
+    });
+    on!(SelectSubtitle, |h, a, cx| {
+        if let Err(e) = h.select_subtitle(a.id, cx) {
+            cv_app_api::notify_user(e.to_string(), cx);
+        }
+    });
+    on!(SetAspect, |h, a, cx| h
+        .set_aspect(Shape::parse(a.name).ok().flatten(), cx));
+    on!(SetCrop, |h, a, cx| h.set_crop(Shape::parse(a.name).ok().flatten(), cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cv_app_api::player::{OpenId, Track};
+
+    fn names(menu: &Menu) -> Vec<String> {
+        menu.items
+            .iter()
+            .map(|i| match i {
+                MenuItem::Action { name, .. } => name.to_string(),
+                MenuItem::Submenu(m) => format!("{} ▸", m.name),
+                MenuItem::Separator => "—".into(),
+                MenuItem::SystemMenu(_) => "system".into(),
+            })
+            .collect()
+    }
+
+    fn find<'a>(menus: &'a [Menu], name: &str) -> &'a Menu {
+        menus.iter().find(|m| m.name == name).expect("the menu")
+    }
+
+    fn sub<'a>(menu: &'a Menu, name: &str) -> &'a Menu {
+        menu.items
+            .iter()
+            .find_map(|i| match i {
+                MenuItem::Submenu(m) if m.name == name => Some(m),
+                _ => None,
+            })
+            .expect("the submenu")
+    }
+
+    fn item(menu: &Menu, name: &str) -> (bool, bool) {
+        menu.items
+            .iter()
+            .find_map(|i| match i {
+                MenuItem::Action {
+                    name: n,
+                    checked,
+                    disabled,
+                    ..
+                } if n == name => Some((*checked, *disabled)),
+                _ => None,
+            })
+            .expect("the item")
+    }
+
+    #[test]
+    fn with_nothing_open_only_opening_and_volume_act() {
+        let menus = menus(&MenuView::of(&PlayerState::default()));
+        let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
+        assert_eq!(names, ["File", "Playback", "Audio", "Video", "Subtitles"]);
+        let file = find(&menus, "File");
+        assert!(!item(file, "Open File…").1);
+        assert!(item(file, "Close").1, "nothing to close");
+        assert!(item(find(&menus, "Playback"), "Play").1);
+        assert!(!item(find(&menus, "Audio"), "Increase Volume").1);
+    }
+
+    #[test]
+    fn the_chosen_speed_track_and_shape_are_checked() {
+        let state = PlayerState {
+            open: Some(OpenId::new(1)),
+            paused: false,
+            speed: 1.5,
+            muted: true,
+            aspect: Shape::parse("4:3").unwrap(),
+            audio_tracks: vec![
+                Track {
+                    id: 1,
+                    label: "en · Tone".into(),
+                    selected: false,
+                    codec: String::new(),
+                    stream_index: None,
+                    file: None,
+                },
+                Track {
+                    id: 2,
+                    label: "fr · High tone".into(),
+                    selected: true,
+                    codec: String::new(),
+                    stream_index: None,
+                    file: None,
+                },
+            ],
+            ..PlayerState::default()
+        };
+        let menus = menus(&MenuView::of(&state));
+        let playback = find(&menus, "Playback");
+        assert_eq!(names(playback)[0], "Pause", "playing: Pause");
+        let speeds = sub(playback, "Playback Speed");
+        assert_eq!(item(speeds, "1.5×"), (true, false));
+        assert!(!item(speeds, "Normal").0);
+        assert!(item(find(&menus, "Audio"), "Mute").0);
+        let tracks = sub(find(&menus, "Audio"), "Audio Track");
+        assert!(item(tracks, "fr · High tone").0);
+        assert!(!item(tracks, "en · Tone").0);
+        let aspects = sub(find(&menus, "Video"), "Aspect Ratio");
+        assert!(item(aspects, "4:3").0);
+        assert!(!item(aspects, "Default").0);
+        let subs = sub(find(&menus, "Subtitles"), "Subtitle Track");
+        assert!(item(subs, "Off").0, "no subtitles shown");
+    }
+
+    #[test]
+    fn the_menus_change_only_when_what_they_show_does() {
+        let mut state = PlayerState {
+            open: Some(OpenId::new(1)),
+            ..PlayerState::default()
+        };
+        let before = MenuView::of(&state);
+        state.position = std::time::Duration::from_secs(30);
+        assert_eq!(MenuView::of(&state), before, "a position tick rebuilds nothing");
+        state.paused = !state.paused;
+        assert_ne!(MenuView::of(&state), before);
+    }
+
+    #[test]
+    fn live_has_no_speed() {
+        let state = PlayerState {
+            open: Some(OpenId::new(1)),
+            live: Some(cv_app_api::player::LiveState {
+                behind: std::time::Duration::ZERO,
+                back: std::time::Duration::ZERO,
+                ahead: std::time::Duration::ZERO,
+                at_live: true,
+            }),
+            ..PlayerState::default()
+        };
+        let menus = menus(&MenuView::of(&state));
+        assert!(item(sub(find(&menus, "Playback"), "Playback Speed"), "Faster").1);
+    }
+}

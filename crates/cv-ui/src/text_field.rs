@@ -22,21 +22,37 @@ use crate::theme::{Theme, faded};
 actions!(
     text_field,
     [
+        /// Deletes the character before the caret (or the selection).
         Backspace,
+        /// Deletes the character after the caret (or the selection).
         Delete,
+        /// Moves the caret left.
         Left,
+        /// Moves the caret right.
         Right,
+        /// Extends the selection left.
         SelectLeft,
+        /// Extends the selection right.
         SelectRight,
+        /// Selects all the text (Edit ▸ Select All).
         SelectAll,
+        /// Moves the caret to the start.
         Home,
+        /// Moves the caret to the end.
         End,
+        /// Selects to the start.
         SelectHome,
+        /// Selects to the end.
         SelectEnd,
+        /// Copies the selection (Edit ▸ Copy).
         Copy,
+        /// Cuts the selection (Edit ▸ Cut).
         Cut,
+        /// Pastes (Edit ▸ Paste).
         Paste,
+        /// Enter: the field's owner acts on it.
         Submit,
+        /// Opens the system's character palette (macOS).
         ShowCharacterPalette
     ]
 );
