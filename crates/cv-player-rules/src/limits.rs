@@ -8,8 +8,11 @@ pub const CONTROLS_HIDE: Duration = Duration::from_millis(2500);
 pub const SKIP: f64 = 10.0;
 /// What ↑ and ↓ change the volume by (`PlayerView.qml:263-264`).
 pub const VOLUME_STEP: u8 = 5;
-/// The loudest volume (`MpvPlayer.cpp:1112-1120`).
-pub const VOLUME_MAX: u8 = 100;
+/// The source's own level, where the volume starts (`MpvPlayer.cpp:1112-1120`).
+pub const VOLUME_FULL: u8 = 100;
+/// The loudest volume: above full, as VLC's slider goes to 125 % (the maintainer's ask, 2026-12-31). gpui-video takes
+/// up to 200 %, limiting amplified sound to full scale.
+pub const VOLUME_MAX: u8 = 125;
 /// The speeds in the Playback ▸ Playback Speed menu: the maintainer's presets (`PLAN.md` §1.1), spanning
 /// [`SPEED_RANGE`].
 pub const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0];

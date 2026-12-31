@@ -655,10 +655,20 @@ fn the_bar_and_the_keys_drive_the_player() {
     client.ok("click", &["player-mute"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["muted"] == false);
     client.ok("player.volume", &["100"]).unwrap();
+    // The middle of the slider is half of 125 % (VLC's slider goes above full).
     client.ok("click", &["player-volume"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| {
-        (45..=55).contains(&p["volume"].as_u64().unwrap_or(0))
+        (58..=68).contains(&p["volume"].as_u64().unwrap_or(0))
     });
+    // Above full: the keys go to 125 % and no further.
+    client.ok("player.volume", &["120"]).unwrap();
+    client.ok("key", &["up"]).unwrap();
+    client.ok("key", &["up"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["volume"] == 125);
+    assert!(
+        client.call("player.volume", &["126"]).unwrap().is_err(),
+        "past 125 % is refused"
+    );
 
     // The time shows the remaining time after a click.
     client.ok("click", &["player-time"]).unwrap();
@@ -668,7 +678,7 @@ fn the_bar_and_the_keys_drive_the_player() {
     client.ok("player.rate", &["1.5"]).unwrap();
     assert_eq!(player(&mut client)["speed"], 1.5);
     assert!(client.call("player.rate", &["9"]).unwrap().is_err());
-    assert!(client.call("player.volume", &["101"]).unwrap().is_err());
+    assert!(client.call("player.volume", &["126"]).unwrap().is_err());
 
     // Stop (the Playback menu's, later; the bar has none): nothing open, no bar.
     client.ok("player.stop", &[]).unwrap();

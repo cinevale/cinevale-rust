@@ -7,6 +7,8 @@ use std::rc::Rc;
 
 use cv_app_api::player::{LiveState, PlayerState};
 use cv_player_rules::format_time;
+use cv_player_rules::limits::{VOLUME_FULL, VOLUME_MAX};
+use cv_ui::Tooltip;
 use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, disc_button, faded, progress_bar, text_bar_button};
 use gpui::{
     AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -52,6 +54,21 @@ fn slider(
         .h(px(16.))
         .cursor_pointer()
         .child(progress_bar(filled, filled, cx))
+        // The volume's mark at full (100 %): above it is amplified. Dark over the filled track, light past it.
+        .children(knob.then(|| {
+            let full = f32::from(VOLUME_FULL) / f32::from(VOLUME_MAX);
+            div()
+                .absolute()
+                .left(relative(full))
+                .w(px(2.))
+                .h(px(10.))
+                .rounded_full()
+                .bg(if share > full {
+                    t.player_scrim_bottom
+                } else {
+                    t.player_text_secondary
+                })
+        }))
         // The volume's knob, as in the reference: a dot at the level.
         .children(knob.then(|| {
             div()
@@ -246,21 +263,26 @@ fn volume(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> AnyElement {
     let level = if look.state.muted {
         0.0
     } else {
-        f32::from(look.state.volume) / 100.0
+        f32::from(look.state.volume) / f32::from(VOLUME_MAX)
     };
     div()
         .flex()
         .items_center()
         .gap(px(6.))
         .child(control("player-mute", icon, 20., label, Control::ToggleMute, cx))
-        .child(div().w(px(80.)).child(slider(
-            "player-volume",
-            level,
-            true,
-            look.volume_area,
-            PlayerCore::volume_from,
-            cx,
-        )))
+        .child(
+            cv_ui::tracked_div("player-volume-box")
+                .w(px(80.))
+                .tooltip(Tooltip::text(format!("Volume {} %", look.state.volume)))
+                .child(slider(
+                    "player-volume",
+                    level,
+                    true,
+                    look.volume_area,
+                    PlayerCore::volume_from,
+                    cx,
+                )),
+        )
         .into_any_element()
 }
 

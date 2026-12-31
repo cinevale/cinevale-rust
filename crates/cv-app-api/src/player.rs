@@ -271,7 +271,7 @@ pub struct PlayerState {
     pub duration: Option<Duration>,
     /// The speed the bar shows (a sync nudge isn't in it).
     pub speed: f64,
-    /// 0 to 100.
+    /// 0 to `VOLUME_MAX` (125): 100 is the source's own level, above it amplified.
     pub volume: u8,
     /// Muted.
     pub muted: bool,
@@ -311,7 +311,7 @@ impl Default for PlayerState {
             position: Duration::ZERO,
             duration: None,
             speed: 1.0,
-            volume: cv_player_rules::limits::VOLUME_MAX,
+            volume: cv_player_rules::limits::VOLUME_FULL,
             muted: false,
             live: None,
             audio_tracks: Vec::new(),
@@ -441,7 +441,7 @@ pub trait SidePlayer {
     fn pause(&self, cx: &mut App);
     /// Seeks.
     fn seek(&self, to: Duration, mode: SeekMode, cx: &mut App);
-    /// Sets its volume, 0 to 100.
+    /// Sets its volume, 0 to `VOLUME_MAX` (125).
     fn set_volume(&self, volume: u8, cx: &mut App);
     /// Mutes it or not.
     fn set_muted(&self, muted: bool, cx: &mut App);
@@ -497,7 +497,7 @@ pub trait PlayerApi {
     fn set_speed(&self, speed: f64, cx: &mut App) -> Result<(), PlayerError>;
     /// For sync: plays at speed × `factor` (0.9 to 1.1, clamped) without changing the speed shown; 1.0 ends it.
     fn set_rate_nudge(&self, factor: f64, cx: &mut App);
-    /// Sets the volume, 0 to 100 (clamped).
+    /// Sets the volume, 0 to `VOLUME_MAX` (125; clamped).
     fn set_volume(&self, volume: u8, cx: &mut App);
     /// Mutes or not.
     fn set_muted(&self, muted: bool, cx: &mut App);

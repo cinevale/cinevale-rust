@@ -1572,7 +1572,7 @@ impl PlayerCore {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "0 to 100 by the clamp"
+            reason = "0 to VOLUME_MAX by the clamp"
         )]
         let volume = (at.clamp(0.0, 1.0) * f32::from(VOLUME_MAX)).round() as u8;
         if self.state.muted {

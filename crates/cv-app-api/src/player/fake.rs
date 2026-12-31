@@ -611,7 +611,7 @@ mod tests {
             assert_eq!(api.set_speed(f64::NAN, cx), Err(PlayerError::OutOfRange));
             api.set_speed(2.0, cx).unwrap();
             api.set_volume(255, cx);
-            assert_eq!(api.state(cx).volume, 100);
+            assert_eq!(api.state(cx).volume, cv_player_rules::limits::VOLUME_MAX);
             api.set_rate_nudge(2.0, cx);
             assert!((fake.nudge() - 1.1).abs() < 1e-9);
             api.set_rate_nudge(f64::NAN, cx);

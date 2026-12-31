@@ -64,14 +64,14 @@ pub fn command(
             .map_err(|_| format!("{name} takes {what}, not {:?}", arg()))
     };
     Some(match name {
-        "volume" => number("0 to 100").and_then(|v| {
-            if !(0.0..=100.0).contains(&v) {
-                return Err(format!("volume takes 0 to 100, not {v}"));
+        "volume" => number("0 to 125").and_then(|v| {
+            if !(0.0..=f64::from(cv_player_rules::limits::VOLUME_MAX)).contains(&v) {
+                return Err(format!("volume takes 0 to 125, not {v}"));
             }
             #[allow(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "0 to 100 by the check"
+                reason = "0 to 125 by the check"
             )]
             player.set_volume(v.round() as u8, cx);
             Ok(Value::Null)
