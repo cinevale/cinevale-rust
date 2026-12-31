@@ -235,6 +235,8 @@ pub struct PlayerCore {
     recordings: Option<PathBuf>,
     /// Removing the `.part` files a crash left (at start).
     cleanup: Option<Task<()>>,
+    /// The open the user chose to open anyway (unchecked TLS): that one only, never remembered.
+    unchecked: Option<OpenId>,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
     live: Option<LiveClock>,
     /// The live clock's zero.
@@ -322,6 +324,7 @@ impl PlayerCore {
             record_tick: None,
             recordings: None,
             cleanup: None,
+            unchecked: None,
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -918,7 +921,13 @@ impl PlayerCore {
         decoding: Decoding,
         cx: &mut Context<Self>,
     ) {
-        match gpui_video::Player::open_with(source, options.start, None, decoding) {
+        // "Open anyway" lifts the certificate check for that one open only (`PlayerView.qml:884-898`).
+        let network = gpui_video::NetworkOptions {
+            referer: options.referrer.as_ref().map(|h| h.as_str().to_owned()),
+            user_agent: options.user_agent.as_ref().map(|h| h.as_str().to_owned()),
+            verify_tls: self.unchecked != Some(id),
+        };
+        match gpui_video::Player::open_with_network(source, options.start, None, decoding, network) {
             Ok(mut player) => {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
@@ -935,25 +944,42 @@ impl PlayerCore {
             }
             Err(e) => {
                 self.options = Some(options);
-                self.fail(id, &e.to_string());
+                self.fail(id, &e.to_string(), None);
             }
         }
         cx.notify();
     }
 
-    fn fail(&mut self, id: OpenId, why: &str) {
+    fn fail(&mut self, id: OpenId, why: &str, failure: Option<gpui_video::Failure>) {
         let title = self.options.as_ref().map_or("this", |o| o.title.as_str());
         let while_opening = self.state.opening;
         self.state.opening = false;
+        // A certificate that didn't check out offers "Open anyway" (`MpvPlayer.cpp:884-898`).
+        let (message, kind) = match failure {
+            Some(f) if f.kind == gpui_video::FailureKind::Certificate => (
+                UserMessage::new(
+                    format!(
+                        "Couldn't play {title}: the server's certificate didn't check out ({}).",
+                        f.message
+                    ),
+                    "Open it anyway only if you trust where it comes from.",
+                ),
+                FailureKind::Certificate,
+            ),
+            _ => (
+                UserMessage::just(format!("Couldn't play {title}: {why}")),
+                FailureKind::Open,
+            ),
+        };
         self.state.error = Some(PlayerFailure {
-            message: UserMessage::just(format!("Couldn't play {title}: {why}")),
-            kind: FailureKind::Open,
+            message,
+            kind,
             page: None,
             while_opening,
         });
         self.events.push(PlayerEvent::Failed {
             id,
-            kind: FailureKind::Open,
+            kind,
             while_opening,
         });
         self.show_error(id);
@@ -1013,6 +1039,25 @@ impl PlayerCore {
         self.dialogs.error.owner_hidden();
         self.dialogs.error_for = None;
         self.show_open_dialog(window, cx);
+    }
+
+    /// "Open anyway" after a certificate failure: the same stream again, this open unchecked.
+    pub(crate) fn open_anyway(&mut self, cx: &mut Context<Self>) {
+        let (Some(id), Some((url, _)), Some(options)) = (self.state.open, self.url.clone(), self.options.clone())
+        else {
+            return;
+        };
+        if self.state.error.as_ref().map(|e| e.kind) != Some(FailureKind::Certificate) {
+            return;
+        }
+        self.dialogs.error.owner_hidden();
+        self.dialogs.error_for = None;
+        self.state.error = None;
+        self.state.opening = true;
+        self.unchecked = Some(id);
+        self.video = None;
+        self.start_or_queue(id, gpui_video::Source::Url(url.as_str().to_owned()), options, cx);
+        self.send_later(cx);
     }
 
     /// "Open on the site": the failure's page, in the browser (only a web page).
@@ -1592,7 +1637,7 @@ impl PlayerCore {
         };
         let before = self.state.clone();
         let read_tracks = self.tracks_read.is_none_or(|at| at.elapsed() >= TRACKS_EVERY);
-        let (state, position, duration, size, path, tracks, subtitle_error) = {
+        let (state, position, duration, size, path, tracks, subtitle_error, failure) = {
             let view = video.read(cx);
             let p = view.player();
             let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p)));
@@ -1604,6 +1649,7 @@ impl PlayerCore {
                 p.decode_path(),
                 tracks,
                 p.selected_subtitle_track().zip(p.subtitle_error()),
+                p.failure().cloned(),
             )
         };
         self.tell_subtitle_error(subtitle_error, cx);
@@ -1614,7 +1660,7 @@ impl PlayerCore {
             State::Opening => {}
             State::Failed(why) => {
                 if self.state.error.is_none() {
-                    self.fail(id, why);
+                    self.fail(id, why, failure.clone());
                 }
             }
             State::Paused | State::Playing | State::Buffering | State::Ended => {
@@ -1724,6 +1770,7 @@ impl PlayerCore {
                 error.map_or_else(String::new, |e| e.message.what.clone()),
                 error.and_then(|e| e.message.next.clone()),
                 error.is_some_and(|e| e.page.is_some()),
+                error.is_some_and(|e| e.kind == FailureKind::Certificate),
                 window,
                 cx,
             ))

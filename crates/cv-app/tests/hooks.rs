@@ -1422,3 +1422,153 @@ fn press_until_fullscreen(client: &mut Client, key: &str, fullscreen: bool) -> V
         assert!(Instant::now() < deadline, "{key} never made full screen {fullscreen}");
     }
 }
+
+/// A local HTTPS server for the test media with a self-signed certificate (made by `openssl`), or `None` without
+/// openssl. Runs until the test process ends.
+fn https_media_server(dir: &Path) -> Option<u16> {
+    use rustls::pki_types::pem::PemObject as _;
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let made = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+        ])
+        // An extension makes it X.509 version 3 (LibreSSL writes version 1 otherwise, which rustls refuses).
+        .args(["-addext", "subjectAltName=IP:127.0.0.1", "-keyout"])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    if !made.success() {
+        return None;
+    }
+    let certs = rustls::pki_types::CertificateDer::pem_file_iter(&cert)
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(&key).ok()?;
+    #[allow(deprecated, reason = "a local test server")]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = std::sync::Arc::new(
+        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .ok()?,
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    std::thread::spawn(move || {
+        for socket in listener.incoming().flatten() {
+            let config = std::sync::Arc::clone(&config);
+            std::thread::spawn(move || {
+                let Ok(connection) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                serve_on(rustls::StreamOwned::new(connection, socket));
+            });
+        }
+    });
+    Some(port)
+}
+
+/// Answers requests on one link (over TLS): the test media by name, with `Range`.
+fn serve_on(mut link: impl std::io::Read + std::io::Write) {
+    loop {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            // A handshake the player refused (the certificate) ends here.
+            if link.read(&mut byte).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let name = head
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .trim_start_matches('/')
+            .to_owned();
+        let from = head
+            .lines()
+            .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_owned))
+            .and_then(|r| r.split('-').next().and_then(|n| n.trim().parse::<usize>().ok()));
+        let body = (!name.contains('/') && !name.contains(".."))
+            .then(|| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media").join(&name)).ok())
+            .flatten();
+        let written = match body {
+            None => link.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            Some(body) => {
+                let start = from.unwrap_or(0).min(body.len());
+                let head = format!(
+                    "HTTP/1.1 {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                    if from.is_some() {
+                        "206 Partial Content"
+                    } else {
+                        "200 OK"
+                    },
+                    body.len().saturating_sub(1),
+                    body.len(),
+                    body.len() - start
+                );
+                link.write_all(head.as_bytes())
+                    .and_then(|()| link.write_all(&body[start..]))
+            }
+        };
+        if written.and_then(|()| link.flush()).is_err() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_certificate_that_doesnt_check_out_says_so_and_opens_anyway_when_asked() {
+    if !has_display() {
+        return;
+    }
+    let certs = tempfile::tempdir().unwrap();
+    let Some(port) = https_media_server(certs.path()) else {
+        eprintln!("SKIPPED: no openssl for the test certificate");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    let url = format!("https://127.0.0.1:{port}/testsrc-4s.ts");
+    client.ok("player.open", &[&url]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(30), |p| p["dialog"] == "error");
+    let error = p["error"].as_str().unwrap_or_default();
+    assert!(error.contains("certificate didn't check out"), "{p}");
+    assert!(p["error_next"].as_str().is_some_and(|n| n.contains("trust")), "{p}");
+    assert!(on_screen(&mut client, "error-anyway"), "Open anyway is offered");
+    client.ok("click", &["error-anyway"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(30), |p| {
+        p["opening"] == false && p["error"].is_null() && p["dialog"].is_null() && p["video_size"].is_string()
+    });
+    assert_eq!(p["video_size"], "320x180");
+    // The next open of it is checked again: never remembered.
+    client.ok("player.open", &[&url]).unwrap();
+    player_until(&mut client, Duration::from_secs(30), |p| p["dialog"] == "error");
+    // A failure that isn't a certificate one offers no Open anyway.
+    let server = MediaServer::start();
+    client.ok("player.open", &[&server.url("missing.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(30), |p| {
+        p["dialog"] == "error" && !p["error"].as_str().unwrap_or_default().contains("certificate")
+    });
+    assert!(!on_screen(&mut client, "error-anyway"));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

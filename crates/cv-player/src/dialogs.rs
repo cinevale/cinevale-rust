@@ -185,6 +185,7 @@ pub fn error_dialog(
     what: String,
     next: Option<String>,
     site: bool,
+    anyway: bool,
     window: &Window,
     cx: &mut Context<PlayerCore>,
 ) -> AnyElement {
@@ -194,6 +195,12 @@ pub fn error_dialog(
         buttons = buttons.child(
             button("error-site", "Open on the site", None, ButtonKind::Secondary, cx)
                 .on_click(cx.listener(|core, _, _, cx| core.open_error_site(cx))),
+        );
+    }
+    if anyway {
+        buttons = buttons.child(
+            button("error-anyway", "Open anyway", None, ButtonKind::Secondary, cx)
+                .on_click(cx.listener(|core, _, _, cx| core.open_anyway(cx))),
         );
     }
     buttons = buttons
