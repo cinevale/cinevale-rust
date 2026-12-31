@@ -70,6 +70,10 @@ blake2 = { version = "0.10", default-features = false }
 # Wiping secrets from memory when they're dropped (a plain write may be optimised away; doing it by hand needs
 # unsafe). Already in the tree through GPUI; MIT/Apache-2.0, pure Rust.
 zeroize = { version = "1", default-features = false }
+# Room key pairs (watch-party): Ed25519 keys from a derived seed, later signing and `verify_strict` for the ledger. The
+# C++ app's libsodium signatures; std has none. New to the tree (with curve25519-dalek, ed25519, sha2, signature);
+# dalek-cryptography/RustCrypto, BSD-3-Clause/MIT/Apache-2.0, pure Rust. `zeroize` wipes signing keys on drop.
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 
 # Tests only.
 tempfile = "3"
