@@ -1093,14 +1093,17 @@ impl PlayerCore {
     /// "Open video": asks for a file, reads its size off the UI thread, then opens it paused (`PlayerView.qml:185`).
     /// The answer is dropped if the dialog was dismissed or something else opened meanwhile.
     pub(crate) fn ask_video_file(&mut self, cx: &mut Context<Self>) {
-        // shortcut: GPUI's file dialog has no type filter (the C++ app offered Videos and All files); a file that
-        // isn't a video says so when it fails to open.
         let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             starting_directory: None,
             prompt: Some("Open".into()),
+            // The C++ app's kinds (`PlayerView.qml:181-186`).
+            filters: vec![
+                gpui::PathFilter::new("Videos", &["mkv", "mp4", "m4v", "mov", "avi", "webm", "ts"]),
+                gpui::PathFilter::new("All files", &[]),
+            ],
         });
         self.dialogs.file_prompt = Some(cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = answer.await else { return };
@@ -1346,6 +1349,10 @@ impl PlayerCore {
                     core.list.is_some() || core.seek_drag.is_some() || core.volume_drag,
                 ) {
                     core.controls = false;
+                    // The pointer goes with them, over the full player (`PlayerView.qml:175-179`); a move brings both.
+                    if core.state.mode == PlayerMode::Full {
+                        cx.hide_cursor_until_mouse_moves();
+                    }
                     cx.notify();
                 }
             });
@@ -1421,6 +1428,10 @@ impl PlayerCore {
             multiple: false,
             starting_directory: None,
             prompt: Some("Load subtitles".into()),
+            filters: vec![
+                gpui::PathFilter::new("Subtitles", &["srt", "ass", "ssa", "vtt", "sup", "sub"]),
+                gpui::PathFilter::new("All files", &[]),
+            ],
         });
         self.subtitle_prompt = Some(cx.spawn(async move |this, cx| {
             let path = match answer.await {

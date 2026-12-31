@@ -318,7 +318,9 @@ impl Feature for PlayerFeature {
     #[cfg(feature = "test-hooks")]
     fn hook_state(&self, cx: &App) -> Option<cv_app_api::serde_json::Value> {
         let handle = self.handle.borrow().clone()?;
-        Some(hooks::state(&PlayerApi::state(&*handle, cx), &handle.ui(cx)))
+        let mut state = hooks::state(&PlayerApi::state(&*handle, cx), &handle.ui(cx));
+        state["pointer_visible"] = cx.is_cursor_visible().into();
+        Some(state)
     }
 
     #[cfg(feature = "test-hooks")]

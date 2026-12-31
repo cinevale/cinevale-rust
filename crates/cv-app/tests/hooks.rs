@@ -705,8 +705,9 @@ fn the_controls_hide_while_playing_and_come_back_on_a_move() {
     // The pointer to the middle of the picture, off the bar (the controls stay while it's on the bar; on a desktop
     // the real pointer may be resting there).
     client.ok("hover", &["player"]).unwrap();
-    // Playing, untouched: gone after 2.5 s.
-    player_until(&mut client, Duration::from_secs(10), |p| p["controls"] == false);
+    // Playing, untouched: gone after 2.5 s, and the pointer with them (`PlayerView.qml:175-179`).
+    let p = player_until(&mut client, Duration::from_secs(10), |p| p["controls"] == false);
+    assert_eq!(p["pointer_visible"], false, "the pointer hides with the controls: {p}");
     client.ok("hover", &["player"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["controls"] == true);
     let _ = client.call("quit", &[]);
