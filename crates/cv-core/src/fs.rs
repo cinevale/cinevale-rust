@@ -113,13 +113,7 @@ pub fn copy_stoppable(from: &Path, to: &Path, stop: &StopFlag, mut progress: imp
             progress(copied);
         }
         out.sync_all().map_err(io_at(&part))?;
-        // A hard link fails if `to` exists, so a file that appeared meanwhile is never replaced; then the part goes.
-        match std::fs::hard_link(&part, to) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(FsError::Exists(to.to_path_buf())),
-            Err(e) => return Err(io_at(to)(e)),
-        }
-        std::fs::remove_file(&part).map_err(io_at(&part))?;
+        move_into_place(&part, to)?;
         if let Some(dir) = to.parent() {
             sync_dir(dir).map_err(io_at(dir))?;
         }
@@ -130,6 +124,65 @@ pub fn copy_stoppable(from: &Path, to: &Path, stop: &StopFlag, mut progress: imp
         let _ = std::fs::remove_file(&part);
     }
     result
+}
+
+/// Moves a finished part file to `to`, never replacing a file at `to` (one may have appeared during the copy). Tries,
+/// in order: a rename that refuses to overwrite (Linux `renameat2(RENAME_NOREPLACE)`, macOS `renameatx_np(RENAME_EXCL)`);
+/// where the filesystem can't do that, a hard link and then removing the part file; and where it can't do that either
+/// (FAT and exFAT drives, some network shares), a check that `to` is free followed by a plain rename.
+fn move_into_place(part: &Path, to: &Path) -> Result<(), FsError> {
+    let exists = || FsError::Exists(to.to_path_buf());
+    match rename_no_replace(part, to) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists()),
+        Err(e) if !unsupported(&e) => return Err(io_at(to)(e)),
+        Err(_) => {}
+    }
+    match std::fs::hard_link(part, to) {
+        Ok(()) => return std::fs::remove_file(part).map_err(io_at(part)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists()),
+        Err(e) if !unsupported(&e) => return Err(io_at(to)(e)),
+        Err(_) => {}
+    }
+    // shortcut: on a filesystem with neither a no-replace rename nor hard links, a file another program creates at
+    // `to` between this check and the rename is replaced. Only a write to the same name at the same instant can lose.
+    if to.symlink_metadata().is_ok() {
+        return Err(exists());
+    }
+    std::fs::rename(part, to).map_err(io_at(to))
+}
+
+/// Whether an error means "this filesystem or system can't do that" (so the next way is tried), rather than a real
+/// failure. FAT refuses hard links with `EPERM`; filesystems without the no-replace rename answer `EINVAL`,
+/// `ENOTSUP` or `EOPNOTSUPP`; old kernels `ENOSYS`.
+fn unsupported(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        let errno = Errno::from_io_error(e);
+        [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::PERM]
+            .into_iter()
+            .any(|x| errno == Some(x))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+// Other systems: no no-replace rename; the hard link comes next.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// Makes `name` (from a release, TMDB, a peer...) safe as one file or folder name: `": "` becomes `" - "` and `':'`
@@ -300,6 +353,54 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&part).unwrap(), b"someone's part file");
         assert!(!to2.exists());
+    }
+
+    #[test]
+    fn errors_that_mean_not_supported_lead_to_the_next_way() {
+        assert!(unsupported(&io::Error::from(io::ErrorKind::Unsupported)));
+        assert!(!unsupported(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!unsupported(&io::Error::from(io::ErrorKind::AlreadyExists)));
+        #[cfg(unix)]
+        {
+            use rustix::io::Errno;
+            for yes in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::PERM] {
+                assert!(unsupported(&io::Error::from(yes)), "{yes:?}");
+            }
+            for no in [Errno::ACCESS, Errno::NOSPC, Errno::IO, Errno::EXIST] {
+                assert!(!unsupported(&io::Error::from(no)), "{no:?}");
+            }
+        }
+    }
+
+    /// A copy onto a real FAT or exFAT folder (no hard links): run with `CV_TEST_FAT_DIR=<a folder on such a drive>
+    /// cargo test -p cv-core -- --ignored copy_onto_a_fat_drive`.
+    #[test]
+    #[ignore = "needs a FAT or exFAT folder in CV_TEST_FAT_DIR"]
+    fn copy_onto_a_fat_drive() {
+        let fat = PathBuf::from(std::env::var_os("CV_TEST_FAT_DIR").expect("CV_TEST_FAT_DIR"));
+        let src_dir = tempfile::tempdir().unwrap();
+        let from = src_dir.path().join("from.bin");
+        let data = vec![7u8; COPY_CHUNK + 3];
+        std::fs::write(&from, &data).unwrap();
+        let dir = tempfile::tempdir_in(&fat).unwrap();
+        // The drive really has no hard links, or this test proves nothing.
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        assert!(
+            std::fs::hard_link(dir.path().join("a"), dir.path().join("b")).is_err(),
+            "this drive has hard links"
+        );
+        let to = dir.path().join("movie.mkv");
+        assert_eq!(
+            copy_stoppable(&from, &to, &StopFlag::new(), |_| ()).unwrap(),
+            data.len() as u64
+        );
+        assert_eq!(std::fs::read(&to).unwrap(), data);
+        assert!(!part_path(&to).unwrap().exists());
+        // And it still never overwrites.
+        assert!(matches!(
+            copy_stoppable(&from, &to, &StopFlag::new(), |_| ()),
+            Err(FsError::Exists(_))
+        ));
     }
 
     #[test]

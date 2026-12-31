@@ -16,8 +16,8 @@ getrandom.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The current user id, to refuse a home folder someone else owns, without `unsafe` here. Already in the tree through
-# GPUI; only its `process` feature is added.
-rustix = { workspace = true, features = ["process"] }
+# GPUI; its `process` feature (the user id) and `fs` feature (a rename that never overwrites) are added.
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
