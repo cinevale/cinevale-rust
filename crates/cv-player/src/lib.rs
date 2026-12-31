@@ -10,6 +10,7 @@
 mod bar;
 mod core;
 mod dialogs;
+pub mod extras;
 mod lists;
 pub mod menus;
 mod panel;
@@ -116,7 +117,11 @@ impl PlayerHandle {
     #[must_use]
     pub fn menu_view(&self, cx: &App) -> menus::MenuView {
         let core = self.core.read(cx);
-        menus::MenuView::of(&core.state(), core.playlist(), core.view())
+        menus::MenuView::of(&core.state(), core.playlist(), core.view()).with_extras(
+            core.chapters(),
+            core.state().position,
+            core.ab(),
+        )
     }
 
     /// File ▸ Open Folder….
@@ -142,6 +147,11 @@ impl PlayerHandle {
     /// Changes the playlist's modes or items.
     pub fn edit_playlist(&self, edit: impl FnOnce(&mut playlist::Playlist), cx: &mut App) {
         self.core.update(cx, |core, cx| core.edit_playlist(edit, cx));
+    }
+
+    /// Runs `f` on the core (the menus' actions that need no more).
+    pub(crate) fn with_core(&self, cx: &mut App, f: impl FnOnce(&mut PlayerCore, &mut gpui::Context<PlayerCore>)) {
+        self.core.update(cx, f);
     }
 
     /// Changes the View menu's switches.
@@ -417,6 +427,9 @@ impl Feature for PlayerFeature {
             "repeat": format!("{:?}", playlist.repeat()).to_lowercase(),
             "shown": core.view().playlist,
         });
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        state["chapters"] = core.chapters().iter().map(|c| ms(c.start)).collect::<Vec<_>>().into();
+        state["ab"] = cv_app_api::serde_json::json!([core.ab().a().map(ms), core.ab().b().map(ms)]);
         Some(state)
     }
 

@@ -34,7 +34,12 @@ pub struct Dialogs {
     pub file_prompt: Option<Task<()>>,
     /// The features' link handlers (web videos), asked before a link plays as a stream.
     pub links: Vec<Rc<dyn LinkHandler>>,
+    /// Jump to Time, its field, and whether the field takes the keyboard at the next draw.
+    pub jump: DialogState,
+    pub jump_field: Entity<TextField>,
+    pub focus_jump: bool,
     _link_events: Subscription,
+    _jump_events: Subscription,
 }
 
 impl Dialogs {
@@ -47,6 +52,13 @@ impl Dialogs {
             }
             cx.notify();
         });
+        let jump_field = cx.new(|cx| TextField::new("1:02:03", cx));
+        let jump_events = cx.subscribe(&jump_field, |core, _, event: &TextFieldEvent, cx| {
+            if let TextFieldEvent::Submitted(_) = event {
+                core.submit_jump(cx);
+            }
+            cx.notify();
+        });
         Self {
             open: DialogState::default(),
             offered: false,
@@ -56,7 +68,11 @@ impl Dialogs {
             error_for: None,
             file_prompt: None,
             links: Vec::new(),
+            jump: DialogState::default(),
+            jump_field,
+            focus_jump: false,
             _link_events: link_events,
+            _jump_events: jump_events,
         }
     }
 
@@ -65,6 +81,8 @@ impl Dialogs {
     pub fn showing(&self) -> Option<&'static str> {
         if self.error.is_open() {
             Some("error")
+        } else if self.jump.is_open() {
+            Some("jump")
         } else if self.open.is_open() {
             Some("open")
         } else {
@@ -178,6 +196,35 @@ pub fn open_dialog(
         card,
         cx,
     )
+}
+
+/// Jump to Time: a time field and Go (VLC's ⌘J).
+pub fn jump_dialog(dialogs: &Dialogs, window: &Window, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let mut card = div()
+        .id("jump-to-time")
+        .child(
+            div()
+                .text_size(t.font_title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_primary)
+                .child("Jump to time"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(dialogs.jump_field.clone()))
+                .child(
+                    button("jump-to-time-go", "Go", None, ButtonKind::Primary, cx)
+                        .on_click(cx.listener(|core, _, _, cx| core.submit_jump(cx))),
+                ),
+        );
+    if let Some(error) = dialogs.jump.error() {
+        card = card.child(div().text_size(t.font_body).text_color(t.danger).child(error.clone()));
+    }
+    frame("jump-to-time-scrim", 360.0, window, PlayerCore::dismiss_jump, card, cx)
 }
 
 /// The error dialog for `what` (and `next`, what to do); `site`: the page "Open on the site" opens.

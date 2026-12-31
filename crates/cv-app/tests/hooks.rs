@@ -1728,3 +1728,54 @@ fn a_folder_plays_as_a_playlist_and_moves_on_by_itself() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+#[test]
+fn chapters_jump_to_time_a_b_loop_and_next_frame_from_the_playback_menu() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("chapters-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["chapters"] == serde_json::json!([0, 2000])
+    });
+    client.ok("player.pause", &[]).unwrap();
+    // Chapters: Next goes to the second's start; Chapter ▸ First back to 0.
+    client.ok("menu", &["Playback/Next Chapter"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
+    client.ok("menu", &["Playback/Chapter/First"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 0);
+    // Jump to Time: the dialog, a time it can't read, then one it can.
+    client.ok("menu", &["Playback/Jump to Time…"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "jump");
+    client.ok("type", &["soon"]).unwrap();
+    client.ok("key", &["enter"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog_error"].is_string());
+    client.ok("key", &["cmd-a"]).unwrap();
+    client.ok("type", &["0:03"]).unwrap();
+    client.ok("key", &["enter"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["dialog"].is_null() && ms(p, "position_ms") == 3000
+    });
+    // Next Frame (E): paused, one frame on (25 fps: 40 ms).
+    client.ok("key", &["e"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") > 3000);
+    assert!(ms(&p, "position_ms") <= 3080 && p["paused"] == true, "{p}");
+    // A→B: A at 1 s, B at 2 s; playing past B goes back to A.
+    client.ok("player.seek", &["1"]).unwrap();
+    client.ok("menu", &["Playback/A→B Loop: Set A"]).unwrap();
+    client.ok("player.seek", &["2"]).unwrap();
+    client.ok("menu", &["Playback/A→B Loop: Set B"]).unwrap();
+    assert_eq!(player(&mut client)["ab"], serde_json::json!([1000, 2000]));
+    client.ok("player.seek", &["1.5"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    // Reaching B, it goes back: under 1.9 s again after having been past 1.5 s.
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") >= 1700);
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") < 1500);
+    client.ok("menu", &["Playback/A→B Loop: Clear"]).unwrap();
+    assert_eq!(player(&mut client)["ab"], serde_json::json!([null, null]));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

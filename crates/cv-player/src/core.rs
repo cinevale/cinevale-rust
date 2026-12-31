@@ -31,6 +31,7 @@ use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, mini_fram
 
 use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
+use crate::extras::AbLoop;
 use crate::lists::{self, BUTTONS, List, Pick};
 use crate::menus::MenuView;
 use crate::playlist::{AtEnd, Entry, Playlist, Repeat};
@@ -41,7 +42,7 @@ use gpui::{
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement as _,
     Styled, Task, Window, actions, anchored, canvas, deferred, div, linear_color_stop, linear_gradient, px,
 };
-use gpui_video::{DecodePath, Decoding, State, VideoView};
+use gpui_video::{Chapter, DecodePath, Decoding, State, VideoView};
 
 actions!(
     player,
@@ -62,6 +63,8 @@ actions!(
         ToggleFullscreen,
         /// Starts or stops recording.
         ToggleRecord,
+        /// Shows the next frame, paused (VLC's E).
+        StepFrame,
         /// Esc: closes the player's dialog or the list open over the bar, or lets Esc go on to the window.
         CloseList
     ]
@@ -81,6 +84,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("m", ToggleMute, context),
         KeyBinding::new("f", ToggleFullscreen, context),
         KeyBinding::new("r", ToggleRecord, context),
+        KeyBinding::new("e", StepFrame, context),
         KeyBinding::new("escape", CloseList, Some("Player")),
     ]);
 }
@@ -267,6 +271,9 @@ pub struct PlayerCore {
     after_end: Option<Task<()>>,
     /// The View menu's switches.
     view: ViewFlags,
+    /// The open's chapters (read with its tracks) and its A→B loop.
+    chapters: Vec<Chapter>,
+    ab: AbLoop,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
     live: Option<LiveClock>,
     /// The live clock's zero.
@@ -384,6 +391,8 @@ impl PlayerCore {
             entry_stat: None,
             after_end: None,
             view: ViewFlags::default(),
+            chapters: Vec::new(),
+            ab: AbLoop::default(),
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -619,7 +628,11 @@ impl PlayerCore {
 
     /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
     fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
-        let menus = MenuView::of(&self.state, &self.playlist, self.view);
+        let menus = MenuView::of(&self.state, &self.playlist, self.view).with_extras(
+            &self.chapters,
+            self.state.position,
+            self.ab,
+        );
         if self.menu_view.as_ref() != Some(&menus) {
             self.menu_view = Some(menus);
             cv_app_api::refresh_menus(cx);
@@ -879,6 +892,8 @@ impl PlayerCore {
         self.options = None;
         self.url = None;
         self.ended = false;
+        self.chapters.clear();
+        self.ab = AbLoop::default();
         if let Some(id) = self.state.open.take() {
             self.events.push(PlayerEvent::Closed { id });
         }
@@ -1320,6 +1335,123 @@ impl PlayerCore {
     /// The View menu's switches.
     pub(crate) fn view(&self) -> ViewFlags {
         self.view
+    }
+
+    /// Keeps the tracks and chapters just read, and loops A→B once playback reaches B.
+    fn take_tracks(
+        &mut self,
+        tracks: Option<(Vec<Track>, Vec<Track>, Vec<Chapter>)>,
+        at: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((audio, subtitles, chapters)) = tracks {
+            self.state.audio_tracks = audio;
+            self.state.subtitle_tracks = subtitles;
+            self.chapters = chapters;
+        }
+        if let Some(a) = self.ab.loop_back(at).filter(|_| !self.state.paused) {
+            self.with_player(cx, |p| p.seek(a));
+            self.state.position = a;
+        }
+    }
+
+    /// The open's chapters.
+    pub(crate) fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+
+    /// The A→B loop.
+    pub(crate) fn ab(&self) -> AbLoop {
+        self.ab
+    }
+
+    fn chapter_starts(&self) -> Vec<Duration> {
+        self.chapters.iter().map(|c| c.start).collect()
+    }
+
+    /// Playback ▸ Next Frame (E): paused, one frame on.
+    pub(crate) fn step_frame(&mut self, cx: &mut Context<Self>) {
+        if self.state.open.is_some() && self.live.is_none() {
+            self.with_player(cx, gpui_video::Player::step_frame);
+            self.wake(cx);
+        }
+    }
+
+    /// Playback ▸ A→B Loop: sets A, then B, then clears.
+    pub(crate) fn press_ab(&mut self, cx: &mut Context<Self>) {
+        if self.state.open.is_some() && self.live.is_none() {
+            self.ab.press(self.state.position);
+            self.refresh_menus_if_changed(cx);
+            cx.notify();
+        }
+    }
+
+    /// Playback ▸ Chapter ▸ one, by its place in the list.
+    pub(crate) fn go_to_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(start) = self.chapters.get(index).map(|c| c.start) {
+            self.seek(start, SeekMode::Exact, cx);
+        }
+    }
+
+    /// Playback ▸ Next Chapter.
+    pub(crate) fn next_chapter(&mut self, cx: &mut Context<Self>) {
+        if let Some(start) = crate::extras::next_chapter(&self.chapter_starts(), self.state.position) {
+            self.seek(start, SeekMode::Exact, cx);
+        }
+    }
+
+    /// Playback ▸ Previous Chapter.
+    pub(crate) fn previous_chapter(&mut self, cx: &mut Context<Self>) {
+        if let Some(start) = crate::extras::previous_chapter(&self.chapter_starts(), self.state.position) {
+            self.seek(start, SeekMode::Exact, cx);
+        }
+    }
+
+    /// Playback ▸ Jump to Time… (⌘J): its dialog, the field holding where playback is.
+    pub(crate) fn ask_jump(&mut self, cx: &mut Context<Self>) {
+        if self.state.open.is_none() || self.live.is_some() || self.state.duration.is_none() {
+            return;
+        }
+        let now = cv_player_rules::format_time(self.state.position.as_secs_f64());
+        self.dialogs.jump_field.update(cx, |field, cx| field.set_text(&now, cx));
+        self.dialogs.jump.open();
+        self.dialogs.focus_jump = true;
+        cx.notify();
+    }
+
+    /// Jump to Time's Go (or Enter): a time within the video goes there; anything else says what to write.
+    pub(crate) fn submit_jump(&mut self, cx: &mut Context<Self>) {
+        let text = self.dialogs.jump_field.read(cx).text().to_owned();
+        let duration = self.state.duration.unwrap_or_default();
+        match crate::extras::parse_time(&text) {
+            Some(to) if to <= duration => {
+                self.dialogs.jump.owner_hidden();
+                self.seek(to, SeekMode::Exact, cx);
+                self.wants_focus = true;
+            }
+            Some(_) => {
+                let _ = self.dialogs.jump.start_action();
+                self.dialogs.jump.action_failed(format!(
+                    "That's past the end. The video is {} long.",
+                    cv_player_rules::format_time(duration.as_secs_f64())
+                ));
+            }
+            None => {
+                let _ = self.dialogs.jump.start_action();
+                self.dialogs
+                    .jump
+                    .action_failed("Write a time like 1:02:03, 2:03 or 75 (seconds).");
+            }
+        }
+        cx.notify();
+    }
+
+    /// The user closed Jump to Time.
+    pub(crate) fn dismiss_jump(&mut self, cx: &mut Context<Self>) {
+        if self.dialogs.jump.dismiss_by_user().is_some() {
+            self.wants_focus = true;
+            cx.notify();
+        }
     }
 
     /// File ▸ Open Folder…: its videos (listed and sorted off the UI thread) replace the playlist and the first plays.
@@ -1963,7 +2095,7 @@ impl PlayerCore {
         let (state, position, duration, size, path, tracks, subtitle_error, failure) = {
             let view = video.read(cx);
             let p = view.player();
-            let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p)));
+            let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p), p.chapters()));
             (
                 p.state(),
                 p.position(),
@@ -2039,10 +2171,7 @@ impl PlayerCore {
             DecodePath::Hardware { backend } => format!("hardware: {backend}"),
             DecodePath::Software => "software".to_owned(),
         });
-        if let Some((audio, subtitles)) = tracks {
-            self.state.audio_tracks = audio;
-            self.state.subtitle_tracks = subtitles;
-        }
+        self.take_tracks(tracks, position, cx);
         if state == State::Ended && !self.ended {
             self.on_ended(id, cx);
         }
@@ -2096,6 +2225,12 @@ impl PlayerCore {
                 window,
                 cx,
             ))
+        } else if self.dialogs.jump.is_open() {
+            if std::mem::take(&mut self.dialogs.focus_jump) {
+                let field = self.dialogs.jump_field.read(cx).focus_handle(cx);
+                window.focus(&field, cx);
+            }
+            Some(dialogs::jump_dialog(&self.dialogs, window, cx))
         } else if self.dialogs.open.is_open() {
             Some(dialogs::open_dialog(
                 &self.dialogs,
@@ -2194,6 +2329,8 @@ impl PlayerCore {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialogs.error.is_open() {
             self.dismiss_error(cx);
+        } else if self.dialogs.jump.is_open() {
+            self.dismiss_jump(cx);
         } else if self.dialogs.open.is_open() {
             self.dismiss_open_dialog(cx);
         } else if self.list.is_some() {
@@ -2277,6 +2414,7 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleRecord, w, cx| core.run(Control::Record, w, cx)))
+            .on_action(cx.listener(|core, _: &StepFrame, _, cx| core.step_frame(cx)))
             .on_action(cx.listener(|core, _: &CloseList, window, cx| core.escape(window, cx)))
             .on_mouse_move(cx.listener(|core, e: &MouseMoveEvent, _, cx| core.pointer_moved(e, cx)))
             .on_mouse_down(

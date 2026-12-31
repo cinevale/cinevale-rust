@@ -6,6 +6,7 @@
 //! build isn't listed).
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use cv_app_api::player::{PlayerApi as _, PlayerState, Shape};
 use cv_player_rules::limits::SPEEDS;
@@ -13,7 +14,9 @@ use cv_player_rules::shape::{ASPECTS, CROPS};
 use gpui::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
 use crate::PlayerHandle;
+use crate::core::PlayerCore;
 use crate::core::ViewFlags;
+use crate::extras::AbLoop;
 use crate::lists::speed_text;
 use crate::playlist::{Playlist, Repeat};
 
@@ -69,7 +72,17 @@ actions!(
         /// View ▸ Show Shuffle & Repeat Buttons.
         ShowShuffleRepeat,
         /// View ▸ Show Playlist, Window ▸ Playlist….
-        ShowPlaylist
+        ShowPlaylist,
+        /// Playback ▸ Next Frame.
+        NextFrame,
+        /// Playback ▸ Jump to Time….
+        JumpToTime,
+        /// Playback ▸ A→B Loop.
+        AbLoopPress,
+        /// Playback ▸ Next Chapter.
+        NextChapter,
+        /// Playback ▸ Previous Chapter.
+        PreviousChapter
     ]
 );
 
@@ -79,6 +92,14 @@ actions!(
 pub struct SetSpeed {
     /// The speed.
     pub speed: f64,
+}
+
+/// Playback ▸ Chapter ▸ one, by its place in the list.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct GoToChapter {
+    /// Its place in the chapter list.
+    pub index: usize,
 }
 
 /// Audio ▸ Audio Track ▸ one.
@@ -132,6 +153,9 @@ pub struct MenuView {
     repeat: Repeat,
     quit_after: bool,
     view: ViewFlags,
+    chapters: Vec<String>,
+    chapter: Option<usize>,
+    ab: (bool, bool),
 }
 
 impl MenuView {
@@ -159,7 +183,28 @@ impl MenuView {
             repeat: playlist.repeat(),
             quit_after: playlist.quit_after(),
             view,
+            chapters: Vec::new(),
+            chapter: None,
+            ab: (false, false),
         }
+    }
+
+    /// With the open's chapters (the one playing at `position` checked) and its A→B loop.
+    #[must_use]
+    pub fn with_extras(mut self, chapters: &[gpui_video::Chapter], position: Duration, ab: AbLoop) -> Self {
+        self.chapters = (1..)
+            .zip(chapters)
+            .map(|(n, c)| {
+                c.title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Chapter {n}"))
+            })
+            .collect();
+        let starts: Vec<Duration> = chapters.iter().map(|c| c.start).collect();
+        self.chapter = crate::extras::chapter_at(&starts, position);
+        self.ab = (ab.a().is_some(), ab.b().is_some());
+        self
     }
 }
 
@@ -190,6 +235,27 @@ fn shape_menu(
         item = item.checked(same_shape(shape, current)).disabled(!open);
         item
     })))
+}
+
+/// What A→B Loop's next press does.
+fn ab_label((a, b): (bool, bool)) -> &'static str {
+    match (a, b) {
+        (false, _) => "A→B Loop: Set A",
+        (true, false) => "A→B Loop: Set B",
+        (true, true) => "A→B Loop: Clear",
+    }
+}
+
+/// Playback ▸ Chapter ▸ the chapters, the one playing checked (greyed when there are none).
+fn chapter_menu(view: &MenuView) -> MenuItem {
+    if view.chapters.is_empty() {
+        return MenuItem::action("Chapter", NextChapter).disabled(true);
+    }
+    MenuItem::submenu(
+        Menu::new("Chapter").items(view.chapters.iter().enumerate().map(|(index, title)| {
+            MenuItem::action(title.clone(), GoToChapter { index }).checked(view.chapter == Some(index))
+        })),
+    )
 }
 
 /// The player's menus for the menu bar.
@@ -251,6 +317,15 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Jump Forward", JumpForward).disabled(!open),
             MenuItem::action("Jump Back", JumpBack).disabled(!open),
+            MenuItem::action("Jump to Time…", JumpToTime).disabled(!open || view.live),
+            MenuItem::action("Next Frame", NextFrame).disabled(!open || view.live),
+            MenuItem::action(ab_label(view.ab), AbLoopPress)
+                .checked(view.ab.0)
+                .disabled(!open || view.live),
+            MenuItem::separator(),
+            chapter_menu(view),
+            MenuItem::action("Previous Chapter", PreviousChapter).disabled(view.chapters.is_empty()),
+            MenuItem::action("Next Chapter", NextChapter).disabled(view.chapters.is_empty()),
             MenuItem::separator(),
             MenuItem::action("Previous", Previous).disabled(view.queued == 0),
             MenuItem::action("Next", Next).disabled(view.queued == 0),
@@ -306,6 +381,7 @@ fn bind_keys(cx: &mut App) {
                 KeyBinding::new(concat!($m, "--"), Slower, None),
                 KeyBinding::new(concat!($m, "-="), NormalSpeed, None),
                 KeyBinding::new(concat!($m, "-+"), Faster, None),
+                KeyBinding::new(concat!($m, "-j"), JumpToTime, None),
                 KeyBinding::new(concat!("shift-", $m, "-o"), OpenFolder, None),
                 KeyBinding::new(concat!($m, "-left"), Previous, None),
                 KeyBinding::new(concat!($m, "-right"), Next, None),
@@ -425,6 +501,16 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(ShowShuffleRepeat, |h, a, cx| h
         .edit_view(|v| v.shuffle_repeat = !v.shuffle_repeat, cx));
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
+    on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
+    on!(JumpToTime, |h, a, cx| h.with_core(cx, PlayerCore::ask_jump));
+    on!(AbLoopPress, |h, a, cx| h.with_core(cx, PlayerCore::press_ab));
+    on!(NextChapter, |h, a, cx| h.with_core(cx, PlayerCore::next_chapter));
+    on!(PreviousChapter, |h, a, cx| h
+        .with_core(cx, PlayerCore::previous_chapter));
+    on!(GoToChapter, |h, a, cx| {
+        let index = a.index;
+        h.with_core(cx, move |core, cx| core.go_to_chapter(index, cx));
+    });
 }
 
 #[cfg(test)]

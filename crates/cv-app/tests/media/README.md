@@ -28,6 +28,12 @@ Made here, for the end-to-end tests; no third-party material (CC0, like the test
     -metadata:s:a:1 language=fre -metadata:s:a:1 title="High tone" \
     -metadata:s:s:0 language=eng -metadata:s:s:0 title="Embedded" tracks-4s.mkv
   ```
+- `chapters-4s.mkv`: `testsrc-4s.mp4` with two chapters, "First" (0–2 s) and "Second" (2–4 s), for the Chapter menu:
+
+  ```sh
+  printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=First\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Second\n' > chapters.txt
+  ffmpeg -i testsrc-4s.mp4 -i chapters.txt -map 0 -map_metadata 1 -map_chapters 1 -c copy chapters-4s.mkv
+  ```
 - `a-line.srt`: one line, "A line from a file", for loading subtitles from a file.
 - `not-subtitles.srt`: text and a few binary bytes with a subtitle file's name, for the "couldn't read" path.
 
