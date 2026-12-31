@@ -9,6 +9,7 @@
 
 mod bar;
 mod core;
+mod lists;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -47,10 +48,20 @@ impl PlayerHandle {
         self.core.clone().into()
     }
 
-    /// The controls are showing, the window is full screen, remaining time is shown: for the test hooks.
+    /// The controls' state: for the test hooks.
     #[must_use]
-    pub fn ui(&self, cx: &App) -> (bool, bool, bool) {
+    pub fn ui(&self, cx: &App) -> crate::core::Ui {
         self.core.read(cx).ui()
+    }
+
+    /// Opens a list over the bar (or closes it), as its button does.
+    pub fn toggle_list(&self, list: Option<lists::List>, cx: &mut App) {
+        self.core.update(cx, |core, cx| core.toggle_list(list, cx));
+    }
+
+    /// Loads a subtitle file as "Load from file…" does once a file is chosen.
+    pub fn load_subtitle_file(&self, path: &Path, cx: &mut App) {
+        self.run(cx, |core, cx| core.load_subtitle_file(path, cx));
     }
 
     /// Full screen, or out of it, at the next draw.

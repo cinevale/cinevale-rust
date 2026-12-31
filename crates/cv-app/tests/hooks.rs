@@ -742,3 +742,105 @@ fn f_makes_the_player_full_screen_with_the_floating_panel() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+/// The toast showing, waiting up to `limit` for one that contains `part`.
+fn toast_until(client: &mut Client, part: &str, limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    loop {
+        let state = client.ok("state", &[]).unwrap();
+        if let Some(toast) = state["toast"].as_str()
+            && toast.contains(part)
+        {
+            return toast.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no toast with {part:?} in {limit:?}: {}",
+            state["toast"]
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_track_lists_choose_audio_and_subtitles_and_load_a_file() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    // The tracks arrive from gpui-video's probe after the open.
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false
+            && p["audio_tracks"].as_array().is_some_and(|a| a.len() == 2)
+            && p["subtitle_tracks"].as_array().is_some_and(|s| s.len() == 1)
+    });
+    let tracks = client.ok("player.tracks", &[]).unwrap();
+    assert_eq!(
+        tracks["audio"][0]["selected"], true,
+        "the first audio track plays: {tracks}"
+    );
+    assert!(
+        tracks["subtitles"][0]["selected"] == false,
+        "subtitles start off: {tracks}"
+    );
+
+    // Subtitles: the button opens the list, a row chooses, the list closes before it runs.
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("click", &["player-subtitles-button"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "subtitles");
+    assert!(p["controls"] == true, "a list keeps the controls up");
+    for row in ["player-subtitles-0", "player-subtitles-1", "player-subtitles-2"] {
+        assert!(on_screen(&mut client, row), "{row} is in the list");
+    }
+    client.ok("click", &["player-subtitles-1"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["subtitle"].is_string());
+    assert!(p["list"].is_null(), "choosing closes the list");
+    assert!(p["subtitle"].as_str().unwrap().contains("Embedded"), "{p}");
+
+    // Audio: the second track, through its list.
+    client.ok("click", &["player-audio-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "audio");
+    client.ok("click", &["player-audio-1"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        p["audio"].as_str().is_some_and(|a| a.contains("High tone"))
+    });
+    assert!(p["list"].is_null(), "{p}");
+
+    // Esc closes a list and nothing else: the player stays open.
+    client.ok("click", &["player-speed-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "speed");
+    client.ok("key", &["escape"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["list"].is_null());
+    assert!(p["open"].is_number(), "Esc only closed the list: {p}");
+
+    // Speed from its list.
+    client.ok("click", &["player-speed-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "speed");
+    client.ok("click", &["player-speed-5"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 1.5);
+
+    // Off turns subtitles off.
+    client.ok("player.list", &["subtitles"]).unwrap();
+    client.ok("click", &["player-subtitles-0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["subtitle"].is_null());
+
+    // A subtitle file: shown at once, as a new track.
+    client.ok("player.subfile", &[&media("a-line.srt")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        p["subtitle_tracks"].as_array().is_some_and(|s| s.len() == 2) && p["subtitle"].is_string()
+    });
+    assert!(p["subtitle"].as_str().unwrap().contains("a-line"), "{p}");
+
+    // A file that isn't there, and one that isn't subtitles: each says so, without internals.
+    client.ok("player.subfile", &[&media("no-such-file.srt")]).unwrap();
+    let toast = toast_until(&mut client, "no-such-file.srt", Duration::from_secs(5));
+    assert!(!toast.contains("os error"), "no internals: {toast}");
+    client.ok("player.subfile", &[&media("not-subtitles.srt")]).unwrap();
+    let toast = toast_until(&mut client, "Couldn't read these subtitles", Duration::from_secs(10));
+    assert!(toast.contains("turn subtitles off"), "says what to do: {toast}");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

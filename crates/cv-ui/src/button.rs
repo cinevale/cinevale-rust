@@ -135,6 +135,34 @@ pub fn bar_button(
         .named(label)
 }
 
+/// A flat control over the video showing `text` (a speed, "1.5×") instead of an icon, as tall as a [`bar_button`]
+/// with a `glyph`-sized icon. `label` as for [`icon_button`].
+#[must_use]
+pub fn text_bar_button(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    glyph: Pixels,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = Theme::get(cx);
+    let hover = t.player_control_hover;
+    tracked_div(id)
+        .h(glyph + px(14.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .text_size(t.font_small)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.player_text)
+        .child(text.into())
+        .named(label)
+}
+
 /// The main control of a floating panel: a dark icon on a white disc `glyph` × 2 wide. `label` as for
 /// [`icon_button`].
 #[must_use]

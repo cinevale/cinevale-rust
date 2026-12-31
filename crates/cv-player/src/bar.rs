@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use cv_app_api::player::PlayerState;
 use cv_player_rules::format_time;
-use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, disc_button, faded, progress_bar};
+use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, disc_button, faded, progress_bar, text_bar_button};
 use gpui::{
     AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, StatefulInteractiveElement as _, Styled, Window, canvas, div, linear_color_stop,
@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::core::{Control, PlayerCore};
+use crate::lists::{List, speed_text};
 
 /// A slider's bounds, as last drawn (where a click lands on it).
 pub type Area = Rc<Cell<Bounds<Pixels>>>;
@@ -123,6 +124,54 @@ pub struct Look<'a> {
     pub seek_area: &'a Area,
     /// The volume bar's bounds.
     pub volume_area: &'a Area,
+    /// Each list button's bounds, by [`List::index`] (the list opens above it).
+    pub list_areas: &'a [Area; 3],
+}
+
+/// What a list button shows.
+enum Face {
+    Icon(Icon),
+    Text(String),
+}
+
+/// The button that opens `list`. Its bounds go to its area each frame.
+fn list_button(look: &Look<'_>, list: List, face: Face, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let label = match list {
+        List::Audio => "Audio track",
+        List::Subtitles => "Subtitles",
+        List::Speed => "Playback speed",
+    };
+    let id = ElementId::from(gpui::SharedString::from(format!("player-{}-button", list.name())));
+    let button = match face {
+        Face::Text(text) => text_bar_button(id, text, px(20.), label, cx),
+        Face::Icon(which) => bar_button(id, which, px(20.), label, cx),
+    };
+    let record = look.list_areas[list.index()].clone();
+    button
+        .relative()
+        .child(
+            canvas(move |bounds, _, _| record.set(bounds), |_, (), _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |core, _, _, cx| core.toggle_list(Some(list), cx)))
+        .into_any_element()
+}
+
+/// The list buttons, as the bar shows them: speed, audio (with two or more tracks), subtitles.
+fn list_buttons(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Vec<AnyElement> {
+    let speed = if (look.state.speed - 1.0).abs() < 1e-9 {
+        "1×".to_owned()
+    } else {
+        speed_text(look.state.speed)
+    };
+    let mut buttons = vec![list_button(look, List::Speed, Face::Text(speed), cx)];
+    if look.state.audio_tracks.len() >= 2 {
+        buttons.push(list_button(look, List::Audio, Face::Icon(Icon::Translate), cx));
+    }
+    buttons.push(list_button(look, List::Subtitles, Face::Icon(Icon::Subtitles), cx));
+    buttons
 }
 
 fn volume(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> AnyElement {
@@ -220,6 +269,7 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             )
         })))
         .children(has_length.then(|| time(look.state, look.played, look.remaining, cx)))
+        .children(list_buttons(look, cx))
         .children(wide.then(|| volume(look, cx)))
         .child(control(
             "player-fullscreen",
@@ -356,14 +406,23 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                                     cx,
                                 )),
                         )
-                        .child(div().flex_1().flex().justify_end().child(control(
-                            "player-fullscreen",
-                            Icon::CornersIn,
-                            20.,
-                            "Leave full screen (F)",
-                            Control::Fullscreen,
-                            cx,
-                        ))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.))
+                                .children(list_buttons(look, cx))
+                                .child(control(
+                                    "player-fullscreen",
+                                    Icon::CornersIn,
+                                    20.,
+                                    "Leave full screen (F)",
+                                    Control::Fullscreen,
+                                    cx,
+                                )),
+                        ),
                 ),
         )
         .into_any_element()

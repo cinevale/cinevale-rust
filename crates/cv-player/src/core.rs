@@ -23,6 +23,7 @@ use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, 
 use cv_player_rules::{controls_hide, track_label};
 
 use crate::bar::{self, Area};
+use crate::lists::{self, List, Pick};
 use cv_ui::Theme;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton,
@@ -47,7 +48,9 @@ actions!(
         /// Mute or unmute.
         ToggleMute,
         /// Full screen or not.
-        ToggleFullscreen
+        ToggleFullscreen,
+        /// Closes the list open over the bar (Esc), or lets Esc go on to the window.
+        CloseList
     ]
 );
 
@@ -63,6 +66,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", VolumeDown, context),
         KeyBinding::new("m", ToggleMute, context),
         KeyBinding::new("f", ToggleFullscreen, context),
+        KeyBinding::new("escape", CloseList, context),
     ]);
 }
 
@@ -85,6 +89,20 @@ pub enum Control {
     Fullscreen,
     /// Remaining time in place of elapsed, or back.
     ToggleRemaining,
+}
+
+/// The controls' state, for the test hooks.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools, reason = "independent flags")]
+pub struct Ui {
+    /// The controls are showing.
+    pub controls: bool,
+    /// The window is full screen.
+    pub fullscreen: bool,
+    /// Remaining time shows in place of elapsed.
+    pub remaining: bool,
+    /// The list open over the bar.
+    pub list: Option<List>,
 }
 
 /// How often the track lists are read again.
@@ -174,6 +192,14 @@ pub struct PlayerCore {
     fullscreen: bool,
     /// Take the keyboard at the next draw (a new open in the full player).
     wants_focus: bool,
+    /// The pick list open over the bar.
+    list: Option<List>,
+    /// Each list button's bounds, by [`List::index`].
+    list_areas: [Area; 3],
+    /// Waiting for the subtitle file dialog; dropped (cancelled) with the core or a new open.
+    subtitle_prompt: Option<Task<()>>,
+    /// The subtitle track that couldn't be read, already told to the user (told once per track).
+    subtitle_failed: Option<u32>,
 }
 
 impl PlayerCore {
@@ -206,6 +232,10 @@ impl PlayerCore {
             fullscreen_asked: false,
             fullscreen: false,
             wants_focus: false,
+            list: None,
+            list_areas: Default::default(),
+            subtitle_prompt: None,
+            subtitle_failed: None,
         }
     }
 
@@ -230,6 +260,9 @@ impl PlayerCore {
     /// Ends what's open: its recording, its decoder (the view is dropped), and says so.
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         self.queued = None;
+        self.list = None;
+        self.subtitle_prompt = None;
+        self.subtitle_failed = None;
         self.video = None;
         self.options = None;
         self.url = None;
@@ -590,9 +623,14 @@ impl PlayerCore {
         })
     }
 
-    /// The controls' and full screen's state, for the test hooks.
-    pub(crate) fn ui(&self) -> (bool, bool, bool) {
-        (self.controls, self.fullscreen, self.remaining)
+    /// The controls' state, for the test hooks.
+    pub(crate) fn ui(&self) -> Ui {
+        Ui {
+            controls: self.controls,
+            fullscreen: self.fullscreen,
+            remaining: self.remaining,
+            list: self.list,
+        }
     }
 
     /// Shows the controls, and hides them again after [`CONTROLS_HIDE`] if nothing keeps them up
@@ -611,7 +649,7 @@ impl PlayerCore {
                     playing,
                     false,
                     core.over_bar,
-                    core.seek_drag.is_some() || core.volume_drag,
+                    core.list.is_some() || core.seek_drag.is_some() || core.volume_drag,
                 ) {
                     core.controls = false;
                     cx.notify();
@@ -626,6 +664,88 @@ impl PlayerCore {
             self.over_bar = hovered;
             self.wake(cx);
         }
+    }
+
+    /// Opens `list` over the bar, or closes it if it's the one open.
+    pub(crate) fn toggle_list(&mut self, list: Option<List>, cx: &mut Context<Self>) {
+        self.list = if self.list == list { None } else { list };
+        self.wake(cx);
+        cx.notify();
+    }
+
+    /// Closes the list open, if any.
+    pub(crate) fn close_list(&mut self, cx: &mut Context<Self>) {
+        if self.list.take().is_some() {
+            self.wake(cx);
+            cx.notify();
+        }
+    }
+
+    /// A row was chosen: the list closes first, then the choice runs (`PlayerView.qml:393-394`).
+    pub(crate) fn pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list(cx);
+        let result = match pick {
+            Pick::Audio(id) => self.select_audio(id, cx),
+            Pick::Subtitle(id) => self.select_subtitle(id, cx),
+            Pick::Speed(speed) => self.set_speed(speed, cx),
+            Pick::SubtitleFile => {
+                self.ask_subtitle_file(window, cx);
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            cv_app_api::notify_user(e.to_string(), cx);
+        }
+        self.send_later(cx);
+    }
+
+    /// Asks for a subtitle file, then shows it. The answer is for the video open when asked: a new open drops it.
+    fn ask_subtitle_file(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asked_for) = self.state.open else {
+            return;
+        };
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            starting_directory: None,
+            prompt: Some("Load subtitles".into()),
+        });
+        self.subtitle_prompt = Some(cx.spawn(async move |this, cx| {
+            let path = match answer.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(e)) => {
+                    log::warn!("player: the file dialog failed: {e}");
+                    None
+                }
+            };
+            let Some(path) = path else { return };
+            // The player may be gone (quit), or playing something else by now.
+            let _ = this.update(cx, |core, cx| {
+                if core.state.open == Some(asked_for) {
+                    core.load_subtitle_file(&path, cx);
+                }
+            });
+        }));
+    }
+
+    /// Loads and shows the subtitle file at `path`, telling the user if it can't.
+    pub(crate) fn load_subtitle_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(e) = self.add_subtitle(path, cx) {
+            log::warn!("player: subtitle file: {e}");
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            cv_app_api::notify_user(
+                format!(
+                    "Couldn't load the subtitles {name}. Check that the file is there and is a subtitle file \
+                     (SRT, ASS, WebVTT or PGS) under 64 MiB."
+                ),
+                cx,
+            );
+        }
+        self.send_later(cx);
     }
 
     /// Asks for full screen (or out of it) from where there's no window: done at the next draw.
@@ -743,7 +863,7 @@ impl PlayerCore {
         };
         let before = self.state.clone();
         let read_tracks = self.tracks_read.is_none_or(|at| at.elapsed() >= TRACKS_EVERY);
-        let (state, position, duration, size, path, tracks) = {
+        let (state, position, duration, size, path, tracks, subtitle_error) = {
             let view = video.read(cx);
             let p = view.player();
             let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p)));
@@ -754,8 +874,10 @@ impl PlayerCore {
                 p.dimensions(),
                 p.decode_path(),
                 tracks,
+                p.selected_subtitle_track().zip(p.subtitle_error()),
             )
         };
+        self.tell_subtitle_error(subtitle_error, cx);
         if read_tracks {
             self.tracks_read = Some(Instant::now());
         }
@@ -812,6 +934,21 @@ impl PlayerCore {
         }
     }
 
+    /// A subtitle track that turned out unreadable (a file that isn't subtitles): told once per track, the details
+    /// only in the log.
+    fn tell_subtitle_error(&mut self, error: Option<(u32, gpui_video::SubtitleError)>, cx: &mut Context<Self>) {
+        let Some((track, e)) = error else { return };
+        if self.subtitle_failed == Some(track) {
+            return;
+        }
+        self.subtitle_failed = Some(track);
+        log::warn!("player: subtitle track {track}: {e}");
+        cv_app_api::notify_user(
+            "Couldn't read these subtitles. Choose another track or file, or turn subtitles off.",
+            cx,
+        );
+    }
+
     /// Sends the queued events once the current update is over.
     pub(crate) fn send_later(&mut self, cx: &mut Context<Self>) {
         if self.events.is_empty() {
@@ -855,7 +992,12 @@ fn read_subtitles(p: &gpui_video::Player) -> Vec<Track> {
         .zip(p.subtitle_tracks())
         .map(|(n, t)| Track {
             id: t.id,
-            label: track_label(n, t.language.as_deref(), t.title.as_deref()),
+            // A file loaded by the user is named by its file, as mpv named it.
+            label: track_label(
+                n,
+                t.language.as_deref(),
+                t.title.as_deref().or_else(|| t.file.as_deref()?.file_name()?.to_str()),
+            ),
             selected: selected == Some(t.id),
             codec: t.codec.unwrap_or_default(),
             stream_index: None,
@@ -895,12 +1037,21 @@ impl Render for PlayerCore {
                 remaining: self.remaining,
                 seek_area: &self.seek_area,
                 volume_area: &self.volume_area,
+                list_areas: &self.list_areas,
             };
             if self.fullscreen {
                 bar::floating(&look, window, cx)
             } else {
                 bar::docked(&look, window, cx)
             }
+        });
+        let list = self.list.filter(|_| controls.is_some()).map(|list| {
+            lists::render(
+                list,
+                lists::rows(list, &self.state),
+                self.list_areas[list.index()].get(),
+                cx,
+            )
         });
         self.send_later(cx);
         cv_ui::tracked_div("player")
@@ -916,6 +1067,13 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &VolumeDown, w, cx| core.run(Control::VolumeDown, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
+            .on_action(cx.listener(|core, _: &CloseList, _, cx| {
+                if core.list.is_some() {
+                    core.close_list(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_mouse_move(cx.listener(|core, e: &MouseMoveEvent, _, cx| core.pointer_moved(e, cx)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -950,6 +1108,7 @@ impl Render for PlayerCore {
                 }),
             )
             .children(controls)
+            .children(list)
             .into_any_element()
     }
 }

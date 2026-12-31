@@ -74,3 +74,16 @@ pub struct StageCover {
 }
 
 impl gpui::Global for StageCover {}
+
+/// Short messages for the user from any feature (a subtitle file that couldn't be read, a recording saved), shown by
+/// the shell as toasts in order. Add with [`notify_user`]; the shell takes them as they arrive.
+#[derive(Debug, Clone, Default)]
+pub struct Notices(pub Vec<gpui::SharedString>);
+
+impl gpui::Global for Notices {}
+
+/// Shows `message` to the user as a toast.
+pub fn notify_user(message: impl Into<gpui::SharedString>, cx: &mut gpui::App) {
+    let message = message.into();
+    cx.default_global::<Notices>().0.push(message);
+}

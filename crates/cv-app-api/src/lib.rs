@@ -23,7 +23,9 @@ pub use cv_db::{Db, DbError, Migration};
 #[cfg(feature = "test-hooks")]
 pub use serde_json;
 pub use services::{ServiceError, Services};
-pub use ui::{HeaderButton, PageId, PageSpec, SettingsTabSpec, StageCover, UiContributions, ViewBuilder};
+pub use ui::{
+    HeaderButton, Notices, PageId, PageSpec, SettingsTabSpec, StageCover, UiContributions, ViewBuilder, notify_user,
+};
 
 /// What [`Feature::init`] gets.
 pub struct InitContext<'a> {

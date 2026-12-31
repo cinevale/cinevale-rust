@@ -4,12 +4,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cv_app_api::player::{MediaIdentity, OpenOptions, PlayerApi, PlayerState, SeekMode, Source};
+use cv_app_api::player::{MediaIdentity, OpenOptions, PlayerApi, PlayerState, SeekMode, Source, Track};
 use cv_app_api::serde_json::{Value, json};
 use gpui::App;
 
 /// `features.player`: what the bar and the tests read.
-pub fn state(s: &PlayerState, (controls, fullscreen, remaining): (bool, bool, bool)) -> Value {
+pub fn state(s: &PlayerState, ui: crate::core::Ui) -> Value {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     json!({
         "open": s.open.map(cv_app_api::player::OpenId::get),
@@ -28,9 +28,12 @@ pub fn state(s: &PlayerState, (controls, fullscreen, remaining): (bool, bool, bo
         "audio_tracks": s.audio_tracks.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
         "subtitle_tracks": s.subtitle_tracks.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
         "error": s.error.as_ref().map(|e| e.message.what.clone()),
-        "controls": controls,
-        "fullscreen": fullscreen,
-        "remaining": remaining,
+        "audio": s.audio_tracks.iter().find(|t| t.selected).map(|t| t.label.clone()),
+        "subtitle": s.subtitle_tracks.iter().find(|t| t.selected).map(|t| t.label.clone()),
+        "controls": ui.controls,
+        "fullscreen": ui.fullscreen,
+        "remaining": ui.remaining,
+        "list": ui.list.map(crate::lists::List::name),
     })
 }
 
@@ -41,6 +44,9 @@ pub fn command(
     args: &[String],
     cx: &mut App,
 ) -> Option<Result<Value, String>> {
+    if let Some(result) = tracks(handle, name, args, cx) {
+        return Some(result);
+    }
     let player: &dyn PlayerApi = handle;
     let arg = || args.first().map_or("", String::as_str);
     let number = |what: &str| {
@@ -114,6 +120,65 @@ pub fn command(
             player.stop(cx);
             Ok(Value::Null)
         }
+        _ => return None,
+    })
+}
+
+/// The track, subtitle and list commands.
+fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut App) -> Option<Result<Value, String>> {
+    let player: &dyn PlayerApi = handle;
+    let arg = || args.first().map_or("", String::as_str);
+    Some(match name {
+        // The track lists with their ids, for `audio` and `sub`.
+        "tracks" => {
+            let s = player.state(cx);
+            let list = |tracks: &[Track]| {
+                tracks
+                    .iter()
+                    .map(|t| json!({ "id": t.id, "label": t.label, "selected": t.selected }))
+                    .collect::<Vec<_>>()
+            };
+            Ok(json!({ "audio": list(&s.audio_tracks), "subtitles": list(&s.subtitle_tracks) }))
+        }
+        "audio" => arg()
+            .parse::<u32>()
+            .map_err(|_| format!("audio takes a track id, not {:?}", arg()))
+            .and_then(|id| player.select_audio(id, cx).map_err(|e| e.to_string()))
+            .map(|()| Value::Null),
+        "sub" => match arg() {
+            "off" => Ok(None),
+            id => id
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("sub takes a track id or off, not {id:?}")),
+        }
+        .and_then(|id| player.select_subtitle(id, cx).map_err(|e| e.to_string()))
+        .map(|()| Value::Null),
+        // A subtitle file, as from "Load from file…" (a failure shows as a toast, as there).
+        "subfile" => {
+            let path = PathBuf::from(arg());
+            if path.is_absolute() {
+                handle.load_subtitle_file(&path, cx);
+                Ok(Value::Null)
+            } else {
+                Err("subfile takes an absolute path".to_owned())
+            }
+        }
+        // Opens a list over the bar (audio, subtitles, speed), or closes it (none).
+        "list" => match arg() {
+            "none" => {
+                handle.toggle_list(None, cx);
+                Ok(Value::Null)
+            }
+            name => crate::lists::List::named(name)
+                .map(|list| {
+                    if handle.ui(cx).list != Some(list) {
+                        handle.toggle_list(Some(list), cx);
+                    }
+                    Value::Null
+                })
+                .ok_or_else(|| format!("list takes audio, subtitles, speed or none, not {name:?}")),
+        },
         _ => return None,
     })
 }

@@ -1,7 +1,7 @@
 //! The main window: the header (logo, title, the features' buttons, Settings) over the stage, which shows the current
 //! page with the features' overlays (the player) over it, and the toasts over everything. Esc goes back; Cmd+Q (Ctrl+Q elsewhere) quits.
 
-use cv_app_api::{HeaderButton, PageId, PageSpec, StageCover, ViewBuilder};
+use cv_app_api::{HeaderButton, Notices, PageId, PageSpec, StageCover, ViewBuilder};
 use cv_ui::{FONT_FAMILY, Icon, IconButtonSize, Theme, Toasts, icon_button, logo};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -54,6 +54,8 @@ pub struct Shell {
     focus: FocusHandle,
     /// Redraws when the player starts or stops covering the stage.
     _cover: gpui::Subscription,
+    /// Shows the features' notices as toasts.
+    _notices: gpui::Subscription,
 }
 
 impl Shell {
@@ -77,7 +79,22 @@ impl Shell {
             toasts: cx.new(Toasts::new),
             focus: cx.focus_handle(),
             _cover: cx.observe_global::<StageCover>(|_, cx| cx.notify()),
+            _notices: cx.observe_global::<Notices>(Self::show_notices),
         }
+    }
+
+    /// Moves the features' notices to the toasts. Only a non-empty list is taken: taking changes the global, which
+    /// calls this again.
+    fn show_notices(&mut self, cx: &mut Context<Self>) {
+        if cx.try_global::<Notices>().is_none_or(|n| n.0.is_empty()) {
+            return;
+        }
+        let notices = std::mem::take(&mut cx.global_mut::<Notices>().0);
+        self.toasts.update(cx, |toasts, cx| {
+            for notice in notices {
+                toasts.show(notice, cx);
+            }
+        });
     }
 
     /// Shows `page` on the stage.

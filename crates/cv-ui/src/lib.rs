@@ -16,6 +16,7 @@ mod tooltip;
 pub use assets::{Assets, FONT_FAMILY, Icon, LOGO_PATH, register_fonts};
 pub use button::{
     ButtonKind, IconButtonSize, bar_button, button, disc_button, icon, icon_button, logo, player_button, progress_bar,
+    text_bar_button,
 };
 pub use dialog::{CloseReason, Dialog, DialogEvent, DialogState};
 pub use test_ids::tracked_div;
