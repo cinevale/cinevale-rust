@@ -7,7 +7,7 @@ use gpui::{
 
 use crate::assets::{FONT_FAMILY, Icon};
 use crate::test_ids::tracked_div;
-use crate::theme::Theme;
+use crate::theme::{Theme, faded};
 use crate::tooltip::Tooltip;
 
 /// What a button does, which decides its look.
@@ -132,6 +132,31 @@ pub fn bar_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .child(icon(which, glyph, t.player_text))
+        .named(label)
+}
+
+/// The main control of a floating panel: a dark icon on a white disc `glyph` × 2 wide. `label` as for
+/// [`icon_button`].
+#[must_use]
+pub fn disc_button(
+    id: impl Into<ElementId>,
+    which: Icon,
+    glyph: Pixels,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = Theme::get(cx);
+    let hover = faded(t.player_text, 0.85);
+    tracked_div(id)
+        .size(glyph * 2.)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(t.player_text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon(which, glyph, gpui::black()))
         .named(label)
 }
 

@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use cv_app_api::player::PlayerState;
 use cv_player_rules::format_time;
-use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, progress_bar};
+use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, disc_button, faded, progress_bar};
 use gpui::{
-    AnyElement, Bounds, Context, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, StatefulInteractiveElement as _, Styled, Window, canvas, div, linear_color_stop,
     linear_gradient, px, relative,
 };
@@ -232,22 +232,68 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
         .into_any_element()
 }
 
-/// In full screen: VLC's floating panel (times and title; seek bar; volume, back, play, forward; leave full screen).
-pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) -> AnyElement {
+/// The panel's seek row: elapsed, the seek bar, the length (click for remaining).
+fn panel_seek(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> AnyElement {
     let t = *Theme::get(cx);
     let length = look.state.duration.map_or(0.0, |d| d.as_secs_f64());
     let at = f64::from(look.played) * length;
-    let title = look.state.media.as_ref().map_or(String::new(), |m| m.title.clone());
-    let width = (f32::from(window.viewport_size().width) - 32.0).min(560.0);
-    let small = |text: String| {
+    let end = if look.remaining {
+        format!("−{}", format_time(length - at))
+    } else {
+        format_time(length)
+    };
+    let time_text = |text: String| {
         div()
+            .flex_none()
+            .min_w(px(44.))
             .text_size(t.font_small)
             .text_color(t.player_text_secondary)
             .child(text)
     };
     div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(time_text(format_time(at)))
+        .child(div().flex_1().min_w_0().child(slider(
+            "player-seekbar",
+            look.played,
+            false,
+            look.seek_area,
+            PlayerCore::seek_from,
+            cx,
+        )))
+        .child(
+            time_text(end)
+                .id("player-time")
+                .flex()
+                .justify_end()
+                .cursor_pointer()
+                .on_click(cx.listener(|core, _, window, cx| core.run(Control::ToggleRemaining, window, cx))),
+        )
+        .into_any_element()
+}
+
+/// In full screen: VLC's floating panel, in the docked bar's look. The title; elapsed, the seek bar and the length
+/// (click for remaining); volume on the left, back, play on a white disc and forward in the middle, leaving full
+/// screen on the right.
+pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let title = look.state.media.as_ref().map_or(String::new(), |m| m.title.clone());
+    let width = (f32::from(window.viewport_size().width) - 48.0).min(720.0);
+    let play = {
+        let (icon, label) = if look.state.paused {
+            (Icon::Play, "Play (Space)")
+        } else {
+            (Icon::Pause, "Pause (Space)")
+        };
+        disc_button("player-play", icon, px(22.), label, cx)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|core, _, window, cx| core.run(Control::PlayPause, window, cx)))
+    };
+    div()
         .absolute()
-        .bottom(px(48.))
+        .bottom(px(40.))
         .left_0()
         .right_0()
         .flex()
@@ -256,45 +302,32 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
             div()
                 .id("player-panel")
                 .w(px(width))
-                .p(px(14.))
-                .rounded(t.radius_panel)
-                .bg(t.player_control)
+                .px(px(22.))
+                .pt(px(16.))
+                .pb(px(14.))
+                .rounded(px(18.))
+                .bg(faded(t.player_scrim_bottom, 0.9))
+                .border_1()
+                .border_color(faded(t.player_text, 0.1))
+                .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(12.))
                 .font_family(FONT_FAMILY)
                 .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(small(format_time(at)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_center()
-                                .text_size(t.font_small)
-                                .text_color(t.player_text)
-                                .child(title),
-                        )
-                        .child(small(format_time(length))),
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_center()
+                        .text_size(t.font_body)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.player_text)
+                        .child(title),
                 )
-                .children(look.state.duration.is_some().then(|| {
-                    slider(
-                        "player-seekbar",
-                        look.played,
-                        false,
-                        look.seek_area,
-                        PlayerCore::seek_from,
-                        cx,
-                    )
-                }))
+                .children(look.state.duration.is_some().then(|| panel_seek(look, cx)))
                 .child(
                     div()
                         .flex()
@@ -304,20 +337,20 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(14.))
+                                .gap(px(18.))
                                 .child(control(
                                     "player-back",
                                     Icon::Rewind,
-                                    32.,
+                                    24.,
                                     "Back 10 seconds (←)",
                                     Control::Back,
                                     cx,
                                 ))
-                                .child(play_pause(look.state, 28., cx))
+                                .child(play)
                                 .child(control(
                                     "player-forward",
                                     Icon::FastForward,
-                                    22.,
+                                    24.,
                                     "Forward 10 seconds (→)",
                                     Control::Forward,
                                     cx,
@@ -326,7 +359,7 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                         .child(div().flex_1().flex().justify_end().child(control(
                             "player-fullscreen",
                             Icon::CornersIn,
-                            32.,
+                            20.,
                             "Leave full screen (F)",
                             Control::Fullscreen,
                             cx,
