@@ -11,6 +11,7 @@ use gpui::{
     Styled, Window, actions, div, px,
 };
 
+use crate::menu_bar::MenuBar;
 use crate::settings_page::SettingsPage;
 
 actions!(
@@ -100,6 +101,8 @@ pub struct Shell {
     _menus: gpui::Subscription,
     /// Shows the start page when the player asks (a new open, the mini player clicked).
     _show_home: gpui::Subscription,
+    /// The menu bar in the window (Linux, Windows), drawn from the installed menus.
+    menu_bar: Option<Entity<MenuBar>>,
 }
 
 impl Shell {
@@ -129,6 +132,7 @@ impl Shell {
             _show_home: cx.observe_global::<ShowHome>(|this, cx| this.show(Page::Home, cx)),
             menus,
             _menus: cx.observe_global::<MenusChanged>(Self::install_menus),
+            menu_bar: crate::menu_bar::wanted().then(|| cx.new(MenuBar::new)),
         }
     }
 
@@ -185,6 +189,9 @@ impl Shell {
             ]),
         );
         cx.set_menus(menus);
+        if let Some(bar) = &self.menu_bar {
+            bar.update(cx, |_, cx| cx.notify());
+        }
     }
 
     fn show_settings(&mut self, _: &ShowSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -370,14 +377,17 @@ impl Render for Shell {
             .bg(t.page_background())
             .font_family(FONT_FAMILY)
             .text_color(t.text_primary);
-        let root = if cover.covered {
-            // The picture fills the window; the header floats over it, without a background.
-            root.child(stage.absolute().inset_0())
+        let content = div().relative().flex_1().min_h_0().flex().flex_col();
+        let content = if cover.covered {
+            // The picture fills the window below the menu bar; the header floats over it, without a background.
+            content
+                .child(stage.absolute().inset_0())
                 .children(header.map(|h| div().absolute().top_0().left_0().right_0().child(h)))
         } else {
-            root.children(header).child(stage.flex_1().min_h_0())
+            content.children(header).child(stage.flex_1().min_h_0())
         };
-        root.child(self.toasts.clone())
+        let menu_bar = self.menu_bar.clone().filter(|_| !window.is_fullscreen());
+        root.children(menu_bar).child(content).child(self.toasts.clone())
     }
 }
 

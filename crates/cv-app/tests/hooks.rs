@@ -64,9 +64,19 @@ impl App {
         )
     }
 
+    /// Starts the app with the menu bar drawn in its window, as on Linux and Windows.
+    fn start_with_menu_bar(home: &Path) -> Self {
+        Self::launch_with(home, Screen::shared(), &[("CINEVALE_MENU_BAR", "1")])
+    }
+
     fn launch(home: &Path, screen: Screen) -> Self {
+        Self::launch_with(home, screen, &[])
+    }
+
+    fn launch_with(home: &Path, screen: Screen, env: &[(&str, &str)]) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_cinevale"))
             .env("CINEVALE_HOME", home)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1830,6 +1840,50 @@ fn a_snapshot_is_saved_as_a_picture_and_the_window_takes_the_videos_size() {
     });
     let width = state["window"]["width"].as_f64().unwrap();
     assert!([640.0, 320.0, 213.0].iter().any(|w| (width - w).abs() < 2.0), "{width}");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn the_menu_bar_in_the_window_opens_menus_and_runs_their_items() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start_with_menu_bar(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    assert!(on_screen(&mut client, "menu-bar-Playback"), "the bar shows");
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    // A click opens Playback; its submenu opens beside its row on hover; an item runs and closes the menu.
+    client.ok("click", &["menu-bar-Playback"]).unwrap();
+    assert!(on_screen(&mut client, "menu-Playback"));
+    client.ok("hover", &["menu-Playback/Playback Speed"]).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "menu-Playback/Playback Speed/1.5×")
+    });
+    client.ok("click", &["menu-Playback/Playback Speed/1.5×"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 1.5);
+    assert!(!on_screen(&mut client, "menu-Playback"), "closed after running");
+    // Moving along the bar with one open opens the next; Esc closes.
+    client.ok("click", &["menu-bar-Playback"]).unwrap();
+    client.ok("hover", &["menu-bar-Audio"]).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"].as_array().unwrap().iter().any(|e| e == "menu-Audio")
+    });
+    client.ok("key", &["escape"]).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        !s["elements"].as_array().unwrap().iter().any(|e| e == "menu-Audio")
+    });
+    // The player has the keyboard again: space plays.
+    client.ok("key", &["space"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

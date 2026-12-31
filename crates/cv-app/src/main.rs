@@ -11,6 +11,7 @@ mod features;
 mod hooks;
 mod instance;
 mod logging;
+mod menu_bar;
 mod settings_page;
 mod shell;
 #[cfg(unix)]
