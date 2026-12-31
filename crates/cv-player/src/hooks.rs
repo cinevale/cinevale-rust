@@ -35,6 +35,7 @@ pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
         "recording": s.recording.is_some(),
+        "live": s.live.as_ref().map(|l| json!({ "behind_ms": ms(l.behind), "at_live": l.at_live })),
         "finishing": ui.finishing,
         "dialog": ui.dialog,
         "dialog_error": ui.dialog_error,
@@ -204,6 +205,11 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
             }
             other => Err(format!("record takes on, off or toggle, not {other:?}")),
         },
+        // Back to live, as a click on LIVE.
+        "golive" => {
+            player.go_live(cx);
+            Ok(Value::Null)
+        }
         // The picture's shape: 16:9, 2.35:1... or default.
         "aspect" | "crop" => match arg() {
             "default" => Ok(None),

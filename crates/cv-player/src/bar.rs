@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cv_app_api::player::PlayerState;
+use cv_app_api::player::{LiveState, PlayerState};
 use cv_player_rules::format_time;
 use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, disc_button, faded, progress_bar, text_bar_button};
 use gpui::{
@@ -92,6 +92,63 @@ fn control(
         .into_any_element()
 }
 
+/// Back or forward: greyed on live, which has nothing cached to skip in until gpui-video's cache (G2,
+/// `PlayerView.qml:546`).
+fn skip_control(
+    look: &Look<'_>,
+    id: &'static str,
+    icon: Icon,
+    size: f32,
+    label: &'static str,
+    run: Control,
+    cx: &mut Context<PlayerCore>,
+) -> AnyElement {
+    if look.state.live.is_some() {
+        bar_button(ElementId::from(id), icon, px(size), label, cx)
+            .opacity(0.35)
+            .cursor_default()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .into_any_element()
+    } else {
+        control(id, icon, size, label, run, cx)
+    }
+}
+
+/// The LIVE mark (`PlayerView.qml:564-605`): a red dot and LIVE at the edge; behind it, grey with how far, and a click
+/// goes back to live.
+fn live_mark(live: &LiveState, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let behind = !live.at_live;
+    let mark = cv_ui::tracked_div("player-live")
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .h(px(26.))
+        .rounded_full()
+        .font_family(FONT_FAMILY)
+        .text_size(t.font_small)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .bg(if behind { t.player_text_secondary } else { t.danger }),
+        );
+    if behind {
+        mark.text_color(t.player_text_secondary)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.player_control_hover))
+            .child(format!("LIVE −{}", format_time(live.behind.as_secs_f64())))
+            .tooltip(cv_ui::Tooltip::text("Back to live"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|core, _, _, cx| core.go_live(cx)))
+            .into_any_element()
+    } else {
+        mark.text_color(t.player_text).child("LIVE").into_any_element()
+    }
+}
+
 /// The time, elapsed or (after a click) remaining, against the length.
 fn time(state: &PlayerState, shown_at: f32, remaining: bool, cx: &mut Context<PlayerCore>) -> AnyElement {
     let t = Theme::get(cx);
@@ -167,7 +224,12 @@ fn list_buttons(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Vec<AnyElement
     } else {
         speed_text(look.state.speed)
     };
-    let mut buttons = vec![list_button(look, List::Speed, Face::Text(speed), cx)];
+    // No speed on live (`PlayerView.qml:636`).
+    let mut buttons = if look.state.live.is_some() {
+        Vec::new()
+    } else {
+        vec![list_button(look, List::Speed, Face::Text(speed), cx)]
+    };
     if look.state.audio_tracks.len() >= 2 {
         buttons.push(list_button(look, List::Audio, Face::Icon(Icon::Translate), cx));
     }
@@ -222,6 +284,7 @@ fn play_pause(state: &PlayerState, size: f32, cx: &mut Context<PlayerCore>) -> A
 pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) -> AnyElement {
     let t = *Theme::get(cx);
     let has_length = look.state.duration.is_some();
+    let is_live = look.state.live.is_some();
     let wide = f32::from(window.viewport_size().width) > 700.0;
     div()
         .id("player-bar")
@@ -243,7 +306,8 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
         .font_family(FONT_FAMILY)
         .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
         .child(play_pause(look.state, 20., cx))
-        .child(control(
+        .child(skip_control(
+            look,
             "player-back",
             Icon::Rewind,
             20.,
@@ -251,7 +315,8 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             Control::Back,
             cx,
         ))
-        .child(control(
+        .child(skip_control(
+            look,
             "player-forward",
             Icon::FastForward,
             20.,
@@ -259,17 +324,24 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             Control::Forward,
             cx,
         ))
-        .child(div().flex_1().min_w_0().mx(px(10.)).children(has_length.then(|| {
-            slider(
-                "player-seekbar",
-                look.played,
-                false,
-                look.seek_area,
-                PlayerCore::seek_from,
-                cx,
-            )
-        })))
-        .children(has_length.then(|| time(look.state, look.played, look.remaining, cx)))
+        .children(look.state.live.as_ref().map(|live| live_mark(live, cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .mx(px(10.))
+                .children((has_length && !is_live).then(|| {
+                    slider(
+                        "player-seekbar",
+                        look.played,
+                        false,
+                        look.seek_area,
+                        PlayerCore::seek_from,
+                        cx,
+                    )
+                })),
+        )
+        .children((has_length && !is_live).then(|| time(look.state, look.played, look.remaining, cx)))
         .children(list_buttons(look, cx))
         .children(wide.then(|| volume(look, cx)))
         .child(control(
@@ -282,6 +354,34 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
         ))
         .child(list_button(look, List::More, Face::Icon(Icon::CaretUp), cx))
         .into_any_element()
+}
+
+/// The panel's title line.
+fn panel_title(title: String, cx: &mut Context<PlayerCore>) -> gpui::Div {
+    let t = Theme::get(cx);
+    div()
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .text_center()
+        .text_size(t.font_body)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.player_text)
+        .child(title)
+}
+
+/// The panel's middle row: the LIVE mark on live, else the seek row (when there's a length).
+fn panel_middle(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Option<AnyElement> {
+    match &look.state.live {
+        Some(live) => Some(
+            div()
+                .flex()
+                .justify_center()
+                .child(live_mark(live, cx))
+                .into_any_element(),
+        ),
+        None => look.state.duration.is_some().then(|| panel_seek(look, cx)),
+    }
 }
 
 /// The panel's seek row: elapsed, the seek bar, the length (click for remaining).
@@ -368,18 +468,8 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                 .font_family(FONT_FAMILY)
                 .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_center()
-                        .text_size(t.font_body)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.player_text)
-                        .child(title),
-                )
-                .children(look.state.duration.is_some().then(|| panel_seek(look, cx)))
+                .child(panel_title(title, cx))
+                .children(panel_middle(look, cx))
                 .child(
                     div()
                         .flex()
@@ -390,7 +480,8 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                                 .flex()
                                 .items_center()
                                 .gap(px(18.))
-                                .child(control(
+                                .child(skip_control(
+                                    look,
                                     "player-back",
                                     Icon::Rewind,
                                     24.,
@@ -399,7 +490,8 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                                     cx,
                                 ))
                                 .child(play)
-                                .child(control(
+                                .child(skip_control(
+                                    look,
                                     "player-forward",
                                     Icon::FastForward,
                                     24.,

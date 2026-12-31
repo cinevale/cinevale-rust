@@ -1241,3 +1241,41 @@ fn a_recording_killed_mid_way_is_cleaned_up_at_the_next_start() {
     drop(client);
     app.kill();
 }
+
+#[test]
+fn a_live_link_shows_live_falls_behind_while_paused_and_goes_back() {
+    if !has_display() {
+        return;
+    }
+    let server = MediaServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    // A .ts link plays as live (`PlayerControl.cpp:138-143`).
+    client.ok("player.open", &[&server.url("testsrc-4s.ts")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["live"].is_object()
+    });
+    assert_eq!(p["live"]["at_live"], true, "{p}");
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("hover", &["player"]).unwrap();
+    assert!(on_screen(&mut client, "player-live"), "LIVE in place of the seek bar");
+    assert!(!on_screen(&mut client, "player-seekbar") && !on_screen(&mut client, "player-time"));
+    assert!(!on_screen(&mut client, "player-speed-button"), "no speed on live");
+    // Nothing cached to skip in (until gpui-video's cache): the skip keys do nothing.
+    let at = ms(&player(&mut client), "position_ms");
+    client.ok("key", &["right"]).unwrap();
+    client.ok("key", &["left"]).unwrap();
+    assert_eq!(ms(&player(&mut client), "position_ms"), at);
+    // Paused, it falls behind; LIVE says how far, and a click goes back.
+    let p = player_until(&mut client, Duration::from_secs(10), |p| p["live"]["at_live"] == false);
+    assert!(ms(&p["live"], "behind_ms") >= 3000, "{p}");
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("click", &["player-live"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["live"]["at_live"] == true);
+    // A file isn't live.
+    open_clip(&mut client);
+    assert!(player(&mut client)["live"].is_null());
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

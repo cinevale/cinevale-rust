@@ -12,6 +12,8 @@ Made here, for the end-to-end tests; no third-party material (CC0, like the test
     -map_metadata -1 -metadata:s:a:0 language=eng -metadata:s:a:0 title="Tone" testsrc-4s.mp4
   ```
 - `not-a-video.mp4`: text with a video's name, for the "can't play this" path.
+- `testsrc-4s.ts`: `testsrc-4s.mp4` in MPEG-TS (`ffmpeg -i testsrc-4s.mp4 -c copy -f mpegts testsrc-4s.ts`), for a link that
+  plays as live.
 - `tracks-4s.mkv`: the same pattern with two tones (440 Hz `eng` "Tone", 880 Hz `fre` "High tone") and an embedded
   SRT track (`eng` "Embedded", "Embedded line" for 0–3.9 s), for the track lists:
 

@@ -192,8 +192,9 @@ impl PlayerApi for PlayerHandle {
         self.run(cx, |core, cx| core.skip(seconds, cx));
     }
 
-    /// Needs gpui-video's live cache (G2): nothing until then.
-    fn go_live(&self, _cx: &mut App) {}
+    fn go_live(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::go_live);
+    }
 
     fn start_recording(&self, cx: &mut App) -> Result<(), UserMessage> {
         self.run(cx, PlayerCore::start_recording)

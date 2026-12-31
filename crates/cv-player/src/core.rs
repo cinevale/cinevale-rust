@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 
 use cv_app_api::StageCover;
 use cv_app_api::player::{
-    FailureKind, LinkHandler, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent, PlayerFailure,
-    PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape, Source, StreamSource,
-    StreamUrl, Track,
+    FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent,
+    PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape, Source,
+    StreamSource, StreamUrl, Track,
 };
 use cv_core::error::UserMessage;
 use cv_core::time::{Clock as _, SystemClock, UnixMillis};
 use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, VOLUME_MAX, VOLUME_STEP};
-use cv_player_rules::{classify_link, controls_hide, track_label};
+use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, track_label};
 
 use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
@@ -235,6 +235,12 @@ pub struct PlayerCore {
     recordings: Option<PathBuf>,
     /// Removing the `.part` files a crash left (at start).
     cleanup: Option<Task<()>>,
+    /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
+    live: Option<LiveClock>,
+    /// The live clock's zero.
+    epoch: Instant,
+    /// Redraws LIVE's "behind" every second while a live stream is open.
+    live_tick: Option<Task<()>>,
 }
 
 /// A recording running.
@@ -293,7 +299,45 @@ impl PlayerCore {
             record_tick: None,
             recordings: None,
             cleanup: None,
+            live: None,
+            epoch: Instant::now(),
+            live_tick: None,
         }
+    }
+
+    /// Now, on the live clock.
+    fn clock(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+
+    /// LIVE was clicked (`PlayerView.qml:134-143`): back to the edge by a seek when the stream has a window, else by
+    /// opening the same stream again. Nothing when already live.
+    pub(crate) fn go_live(&mut self, cx: &mut Context<Self>) {
+        let now = self.clock();
+        let has_duration = self.state.duration.is_some();
+        // shortcut: nothing is cached ahead until gpui-video's cache (G2); then `ahead` comes from it.
+        let Some(choice) = self.live.as_mut().map(|clock| clock.go_live(0.0, has_duration, now)) else {
+            return;
+        };
+        match choice {
+            GoLive::Nothing => {}
+            GoLive::Seek(seconds) => {
+                let to = self.state.position.as_secs_f64() + seconds;
+                self.seek(Duration::try_from_secs_f64(to).unwrap_or_default(), SeekMode::Exact, cx);
+                self.play(cx);
+            }
+            GoLive::Reopen => {
+                let (Some((url, _)), Some(mut options)) = (self.url.clone(), self.options.clone()) else {
+                    return;
+                };
+                options.start = None;
+                options.play_when_open = true;
+                if let Err(e) = self.open(&Source::Url(url), options, cx) {
+                    log::warn!("player: reopening the stream at live failed: {e}");
+                }
+            }
+        }
+        self.send_later(cx);
     }
 
     /// Where recordings go; removes the `.part` files a crash left there, off the UI thread.
@@ -489,6 +533,8 @@ impl PlayerCore {
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
         // Before the view goes: dropped with it, the recording would be finished on the UI thread.
         self.stop_recording(cx);
+        self.live = None;
+        self.live_tick = None;
         self.queued = None;
         self.list = None;
         self.subtitle_prompt = None;
@@ -1359,6 +1405,19 @@ impl PlayerCore {
                     });
                     self.events.push(PlayerEvent::Opened { id });
                     self.tracks_read = None;
+                    // Live: marked so when opened (a playlist or TS link), or with no length (`PlayerView.qml:104`).
+                    let live = self.options.as_ref().is_some_and(|o| o.live) || duration.is_none();
+                    self.live = live.then(|| LiveClock::opened(!matches!(state, State::Playing), self.clock()));
+                    self.live_tick = live.then(|| {
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor().timer(Duration::from_secs(1)).await;
+                                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    });
                 }
             }
         }
@@ -1368,6 +1427,17 @@ impl PlayerCore {
             self.wake(cx);
         }
         self.state.buffering = state == State::Buffering;
+        let now = self.clock();
+        let paused = self.state.paused;
+        self.state.live = self.live.as_mut().map(|clock| {
+            clock.set_stopped(paused, now);
+            LiveState {
+                behind: Duration::try_from_secs_f64(clock.behind(now)).unwrap_or_default(),
+                back: Duration::ZERO,
+                ahead: Duration::ZERO,
+                at_live: clock.at_live(now),
+            }
+        });
         self.state.position = position;
         self.state.duration = duration;
         self.state.video_size = size;
