@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 skipped=""
+missing=""
 have() { cargo "$1" --version >/dev/null 2>&1; }
 
 echo "== fmt"
@@ -12,7 +13,18 @@ cargo fmt --all --check
 echo "== clippy (all targets, all features)"
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 echo "== tests (doc tests included)"
-cargo test --locked --workspace --all-features
+# The end-to-end tests drive the real app and need a display. Where there is one, they must run (not skip); on Linux
+# without one, they run under a virtual X server (xvfb-run) when it's installed, and are named as skipped otherwise.
+if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    if command -v xvfb-run >/dev/null 2>&1; then
+        CV_REQUIRE_DISPLAY=1 xvfb-run -a cargo test --locked --workspace --all-features
+    else
+        cargo test --locked --workspace --all-features
+        missing="$missing xvfb-run"
+    fi
+else
+    CV_REQUIRE_DISPLAY=1 cargo test --locked --workspace --all-features
+fi
 
 if have deny; then
     echo "== cargo deny"
@@ -34,9 +46,10 @@ else
     skipped="$skipped cargo-audit"
 fi
 
-if [ -n "$skipped" ]; then
-    echo "SKIPPED (not installed):$skipped"
-    echo "  install with: cargo install --locked$skipped"
+if [ -n "$skipped" ] || [ -n "$missing" ]; then
+    echo "SKIPPED (not installed):$skipped$missing"
+    [ -z "$skipped" ] || echo "  install with: cargo install --locked$skipped"
+    [ -z "$missing" ] || echo "  the end-to-end tests didn't run: install your system's xvfb package (it has xvfb-run)"
     exit 2
 fi
 echo "all checks passed"

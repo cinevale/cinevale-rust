@@ -1,5 +1,6 @@
 //! The app end to end through its test hooks: the real binary, a scratch home, driven as a user would.
-//! Needs a display (on Linux, `DISPLAY` or `WAYLAND_DISPLAY`, e.g. under Xvfb); without one it says so and skips.
+//! Needs a display (on Linux, `DISPLAY` or `WAYLAND_DISPLAY`, e.g. under Xvfb). Without one it says so and skips,
+//! unless `CI` or `CV_REQUIRE_DISPLAY` is set (as `scripts/check.sh` does): then it fails, so it can't pass unrun.
 
 #![cfg(all(unix, feature = "test-hooks"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
@@ -64,6 +65,10 @@ fn has_display() -> bool {
         && std::env::var_os("DISPLAY").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_none()
     {
+        assert!(
+            std::env::var_os("CI").is_none() && std::env::var_os("CV_REQUIRE_DISPLAY").is_none(),
+            "no display, and CI or CV_REQUIRE_DISPLAY is set: run under xvfb-run -a (or set DISPLAY)"
+        );
         eprintln!("skipped: no display (set DISPLAY, e.g. under Xvfb, to run it)");
         return false;
     }

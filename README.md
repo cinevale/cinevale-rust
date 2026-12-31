@@ -35,5 +35,6 @@ Development-only features (never in a build for users):
   ```
 
   Its end-to-end tests run in `scripts/check.sh` and need a display (on Linux, `DISPLAY` or `WAYLAND_DISPLAY`, e.g.
-  under Xvfb); without one they say so and skip.
+  under Xvfb). On Linux without a display, `check.sh` runs them under `xvfb-run -a` if it's installed and names them
+  as skipped if not; under `CI` (or `CV_REQUIRE_DISPLAY=1`) a missing display fails them instead of skipping.
 - `demo`: a feature that uses every part of the feature contract.
