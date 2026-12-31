@@ -162,6 +162,8 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
             })??;
             Ok(json!({ "x": f32::from(at.x), "y": f32::from(at.y) }))
         }
+        // Presses on an element's middle, moves by dx, dy with the button held (in steps, as a hand would), releases.
+        "drag" => drag_command(command, window, cx).await,
         "hover" => {
             let id = arg(command, 0, "an element id")?.to_owned();
             fresh_frame(window, cx).await?;
@@ -288,12 +290,72 @@ async fn fresh_frame(window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<(
 /// Moves the pointer to `at`, presses and releases the left button there.
 /// Moves the pointer to `at`, as the mouse would (what's under it shows its hover state and, after a moment, its
 /// tooltip).
+/// `drag <id> <dx> <dy>`.
+async fn drag_command(command: &Command, window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
+    let id = arg(command, 0, "an element id")?.to_owned();
+    let by = |i: usize, what: &str| -> Result<f32, String> {
+        arg(command, i, what)?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("drag takes {what} in pixels"))
+    };
+    let (dx, dy) = (by(1, "dx")?, by(2, "dy")?);
+    fresh_frame(window, cx).await?;
+    let to = on_window(window, cx, |window, cx| -> Result<Point<gpui::Pixels>, String> {
+        let bounds = cv_ui::test_ids::find(cx, &id)
+            .ok_or_else(|| format!("no element {id:?} on screen (see \"elements\" in state)"))?;
+        let from = bounds.center();
+        let to = Point::new(from.x + gpui::px(dx), from.y + gpui::px(dy));
+        drag(window, from, to, cx);
+        Ok(to)
+    })??;
+    Ok(json!({ "x": f32::from(to.x), "y": f32::from(to.y) }))
+}
+
 fn move_to(window: &mut gpui::Window, at: Point<gpui::Pixels>, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position: at,
             pressed_button: None,
             modifiers: Modifiers::default(),
+        }),
+        cx,
+    );
+}
+
+fn drag(window: &mut gpui::Window, from: Point<gpui::Pixels>, to: Point<gpui::Pixels>, cx: &mut App) {
+    const STEPS: u8 = 10;
+    let modifiers = Modifiers::default();
+    move_to(window, from, cx);
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    for step in 1..=STEPS {
+        let share = f32::from(step) / f32::from(STEPS);
+        let at = Point::new(from.x + (to.x - from.x) * share, from.y + (to.y - from.y) * share);
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: at,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+    }
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            modifiers,
+            click_count: 1,
         }),
         cx,
     );

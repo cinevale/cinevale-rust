@@ -75,6 +75,28 @@ pub struct StageCover {
 
 impl gpui::Global for StageCover {}
 
+/// Which page the stage shows, set by the shell when it changes: the full player belongs to the start page; over any
+/// other page the player is the mini player while something plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagePage {
+    /// The start page shows.
+    pub home: bool,
+}
+
+impl gpui::Global for StagePage {}
+
+/// Asks the shell to show the start page (a new open, a click on the mini player). Each ask counts one up; the shell
+/// shows the start page whenever it changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShowHome(pub u64);
+
+impl gpui::Global for ShowHome {}
+
+/// Shows the start page.
+pub fn show_home(cx: &mut gpui::App) {
+    cx.default_global::<ShowHome>().0 += 1;
+}
+
 /// Short messages for the user from any feature (a subtitle file that couldn't be read, a recording saved), shown by
 /// the shell as toasts in order. Add with [`notify_user`]; the shell takes them as they arrive.
 #[derive(Debug, Clone, Default)]

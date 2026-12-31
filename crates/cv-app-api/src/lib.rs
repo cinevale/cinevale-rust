@@ -24,7 +24,8 @@ pub use cv_db::{Db, DbError, Migration};
 pub use serde_json;
 pub use services::{ServiceError, Services};
 pub use ui::{
-    HeaderButton, Notices, PageId, PageSpec, SettingsTabSpec, StageCover, UiContributions, ViewBuilder, notify_user,
+    HeaderButton, Notices, PageId, PageSpec, SettingsTabSpec, ShowHome, StageCover, StagePage, UiContributions,
+    ViewBuilder, notify_user, show_home,
 };
 
 /// What [`Feature::init`] gets.

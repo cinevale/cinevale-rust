@@ -1,7 +1,7 @@
 //! The main window: the header (logo, title, the features' buttons, Settings) over the stage, which shows the current
 //! page with the features' overlays (the player) over it, and the toasts over everything. Esc goes back; Cmd+Q (Ctrl+Q elsewhere) quits.
 
-use cv_app_api::{HeaderButton, Notices, PageId, PageSpec, StageCover, ViewBuilder};
+use cv_app_api::{HeaderButton, Notices, PageId, PageSpec, ShowHome, StageCover, StagePage, ViewBuilder};
 use cv_ui::{FONT_FAMILY, Icon, IconButtonSize, Theme, Toasts, icon_button, logo};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -57,6 +57,8 @@ pub struct Shell {
     _cover: gpui::Subscription,
     /// Shows the features' notices as toasts.
     _notices: gpui::Subscription,
+    /// Shows the start page when the player asks (a new open, the mini player clicked).
+    _show_home: gpui::Subscription,
 }
 
 impl Shell {
@@ -70,6 +72,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         buttons.retain(|b| pages.iter().any(|p| p.id == b.opens));
+        cx.set_global(StagePage { home: true });
         buttons.sort_by_key(|b| b.order);
         Self {
             page: Page::Home,
@@ -81,6 +84,7 @@ impl Shell {
             focus: cx.focus_handle(),
             _cover: cx.observe_global::<StageCover>(|_, cx| cx.notify()),
             _notices: cx.observe_global::<Notices>(Self::show_notices),
+            _show_home: cx.observe_global::<ShowHome>(|this, cx| this.show(Page::Home, cx)),
         }
     }
 
@@ -101,6 +105,12 @@ impl Shell {
     /// Shows `page` on the stage.
     pub fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        let shows = StagePage {
+            home: page == Page::Home,
+        };
+        if cx.try_global::<StagePage>() != Some(&shows) {
+            cx.set_global(shows);
+        }
         cx.notify();
     }
 
@@ -212,12 +222,6 @@ impl Render for Shell {
         // In full screen only the stage shows; over the full player the header comes and goes with its controls.
         let header = (!window.is_fullscreen() && (!cover.covered || cover.header))
             .then(|| self.header(window, cx).into_any_element());
-        // The overlays (the player) belong to the start page, unless one covers the whole stage (something plays).
-        let overlays = if self.page == Page::Home || cover.covered {
-            overlays
-        } else {
-            Vec::new()
-        };
         let stage = div()
             .relative()
             .child(stage)

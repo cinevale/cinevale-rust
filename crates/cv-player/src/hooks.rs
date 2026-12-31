@@ -53,7 +53,7 @@ pub fn command(
     args: &[String],
     cx: &mut App,
 ) -> Option<Result<Value, String>> {
-    if let Some(result) = tracks(handle, name, args, cx) {
+    if let Some(result) = tracks(handle, name, args, cx).or_else(|| others(handle, name, args, cx)) {
         return Some(result);
     }
     let player: &dyn PlayerApi = handle;
@@ -173,6 +173,30 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
                 Err("subfile takes an absolute path".to_owned())
             }
         }
+        // Opens a list over the bar (audio, subtitles, speed, more, aspect, crop), or closes it (none).
+        "list" => match arg() {
+            "none" => {
+                handle.toggle_list(None, cx);
+                Ok(Value::Null)
+            }
+            name => crate::lists::List::named(name)
+                .map(|list| {
+                    if handle.ui(cx).list != Some(list) {
+                        handle.toggle_list(Some(list), cx);
+                    }
+                    Value::Null
+                })
+                .ok_or_else(|| format!("list takes audio, subtitles, speed, more, aspect, crop or none, not {name:?}")),
+        },
+        _ => return None,
+    })
+}
+
+/// The dialog, recording, live, shown and shape commands.
+fn others(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut App) -> Option<Result<Value, String>> {
+    let player: &dyn PlayerApi = handle;
+    let arg = || args.first().map_or("", String::as_str);
+    Some(match name {
         // A link, typed into the Open dialog and played, as the user would.
         "open" => {
             handle.open_link(arg(), cx);
@@ -205,6 +229,14 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
             }
             other => Err(format!("record takes on, off or toggle, not {other:?}")),
         },
+        // Shown or hidden, as a feature would (the library hides the player while it's browsed).
+        "shown" => match arg() {
+            "on" | "off" => {
+                player.set_shown(arg() == "on", cx);
+                Ok(Value::Null)
+            }
+            other => Err(format!("shown takes on or off, not {other:?}")),
+        },
         // Back to live, as a click on LIVE.
         "golive" => {
             player.go_live(cx);
@@ -223,21 +255,6 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
             }
             Value::Null
         }),
-        // Opens a list over the bar (audio, subtitles, speed, more, aspect, crop), or closes it (none).
-        "list" => match arg() {
-            "none" => {
-                handle.toggle_list(None, cx);
-                Ok(Value::Null)
-            }
-            name => crate::lists::List::named(name)
-                .map(|list| {
-                    if handle.ui(cx).list != Some(list) {
-                        handle.toggle_list(Some(list), cx);
-                    }
-                    Value::Null
-                })
-                .ok_or_else(|| format!("list takes audio, subtitles, speed, more, aspect, crop or none, not {name:?}")),
-        },
         _ => return None,
     })
 }

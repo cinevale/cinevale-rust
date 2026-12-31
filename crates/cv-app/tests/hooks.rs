@@ -739,6 +739,10 @@ fn f_makes_the_player_full_screen_with_the_floating_panel() {
     );
     client.ok("click", &["player-fullscreen"]).unwrap();
     player_until(&mut client, Duration::from_secs(10), |p| p["fullscreen"] == false);
+    // Esc leaves full screen first, and nothing else: the player stays open.
+    press_until_fullscreen(&mut client, "f", true);
+    let p = press_until_fullscreen(&mut client, "escape", false);
+    assert!(p["open"].is_number(), "{p}");
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
@@ -1278,4 +1282,99 @@ fn a_live_link_shows_live_falls_behind_while_paused_and_goes_back() {
     assert!(player(&mut client)["live"].is_null());
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// Where `id`'s middle is, by hovering it.
+fn middle_of(client: &mut Client, id: &str) -> (f64, f64) {
+    let at = client.ok("hover", &[id]).unwrap();
+    (at["x"].as_f64().unwrap(), at["y"].as_f64().unwrap())
+}
+
+#[test]
+fn the_mini_player_plays_over_other_pages_and_a_hidden_player_still_plays() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    open_clip(&mut client);
+    client.ok("player.rate", &["0.25"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    assert_eq!(player(&mut client)["mode"], "full");
+
+    // Another page while something plays: the mini player over it, still playing; the page still works.
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("click", &["header-settings"]).unwrap();
+    assert_eq!(page(&mut client), "settings");
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["mode"] == "mini");
+    assert!(on_screen(&mut client, "player-mini") && on_screen(&mut client, "settings-back"));
+    let at = ms(&p, "position_ms");
+    player_until(&mut client, Duration::from_secs(10), |p| {
+        ms(p, "position_ms") > at + 300
+    });
+
+    // It can be dragged; a click (no drag) opens the full player.
+    let before = middle_of(&mut client, "player-mini");
+    client.ok("drag", &["player-mini", "-300", "-150"]).unwrap();
+    let after = middle_of(&mut client, "player-mini");
+    assert!(
+        (before.0 - after.0 - 300.0).abs() < 2.0 && (before.1 - after.1 - 150.0).abs() < 2.0,
+        "{before:?} → {after:?}"
+    );
+    assert_eq!(page(&mut client), "settings", "a drag isn't a click");
+    client.ok("click", &["player-mini"]).unwrap();
+    assert_eq!(page(&mut client), "home");
+    player_until(&mut client, Duration::from_secs(5), |p| p["mode"] == "full");
+
+    // The page's own Back works under the mini player; × on the mini player stops playback.
+    client.ok("click", &["header-settings"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["mode"] == "mini");
+    client.ok("hover", &["player-mini"]).unwrap();
+    client.ok("click", &["player-mini-close"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["open"].is_null());
+    assert_eq!(p["mode"], "hidden", "nothing plays: no mini player");
+    assert!(!on_screen(&mut client, "player-mini"));
+    client.ok("click", &["settings-back"]).unwrap();
+    assert_eq!(page(&mut client), "home");
+
+    // A new open from another page brings the full player.
+    client.ok("click", &["header-settings"]).unwrap();
+    open_clip(&mut client);
+    assert_eq!(page(&mut client), "home");
+
+    // Hidden by a feature, it still plays: polled, it reaches the end.
+    client.ok("player.shown", &["off"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["mode"] == "hidden");
+    client.ok("player.rate", &["4"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(15), |p| {
+        p["paused"] == true && ms(p, "position_ms") > 3000
+    });
+    assert_eq!(p["mode"], "hidden", "{p}");
+    client.ok("player.shown", &["on"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["mode"] == "full");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// Presses `key` until the window is (or isn't) full screen, waiting on the state between tries: macOS ignores a
+/// full-screen change while the window still animates into or out of full screen, which the hooks can't see.
+fn press_until_fullscreen(client: &mut Client, key: &str, fullscreen: bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        client.ok("key", &[key]).unwrap();
+        let tried = Instant::now();
+        loop {
+            let p = player(client);
+            if p["fullscreen"] == fullscreen {
+                return p;
+            }
+            if tried.elapsed() > Duration::from_secs(1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(Instant::now() < deadline, "{key} never made full screen {fullscreen}");
+    }
 }

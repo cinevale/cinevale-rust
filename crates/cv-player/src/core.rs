@@ -14,16 +14,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cv_app_api::StageCover;
 use cv_app_api::player::{
     FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent,
     PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape, Source,
     StreamSource, StreamUrl, Track,
 };
+use cv_app_api::{StageCover, StagePage};
 use cv_core::error::UserMessage;
 use cv_core::time::{Clock as _, SystemClock, UnixMillis};
 use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, VOLUME_MAX, VOLUME_STEP};
-use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, track_label};
+use cv_player_rules::{GoLive, LiveClock, classify_link, controls_hide, mini_frame, track_label};
 
 use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
@@ -32,8 +32,8 @@ use crate::record;
 use cv_ui::Theme;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, Styled, Task, Window, actions, div,
-    linear_color_stop, linear_gradient, px,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement as _,
+    Styled, Task, Window, actions, anchored, canvas, deferred, div, linear_color_stop, linear_gradient, px,
 };
 use gpui_video::{DecodePath, Decoding, State, VideoView};
 
@@ -241,7 +241,30 @@ pub struct PlayerCore {
     epoch: Instant,
     /// Redraws LIVE's "behind" every second while a live stream is open.
     live_tick: Option<Task<()>>,
+    /// Shown unless a feature hid it (`set_shown`; the library does).
+    shown: bool,
+    /// Where the mini player was dragged to (its top left in the window); `None`: the bottom right corner.
+    mini_dragged: Option<(f32, f32)>,
+    /// A press on the mini player: where, where the player was, and whether it moved past the drag distance.
+    mini_press: Option<MiniPress>,
+    /// Polls gpui-video while the player isn't drawn (it moves on, ends and fails only when polled).
+    hidden_poll: Option<Task<()>>,
+    /// Redraws when the shell's page changes (full player on the start page, mini elsewhere).
+    _page: gpui::Subscription,
 }
+
+/// A press on the mini player, until released: a click if it didn't move past [`DRAG_DISTANCE`].
+#[derive(Debug, Clone, Copy)]
+struct MiniPress {
+    at: gpui::Point<gpui::Pixels>,
+    from: (f32, f32),
+    moved: bool,
+}
+
+/// How far a press must move to be a drag rather than a click (Qt's default start drag distance).
+const DRAG_DISTANCE: f32 = 10.0;
+/// How often a player that isn't drawn is polled.
+const HIDDEN_POLL: Duration = Duration::from_millis(100);
 
 /// A recording running.
 struct Recording {
@@ -302,7 +325,184 @@ impl PlayerCore {
             live: None,
             epoch: Instant::now(),
             live_tick: None,
+            shown: true,
+            mini_dragged: None,
+            mini_press: None,
+            hidden_poll: None,
+            _page: cx.observe_global::<StagePage>(|_, cx| cx.notify()),
         }
+    }
+
+    /// How the player shows now (`Main.qml:46`): hidden when a feature hid it; full on the start page; mini over any
+    /// other page while something plays; else not at all.
+    fn mode(&self, cx: &App) -> PlayerMode {
+        let home = cx.try_global::<StagePage>().is_none_or(|p| p.home);
+        if !self.shown {
+            PlayerMode::Hidden
+        } else if home {
+            PlayerMode::Full
+        } else if self.showing() {
+            PlayerMode::Mini
+        } else {
+            PlayerMode::Hidden
+        }
+    }
+
+    /// Brings the mode up to date; when it's hidden or mini, what to draw instead of the full player.
+    fn hidden_or_mini(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mode = self.mode(cx);
+        if self.state.mode != mode {
+            self.state.mode = mode;
+            self.events.push(PlayerEvent::Changed);
+        }
+        match mode {
+            PlayerMode::Hidden => {
+                self.poll_while_hidden(cx);
+                self.send_later(cx);
+                // Nothing drawn, nothing to click: the stage shows through.
+                Some(div().into_any_element())
+            }
+            PlayerMode::Mini => {
+                self.hidden_poll = None;
+                self.send_later(cx);
+                Some(self.mini(window, cx))
+            }
+            PlayerMode::Full => {
+                self.hidden_poll = None;
+                None
+            }
+        }
+    }
+
+    /// The player isn't drawn: poll gpui-video on a timer so playback, its end and its errors still happen.
+    fn poll_while_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.video.is_none() || self.hidden_poll.is_some() {
+            return;
+        }
+        self.hidden_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HIDDEN_POLL).await;
+                let polled = this.update(cx, |core, cx| {
+                    if core.state.mode != PlayerMode::Hidden {
+                        return false;
+                    }
+                    let Some(video) = core.video.clone() else {
+                        return false;
+                    };
+                    video.update(cx, |view, _| {
+                        // The frame isn't shown; what matters is that the player moved on.
+                        if let Err(e) = view.player_mut().poll() {
+                            log::debug!("player: polling while hidden: {e}");
+                        }
+                    });
+                    // Brings the state up to date (the render syncs, and draws nothing).
+                    cx.notify();
+                    true
+                });
+                if !matches!(polled, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// The mini player was pressed at `at`, its top left at `from`.
+    fn mini_pressed(&mut self, at: gpui::Point<gpui::Pixels>, from: (f32, f32)) {
+        self.mini_press = Some(MiniPress { at, from, moved: false });
+    }
+
+    /// The pointer moved with the mini player pressed: past the drag distance, the player follows it.
+    fn mini_moved(&mut self, to: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(press) = self.mini_press.as_mut() else {
+            return;
+        };
+        let (dx, dy) = (f32::from(to.x - press.at.x), f32::from(to.y - press.at.y));
+        if !press.moved && dx.hypot(dy) < DRAG_DISTANCE {
+            return;
+        }
+        press.moved = true;
+        self.mini_dragged = Some((press.from.0 + dx, press.from.1 + dy));
+        cx.notify();
+    }
+
+    /// The press ended: a click (it didn't move) opens the full player.
+    fn mini_released(&mut self, cx: &mut Context<Self>) {
+        if let Some(press) = self.mini_press.take()
+            && !press.moved
+        {
+            cv_app_api::show_home(cx);
+        }
+    }
+
+    /// The mini player (`Main.qml:384-461`): bottom right until dragged, kept on the window and below the header; a
+    /// click opens the full player, × (on hover) stops playback.
+    fn mini(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let size = window.viewport_size();
+        let f = mini_frame(
+            f32::from(size.width),
+            f32::from(size.height),
+            self.mini_dragged,
+            f32::from(t.margin),
+            f32::from(t.header_height),
+        );
+        let this = cx.entity().downgrade();
+        let follow = canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let moved = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble && e.dragging() {
+                        // The player may be gone (quit).
+                        let _ = moved.update(cx, |core, cx| core.mini_moved(e.position, cx));
+                    }
+                });
+                let released = this.clone();
+                window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        let _ = released.update(cx, Self::mini_released);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
+        let close = cv_ui::bar_button("player-mini-close", cv_ui::Icon::X, px(14.), "Stop", cx)
+            .absolute()
+            .top(px(6.))
+            .right(px(6.))
+            .bg(cv_ui::faded(t.player_scrim_bottom, 0.8))
+            .opacity(0.)
+            .group_hover("player-mini", |s| s.opacity(1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|core, _, _, cx| {
+                core.close(cx);
+                core.send_later(cx);
+            }));
+        let mini = cv_ui::tracked_div("player-mini")
+            .group("player-mini")
+            .relative()
+            .w(px(f.width))
+            .h(px(f.height))
+            .rounded(t.radius_tile)
+            .overflow_hidden()
+            .bg(gpui::black())
+            .shadow_lg()
+            .cursor_pointer()
+            .children(self.video.clone())
+            .child(follow)
+            .child(close)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |core, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    core.mini_pressed(e.position, (f.x, f.y));
+                }),
+            );
+        div()
+            .size_full()
+            .child(deferred(anchored().position(gpui::point(px(f.x), px(f.y))).child(mini)))
+            .into_any_element()
     }
 
     /// Now, on the live clock.
@@ -579,7 +779,9 @@ impl PlayerCore {
         let id = self.fresh_id();
         self.state.opening = true;
         self.state.pending = Some(identity.clone());
-        self.state.mode = PlayerMode::Full;
+        // A new open shows the full player again (`Main.qml:415`).
+        self.shown = true;
+        cv_app_api::show_home(cx);
         self.events.push(PlayerEvent::Opening { id, identity });
         self.wants_focus = true;
         self.wake(cx);
@@ -1084,7 +1286,7 @@ impl PlayerCore {
 
     /// Shows or hides the player.
     pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        self.state.mode = if shown { PlayerMode::Full } else { PlayerMode::Hidden };
+        self.shown = shown;
         self.changed(cx);
     }
 
@@ -1613,10 +1815,8 @@ impl Render for PlayerCore {
         if cx.try_global::<StageCover>() != Some(&cover) {
             cx.set_global(cover);
         }
-        if self.state.mode == PlayerMode::Hidden {
-            self.send_later(cx);
-            // Nothing drawn, nothing to click: the stage shows through.
-            return div().into_any_element();
+        if let Some(small) = self.hidden_or_mini(window, cx) {
+            return small;
         }
         if std::mem::take(&mut self.wants_focus) {
             window.focus(&self.focus, cx);
@@ -1660,13 +1860,16 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleRecord, w, cx| core.run(Control::Record, w, cx)))
-            .on_action(cx.listener(|core, _: &CloseList, _, cx| {
+            .on_action(cx.listener(|core, _: &CloseList, window, cx| {
                 if core.dialogs.error.is_open() {
                     core.dismiss_error(cx);
                 } else if core.dialogs.open.is_open() {
                     core.dismiss_open_dialog(cx);
                 } else if core.list.is_some() {
                     core.close_list(cx);
+                } else if window.is_fullscreen() {
+                    // Esc leaves full screen first (`Main.qml:103-113`).
+                    window.toggle_fullscreen();
                 } else {
                     cx.propagate();
                 }
