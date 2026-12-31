@@ -82,7 +82,11 @@ actions!(
         /// Playback ▸ Next Chapter.
         NextChapter,
         /// Playback ▸ Previous Chapter.
-        PreviousChapter
+        PreviousChapter,
+        /// Video ▸ Snapshot.
+        Snapshot,
+        /// Video ▸ Fit to Screen.
+        FitToScreen
     ]
 );
 
@@ -92,6 +96,14 @@ actions!(
 pub struct SetSpeed {
     /// The speed.
     pub speed: f64,
+}
+
+/// Video ▸ Half, Normal or Double Size: the window sized to the video at this percent of its pixels.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct VideoSize {
+    /// 50, 100 or 200.
+    pub percent: u32,
 }
 
 /// Playback ▸ Chapter ▸ one, by its place in the list.
@@ -156,6 +168,7 @@ pub struct MenuView {
     chapters: Vec<String>,
     chapter: Option<usize>,
     ab: (bool, bool),
+    sized: bool,
 }
 
 impl MenuView {
@@ -186,6 +199,7 @@ impl MenuView {
             chapters: Vec::new(),
             chapter: None,
             ab: (false, false),
+            sized: state.video_size.is_some() && state.error.is_none(),
         }
     }
 
@@ -256,6 +270,25 @@ fn chapter_menu(view: &MenuView) -> MenuItem {
             MenuItem::action(title.clone(), GoToChapter { index }).checked(view.chapter == Some(index))
         })),
     )
+}
+
+/// Video: the window's sizes, full screen, snapshot and the picture's shape.
+fn video_menu(view: &MenuView) -> Menu {
+    let open = view.open;
+    Menu::new("Video").items([
+        MenuItem::action("Half Size", VideoSize { percent: 50 }).disabled(!view.sized),
+        MenuItem::action("Normal Size", VideoSize { percent: 100 }).disabled(!view.sized),
+        MenuItem::action("Double Size", VideoSize { percent: 200 }).disabled(!view.sized),
+        MenuItem::action("Fit to Screen", FitToScreen).disabled(!view.sized),
+        MenuItem::action("Full Screen", FullScreen).disabled(!open),
+        MenuItem::separator(),
+        MenuItem::action("Snapshot", Snapshot).disabled(!view.sized),
+        MenuItem::separator(),
+        shape_menu("Aspect Ratio", &ASPECTS, view.aspect, open, |name| {
+            Box::new(SetAspect { name })
+        }),
+        shape_menu("Crop", &CROPS, view.crop, open, |name| Box::new(SetCrop { name })),
+    ])
 }
 
 /// The player's menus for the menu bar.
@@ -347,14 +380,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::separator(),
             audio_tracks,
         ]),
-        Menu::new("Video").items([
-            MenuItem::action("Full Screen", FullScreen).disabled(!open),
-            MenuItem::separator(),
-            shape_menu("Aspect Ratio", &ASPECTS, view.aspect, open, |name| {
-                Box::new(SetAspect { name })
-            }),
-            shape_menu("Crop", &CROPS, view.crop, open, |name| Box::new(SetCrop { name })),
-        ]),
+        video_menu(view),
         Menu::new("Subtitles").items([
             MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
             subtitle_tracks,
@@ -382,6 +408,11 @@ fn bind_keys(cx: &mut App) {
                 KeyBinding::new(concat!($m, "-="), NormalSpeed, None),
                 KeyBinding::new(concat!($m, "-+"), Faster, None),
                 KeyBinding::new(concat!($m, "-j"), JumpToTime, None),
+                KeyBinding::new(concat!($alt_m, "-s"), Snapshot, None),
+                KeyBinding::new(concat!($m, "-0"), VideoSize { percent: 50 }, None),
+                KeyBinding::new(concat!($m, "-1"), VideoSize { percent: 100 }, None),
+                KeyBinding::new(concat!($m, "-2"), VideoSize { percent: 200 }, None),
+                KeyBinding::new(concat!($m, "-3"), FitToScreen, None),
                 KeyBinding::new(concat!("shift-", $m, "-o"), OpenFolder, None),
                 KeyBinding::new(concat!($m, "-left"), Previous, None),
                 KeyBinding::new(concat!($m, "-right"), Next, None),
@@ -502,6 +533,9 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
         .edit_view(|v| v.shuffle_repeat = !v.shuffle_repeat, cx));
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
     on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
+    on!(Snapshot, |h, a, cx| h.with_core(cx, PlayerCore::snapshot));
+    on!(FitToScreen, |h, a, cx| h.size_window(None, cx));
+    on!(VideoSize, |h, a, cx| h.size_window(Some(a.percent), cx));
     on!(JumpToTime, |h, a, cx| h.with_core(cx, PlayerCore::ask_jump));
     on!(AbLoopPress, |h, a, cx| h.with_core(cx, PlayerCore::press_ab));
     on!(NextChapter, |h, a, cx| h.with_core(cx, PlayerCore::next_chapter));

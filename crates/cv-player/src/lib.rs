@@ -149,6 +149,38 @@ impl PlayerHandle {
         self.core.update(cx, |core, cx| core.edit_playlist(edit, cx));
     }
 
+    /// Video ▸ Half/Normal/Double Size (`percent` of the video's pixels; the window's frame aside) or, with `None`,
+    /// Fit to Screen (the window zoomed to the screen). Not in full screen or with no picture.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "video sizes and percents are far below f32's exact range"
+    )]
+    pub fn size_window(&self, percent: Option<u32>, cx: &mut App) {
+        let Some((width, height)) = self.core.read(cx).state().video_size else {
+            return;
+        };
+        let Some(window) = cx.active_window() else {
+            return;
+        };
+        // The window may have closed meanwhile; nothing to size then.
+        let _ = window.update(cx, |_, window, _| {
+            if window.is_fullscreen() {
+                return;
+            }
+            match percent {
+                // Physical pixels: a "normal" picture is one video pixel per screen pixel.
+                Some(percent) => {
+                    let scale = window.scale_factor().max(1.0) * 100.0 / percent as f32;
+                    window.resize(gpui::size(
+                        gpui::px(width as f32 / scale),
+                        gpui::px(height as f32 / scale),
+                    ));
+                }
+                None => window.zoom_window(),
+            }
+        });
+    }
+
     /// Runs `f` on the core (the menus' actions that need no more).
     pub(crate) fn with_core(&self, cx: &mut App, f: impl FnOnce(&mut PlayerCore, &mut gpui::Context<PlayerCore>)) {
         self.core.update(cx, f);

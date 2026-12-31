@@ -389,6 +389,22 @@ fn player(client: &mut Client) -> Value {
 }
 
 /// Waits until `check` holds for the player's state, asking as it goes, up to `limit`.
+/// Waits until `check` holds for the whole app's state, asking as it goes, up to `limit`.
+fn state_until(client: &mut Client, limit: Duration, check: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + limit;
+    loop {
+        let state = client.ok("state", &[]).unwrap();
+        if check(&state) {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the app didn't get there in {limit:?}: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn player_until(client: &mut Client, limit: Duration, check: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + limit;
     loop {
@@ -1776,6 +1792,44 @@ fn chapters_jump_to_time_a_b_loop_and_next_frame_from_the_playback_menu() {
     player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") < 1500);
     client.ok("menu", &["Playback/A→B Loop: Clear"]).unwrap();
     assert_eq!(player(&mut client)["ab"], serde_json::json!([null, null]));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn a_snapshot_is_saved_as_a_picture_and_the_window_takes_the_videos_size() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    // Nothing showing: no picture to save, so Snapshot is greyed.
+    assert!(client.call("menu", &["Video/Snapshot"]).unwrap().is_err());
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| p["video_size"] == "320x180");
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("menu", &["Video/Snapshot"]).unwrap();
+    toast_until(&mut client, "Snapshot saved.", Duration::from_secs(10));
+    let shots: Vec<_> = std::fs::read_dir(home.path().join("snapshots"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(shots.len(), 1, "{shots:?}");
+    let png = std::fs::read(&shots[0]).unwrap();
+    assert!(png.starts_with(b"\x89PNG"), "a PNG");
+    assert!(shots[0].to_string_lossy().ends_with(".png"));
+    // Double Size: the window is the video's pixels twice over (in points: divided by the screen's scale).
+    client.ok("menu", &["Video/Double Size"]).unwrap();
+    let state = state_until(&mut client, Duration::from_secs(5), |s| {
+        let (w, h) = (
+            s["window"]["width"].as_f64().unwrap(),
+            s["window"]["height"].as_f64().unwrap(),
+        );
+        (w / h - 16.0 / 9.0).abs() < 0.02 && w < 700.0
+    });
+    let width = state["window"]["width"].as_f64().unwrap();
+    assert!([640.0, 320.0, 213.0].iter().any(|w| (width - w).abs() < 2.0), "{width}");
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

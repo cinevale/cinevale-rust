@@ -138,6 +138,25 @@ pub fn free_path(dir: &Path, title: &str, stamp: &LocalStamp) -> io::Result<Path
     Err(io::Error::other("no free recording name"))
 }
 
+/// Snapshots' folder in the app home, beside the recordings (pictures aren't recordings: the library doesn't list
+/// them).
+pub const SNAPSHOTS_DIR: &str = "snapshots";
+
+/// A free name for a snapshot of `title` taken at `stamp`: the recording's name as a `.png` (`… (2).png` and on when
+/// taken; a `.part` being written counts as taken).
+///
+/// # Errors
+/// When the folder can't be read, or after 100 names.
+pub fn free_snapshot_path(dir: &Path, title: &str, stamp: &LocalStamp) -> io::Result<PathBuf> {
+    for n in 1..=100 {
+        let path = dir.join(recording_file_name(title, stamp, n)).with_extension("png");
+        if !path.try_exists()? && !part_path(&path).try_exists()? {
+            return Ok(path);
+        }
+    }
+    Err(io::Error::other("no free snapshot name"))
+}
+
 /// gpui-video's name for a recording still being written.
 fn part_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -208,6 +227,23 @@ mod tests {
             started: UnixMillis(1_798_700_000_000),
             duration: 12.345_678,
         }
+    }
+
+    #[test]
+    fn a_snapshot_never_takes_a_name_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = free_snapshot_path(dir.path(), "Big Buck Bunny", &stamp()).unwrap();
+        assert_eq!(first.file_name().unwrap(), "Big Buck Bunny 2026-12-31 09.05.07.png");
+        std::fs::write(&first, b"theirs").unwrap();
+        let second = free_snapshot_path(dir.path(), "Big Buck Bunny", &stamp()).unwrap();
+        assert_eq!(
+            second.file_name().unwrap(),
+            "Big Buck Bunny 2026-12-31 09.05.07 (2).png"
+        );
+        std::fs::write(part_path(&second), b"").unwrap();
+        let third = free_snapshot_path(dir.path(), "Big Buck Bunny", &stamp()).unwrap();
+        assert_eq!(third.file_name().unwrap(), "Big Buck Bunny 2026-12-31 09.05.07 (3).png");
+        assert_eq!(std::fs::read(&first).unwrap(), b"theirs");
     }
 
     #[test]

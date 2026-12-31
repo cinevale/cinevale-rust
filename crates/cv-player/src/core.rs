@@ -274,6 +274,8 @@ pub struct PlayerCore {
     /// The open's chapters (read with its tracks) and its A→B loop.
     chapters: Vec<Chapter>,
     ab: AbLoop,
+    /// A snapshot being saved (owned: dropped with the core).
+    snapshot_task: Option<Task<()>>,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
     live: Option<LiveClock>,
     /// The live clock's zero.
@@ -393,6 +395,7 @@ impl PlayerCore {
             view: ViewFlags::default(),
             chapters: Vec::new(),
             ab: AbLoop::default(),
+            snapshot_task: None,
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -1375,6 +1378,51 @@ impl PlayerCore {
             self.with_player(cx, gpui_video::Player::step_frame);
             self.wake(cx);
         }
+    }
+
+    /// Video ▸ Snapshot (⌥⌘S): the picture showing, saved as a PNG in the snapshots folder off the UI thread; a
+    /// toast says where, with Show in folder.
+    pub(crate) fn snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self
+            .recordings
+            .as_ref()
+            .map(|d| d.with_file_name(record::SNAPSHOTS_DIR))
+        else {
+            cv_app_api::notify_user("Snapshots aren't ready yet. Try again in a moment.", cx);
+            return;
+        };
+        let Some(frame) = self.video.as_ref().and_then(|v| v.read(cx).player().current_frame()) else {
+            cv_app_api::notify_user("There's no picture to save yet.", cx);
+            return;
+        };
+        let title = self.state.media.as_ref().map_or_else(String::new, |m| m.title.clone());
+        let stamp = record::local_stamp();
+        self.snapshot_task = Some(cx.spawn(async move |_, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    record::make_dir(&dir)?;
+                    let path = record::free_snapshot_path(&dir, &title, &stamp)?;
+                    // Written beside it and renamed: never a half-written picture.
+                    frame.save_png(&path).map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>(path)
+                })
+                .await;
+            cx.update(|cx| match saved {
+                Ok(path) => {
+                    cv_app_api::notify_user_with(
+                        "Snapshot saved.",
+                        "Show in folder",
+                        move |cx| cx.reveal_path(&path),
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    log::warn!("player: snapshot: {e}");
+                    cv_app_api::notify_user("Couldn't save the snapshot. Check the home folder can be written.", cx);
+                }
+            });
+        }));
     }
 
     /// Playback ▸ A→B Loop: sets A, then B, then clears.
