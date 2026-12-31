@@ -1,51 +1,64 @@
-//! Settings: a title, a row of tabs, the open tab. A tab shows only when the build has something for it; features
-//! add theirs as they land. The base build has About.
+//! Settings: a title, a row of tabs, the open tab. A tab shows only when the build has something for it: features add
+//! theirs ([`cv_app_api::SettingsTabSpec`]), and About is always last.
 //!
-//! When the settings file couldn't be used as written, the page says what was done about it (AGENTS.md section 8).
+//! When the settings file couldn't be used as written, or a feature couldn't start, the page says so (AGENTS.md
+//! section 8).
 
+use cv_app_api::{SettingsTabSpec, ViewBuilder};
 use cv_ui::{Theme, faded};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyView, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 
-/// A Settings tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
-    /// The app, its licence and where it keeps its data.
+/// One tab: a feature's, built the first time it's opened, or About.
+enum Content {
+    Feature { build: ViewBuilder, view: Option<AnyView> },
     About,
 }
 
-impl Tab {
-    /// The tabs this build has, in order.
-    pub const ALL: &[Tab] = &[Tab::About];
-
-    fn title(self) -> &'static str {
-        match self {
-            Tab::About => "About",
-        }
-    }
+struct Tab {
+    title: SharedString,
+    content: Content,
 }
 
 /// The Settings page.
 pub struct SettingsPage {
-    tab: Tab,
+    tabs: Vec<Tab>,
+    open: usize,
     home: SharedString,
     problems: Vec<SharedString>,
 }
 
 impl SettingsPage {
-    /// The page for an app whose data is in `home`; `problems` are what loading the settings had to fix or refuse.
+    /// The page for an app whose data is in `home`, with the features' `tabs` (any order: sorted here) before About;
+    /// `problems` are what loading the settings or starting the features had to refuse.
     #[must_use]
-    pub fn new(home: SharedString, problems: Vec<SharedString>) -> Self {
+    pub fn new(home: SharedString, mut tabs: Vec<SettingsTabSpec>, problems: Vec<SharedString>) -> Self {
+        tabs.sort_by_key(|t| t.order);
+        let mut all: Vec<Tab> = tabs
+            .into_iter()
+            .map(|t| Tab {
+                title: t.title,
+                content: Content::Feature {
+                    build: t.view,
+                    view: None,
+                },
+            })
+            .collect();
+        all.push(Tab {
+            title: "About".into(),
+            content: Content::About,
+        });
         Self {
-            tab: Tab::ALL.first().copied().unwrap_or(Tab::About),
+            tabs: all,
+            open: 0,
             home,
             problems,
         }
     }
 
-    fn about(&self, cx: &Context<Self>) -> gpui::Div {
+    fn about(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let t = *Theme::get(cx);
         let para = |text: SharedString| div().text_size(t.font_body).text_color(t.text_secondary).child(text);
         div()
@@ -69,30 +82,48 @@ impl SettingsPage {
             .child(para(
                 "Be Vietnam Pro: SIL Open Font License 1.1. Phosphor icons: MIT License.".into(),
             ))
+            .into_any_element()
+    }
+
+    /// The open tab's content, building a feature's view the first time.
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(tab) = self.tabs.get_mut(self.open) else {
+            return div().into_any_element();
+        };
+        match &mut tab.content {
+            Content::Feature { build, view } => {
+                view.get_or_insert_with(|| build(window, cx)).clone().into_any_element()
+            }
+            Content::About => self.about(cx),
+        }
     }
 }
 
 impl Render for SettingsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
-        let tabs = Tab::ALL.iter().map(|&tab| {
-            let selected = tab == self.tab;
-            let hover = t.control_hover;
-            div()
-                .id(tab.title())
-                .px(px(16.))
-                .py(px(8.))
-                .rounded_full()
-                .cursor_pointer()
-                .text_size(t.font_body)
-                .when_selected(selected, &t)
-                .hover(move |s| s.bg(hover))
-                .child(tab.title())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = tab;
-                    cx.notify();
-                }))
-        });
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let hover = t.control_hover;
+                div()
+                    .id(("settings-tab", i))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(t.font_body)
+                    .when_selected(i == self.open, &t)
+                    .hover(move |s| s.bg(hover))
+                    .child(tab.title.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open = i;
+                        cx.notify();
+                    }))
+            })
+            .collect();
         let mut page = div()
             .id("settings")
             .size_full()
@@ -126,9 +157,7 @@ impl Render for SettingsPage {
                     ),
             );
         }
-        page.child(match self.tab {
-            Tab::About => self.about(cx),
-        })
+        page.child(self.content(window, cx))
     }
 }
 

@@ -768,13 +768,25 @@ name = "cv-app"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "cv-app-api",
  "cv-core",
  "cv-ui",
  "gpui",
  "gpui_platform",
  "log",
  "rustix",
+ "serde",
  "tempfile",
+]
+
+[[package]]
+name = "cv-app-api"
+version = "0.1.0"
+dependencies = [
+ "cv-core",
+ "cv-ui",
+ "gpui",
+ "thiserror 2.0.28",
 ]
 
 [[package]]

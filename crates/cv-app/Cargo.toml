@@ -13,12 +13,15 @@ name = "cinevale"
 path = "src/main.rs"
 
 [dependencies]
+cv-app-api = { path = "../cv-app-api" }
 cv-core = { path = "../cv-core" }
 cv-ui = { path = "../cv-ui" }
 # The log facade (the app's file logger is in src/logging.rs). Already in the tree through GPUI; MIT/Apache-2.0.
 log.workspace = true
 # Requests from later starts to the UI. Already in the tree through GPUI; MIT/Apache-2.0.
 async-channel.workspace = true
+# The demo feature's settings section.
+serde = { workspace = true, optional = true }
 gpui.workspace = true
 gpui_platform.workspace = true
 
@@ -35,13 +38,15 @@ gpui_platform = { workspace = true, features = ["x11", "wayland"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 
-# Build features (AGENTS.md section 3): none yet. `cargo build` is the base player; each feature added later is an
-# optional dependency here, named as in communications/plans/app/README.md.
+# Build features (AGENTS.md section 3). `cargo build` is the base player; each feature is an optional dependency
+# here, named as in communications/plans/app/README.md, and one line in src/features.rs.
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
 default = []
+# Development only, never in a build for users: a feature that uses every part of the feature contract.
+demo = ["dep:serde"]
 
 [lints]
 workspace = true
