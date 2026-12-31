@@ -62,6 +62,8 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+# `cargo fuzz` and `scripts/fuzz.sh` build with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

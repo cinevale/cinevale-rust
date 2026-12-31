@@ -268,6 +268,17 @@ fn next_hop(current: &Url, location: Option<&HeaderValue>, request: &Request) ->
     Ok(next)
 }
 
+/// The redirect check for the fuzz targets (`fuzz/`), which drive it with any start address and `Location` bytes.
+/// Only in builds made with `--cfg fuzzing`.
+///
+/// # Errors
+/// As a redirect that may not be followed.
+#[cfg(fuzzing)]
+pub fn next_hop_for_fuzzing(location: &[u8], request: &Request) -> Result<Url, NetError> {
+    let location = HeaderValue::from_bytes(location).ok();
+    next_hop(&request.url, location.as_ref(), request)
+}
+
 async fn run(client: Client, request: Request) -> Result<Response, NetError> {
     let mut url = request.url.clone();
     let mut hops: u8 = 0;

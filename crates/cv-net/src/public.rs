@@ -48,8 +48,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     if seg[0] == 0x2002 {
         return is_public_v4(embedded_v4(seg[1], seg[2]));
     }
-    // Global unicast is 2000::/3; within it, documentation (2001:db8::/32) and Teredo (2001::/32) aren't public.
-    (seg[0] & 0xe000) == 0x2000 && !(seg[0] == 0x2001 && (seg[1] == 0x0db8 || seg[1] == 0))
+    // Global unicast is 2000::/3; within it, IETF protocol assignments (2001::/23: Teredo, benchmarking...) and
+    // documentation (2001:db8::/32, 3fff::/20) aren't public.
+    (seg[0] & 0xe000) == 0x2000
+        && !(seg[0] == 0x2001 && (seg[1] < 0x0200 || seg[1] == 0x0db8))
+        && !(seg[0] == 0x3fff && seg[1] < 0x1000)
 }
 
 /// The IPv4 address carried in two IPv6 segments.
@@ -115,6 +118,19 @@ impl Resolve for PublicResolver {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_name_that_resolves_to_a_private_address_is_refused_by_the_resolver() {
+        // Passes the name check (it has a dot), resolves (offline) to loopback: the resolver refuses it.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let name: Name = "127.0.0.1".parse().unwrap();
+        assert!(is_public_name(name.as_str()));
+        let err = rt.block_on(PublicResolver.resolve(name)).err().unwrap();
+        assert!(err.downcast_ref::<NotPublic>().is_some(), "{err}");
+    }
+
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
@@ -127,6 +143,9 @@ mod tests {
             "8.8.8.8",
             "2606:4700:4700::1111",
             "2a00:1450:4001:80b::200e",
+            // Just outside the blocked 2001::/23 and 3fff::/20.
+            "2001:200::1",
+            "3fff:1000::1",
         ] {
             assert!(is_public_ip(ip(p)), "{p}");
         }
@@ -160,6 +179,13 @@ mod tests {
             "ff02::1",
             "2001:db8::1",
             "2001:0::1",
+            // The rest of 2001::/23 (IETF protocol assignments: benchmarking 2001:2::/48 and others), and the
+            // documentation block 3fff::/20. Found by the public_address fuzz target.
+            "2001:1:db8::1:0:1",
+            "2001:2::1",
+            "2001:1ff:ffff::1",
+            "3fff::1",
+            "3fff:fff:ffff::1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.0.1",
             "64:ff9b::a00:1",
