@@ -368,6 +368,25 @@ mod tests {
     }
 
     #[test]
+    fn a_feature_added_to_the_build_later_gets_its_migrations_then() {
+        let (_dir, path) = scratch();
+        assert!(Db::open(&path, &[ONE]).unwrap().close());
+        // The next build has the second feature: only its migration runs, and its table is there.
+        let db = Db::open(&path, &[ONE, TWO]).unwrap();
+        assert_eq!(applied(&db), ["t/0001-thing", "t/0002-other"]);
+        let tables: i64 = db
+            .call_blocking(|c| {
+                c.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('thing', 'other')",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(tables, 2);
+    }
+
+    #[test]
     fn duplicate_migration_ids_are_refused() {
         let (_dir, path) = scratch();
         let again = Migration {

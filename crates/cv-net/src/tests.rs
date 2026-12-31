@@ -38,7 +38,7 @@ fn answer(path: &str, port: u16) -> Option<Vec<u8>> {
             &format!("Location: http://localhost:{port}/ok\r\nContent-Length: 0\r\n"),
             b"",
         ),
-        "/silent" => return None,
+        "/silent" | "/drip" => return None,
         _ => head("404 Not Found", "Content-Length: 0\r\n", b""),
     })
 }
@@ -62,6 +62,14 @@ fn serve(stream: TcpStream, port: u16, held: &Mutex<Vec<TcpStream>>) {
         .next()
         .unwrap_or("/")
         .to_owned();
+    if path == "/drip" {
+        // A reply that never ends: one byte every 50 ms, for as long as the client listens.
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+        while stream.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return;
+    }
     match answer(&path, port) {
         Some(reply) => {
             let _ = stream.write_all(&reply);
@@ -153,6 +161,22 @@ fn a_silent_server_times_out() {
     )
     .unwrap();
     assert_eq!(fetch(&rt, request).err(), Some(NetError::Timeout));
+}
+
+#[test]
+fn a_reply_that_drips_forever_times_out() {
+    let (rt, s) = (runtime(), Pretend::start());
+    let request = Request::get(
+        &s.url("/drip"),
+        1_000_000,
+        Duration::from_millis(300),
+        Reach::UserConfigured,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(fetch(&rt, request).err(), Some(NetError::Timeout));
+    // The limit is on the whole request, not each read: bytes still arriving don't keep it alive.
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
 }
 
 #[test]

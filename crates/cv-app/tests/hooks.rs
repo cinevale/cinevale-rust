@@ -102,17 +102,8 @@ fn the_hooks_drive_the_app_like_a_user() {
         .collect();
     assert!(elements.contains(&"settings-tab-0"), "{elements:?}");
     client.ok("wait", &["page==settings", "5s"]).unwrap();
-    client.ok("key", &["escape"]).unwrap();
-    client.ok("wait", &["page==home", "5s"]).unwrap();
 
-    // An element that isn't on screen is an error, not a click somewhere else.
-    let err = client.call("click", &["settings-tab-0"]).unwrap().unwrap_err();
-    assert!(err.contains("not") || err.contains("no element"), "{err}");
-    // A wait that isn't met says what the state was.
-    let err = client.call("wait", &["page==settings", "200ms"]).unwrap().unwrap_err();
-    assert!(err.contains("\"page\":\"home\""), "{err}");
-
-    // A screenshot is a PNG of the window's size.
+    // A screenshot of Settings is a PNG of the window's size.
     let shot = home.path().join("shot.png");
     let info = client.ok("screenshot", &[shot.to_str().unwrap()]).unwrap();
     let bytes = std::fs::read(&shot).unwrap();
@@ -126,6 +117,16 @@ fn the_hooks_drive_the_app_like_a_user() {
         (info["width"].clone(), info["height"].clone())
     );
     assert!(w > 100 && h > 100);
+
+    client.ok("key", &["escape"]).unwrap();
+    client.ok("wait", &["page==home", "5s"]).unwrap();
+
+    // An element that isn't on screen is an error, not a click somewhere else.
+    let err = client.call("click", &["settings-tab-0"]).unwrap().unwrap_err();
+    assert!(err.contains("not") || err.contains("no element"), "{err}");
+    // A wait that isn't met says what the state was.
+    let err = client.call("wait", &["page==settings", "200ms"]).unwrap().unwrap_err();
+    assert!(err.contains("\"page\":\"home\""), "{err}");
 
     #[cfg(feature = "demo")]
     {
@@ -221,4 +222,72 @@ fn sigterm_runs_the_quit_order() {
 #[test]
 fn sigint_runs_the_quit_order() {
     quits_in_order_on("INT");
+}
+
+/// Starts the app, makes a request to a server that never answers and holds the database thread for `busy_ms`, then
+/// quits. Returns how long the quit took, the exit status, the log and whether the database's write-ahead log is
+/// left. (`foundation/PLAN.md` §7: quit while each kind of task runs.)
+#[cfg(feature = "demo")]
+fn quit_while_busy(busy_ms: u64) -> Option<(Duration, std::process::ExitStatus, String, bool)> {
+    if !has_display() {
+        return None;
+    }
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", silent.local_addr().unwrap());
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+
+    client.ok("demo.hang_net", &[&url]).unwrap();
+    // The request reached the server, which never answers. (Kept open until the test ends.)
+    silent.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _held = loop {
+        match silent.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("the request never arrived: {e}"),
+        }
+    };
+    client.ok("demo.busy_db", &[&busy_ms.to_string()]).unwrap();
+    client.ok("wait", &["features.demo.database_busy==true", "5s"]).unwrap();
+
+    let started = Instant::now();
+    let _ = client.call("quit", &[]);
+    let status = app.wait_exit(Duration::from_secs(30));
+    let took = started.elapsed();
+    let log = std::fs::read_to_string(home.path().join("logs").join("cinevale.log")).unwrap();
+    Some((took, status, log, home.path().join("library.db-wal").exists()))
+}
+
+#[cfg(feature = "demo")]
+#[test]
+fn quitting_waits_for_a_short_database_call_and_drops_a_hanging_request() {
+    let Some((took, status, log, wal_left)) = quit_while_busy(1500) else {
+        return;
+    };
+    assert!(status.success(), "{status:?}\n{log}");
+    assert!(
+        log.contains("stopped demo") && log.contains("Cinevale quitting"),
+        "{log}"
+    );
+    assert!(!log.contains("didn't close in time"), "{log}");
+    assert!(!wal_left, "the database wasn't closed");
+    // The call's 1.5 s, plus a little: the hanging request doesn't hold the quit up.
+    assert!(took < Duration::from_secs(6), "{took:?}\n{log}");
+}
+
+#[cfg(feature = "demo")]
+#[test]
+fn a_stuck_database_call_cant_hold_up_quitting() {
+    let Some((took, status, log, _)) = quit_while_busy(60_000) else {
+        return;
+    };
+    assert!(status.success(), "{status:?}\n{log}");
+    assert!(log.contains("the database didn't close in time"), "{log}");
+    assert!(log.contains("Cinevale quitting"), "{log}");
+    // The database's close bound (5 s) and the runtime's (2 s), plus a little.
+    assert!(took < Duration::from_secs(12), "{took:?}\n{log}");
 }

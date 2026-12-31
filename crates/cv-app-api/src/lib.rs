@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
-pub use cv_net::Net;
+pub use cv_net::{Net, NetError, Reach, Redirects, Request, Response};
 use gpui::{App, SharedString};
 
 pub use cv_db::{Db, DbError, Migration};

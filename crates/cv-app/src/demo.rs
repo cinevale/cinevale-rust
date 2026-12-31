@@ -67,6 +67,9 @@ const MIGRATIONS: &[Migration] = &[Migration {
 #[derive(Default)]
 pub struct Demo {
     db: RefCell<Option<Db>>,
+    /// Work started by the test commands (a database call, a request), owned here like a real feature's work.
+    #[cfg(feature = "test-hooks")]
+    test_work: test_work::TestWork,
 }
 
 impl Feature for Demo {
@@ -80,6 +83,8 @@ impl Feature for Demo {
 
     fn init(&self, ctx: &mut InitContext<'_>, _cx: &mut App) -> Result<(), InitError> {
         *self.db.borrow_mut() = ctx.db.cloned();
+        #[cfg(feature = "test-hooks")]
+        self.test_work.set_net(ctx.net.cloned());
         let (settings, fixes) = ctx.settings.section::<DemoSettings>();
         for fix in fixes {
             log::warn!("{fix}");
@@ -130,11 +135,16 @@ impl Feature for Demo {
 
     fn shutdown(&self, _cx: &mut App) {
         log::info!("demo: shutting down");
+        #[cfg(feature = "test-hooks")]
+        self.test_work.stop();
     }
 
     #[cfg(feature = "test-hooks")]
     fn hook_state(&self, _cx: &App) -> Option<cv_app_api::serde_json::Value> {
-        Some(cv_app_api::serde_json::json!({ "database": self.db.borrow().is_some() }))
+        Some(cv_app_api::serde_json::json!({
+            "database": self.db.borrow().is_some(),
+            "database_busy": self.test_work.database_busy(),
+        }))
     }
 
     #[cfg(feature = "test-hooks")]
@@ -142,9 +152,19 @@ impl Feature for Demo {
         &self,
         name: &str,
         args: &[String],
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<Result<cv_app_api::serde_json::Value, String>> {
-        (name == "echo").then(|| Ok(cv_app_api::serde_json::json!(args)))
+        use cv_app_api::serde_json::json;
+        let arg = || args.first().map_or("", String::as_str);
+        Some(match name {
+            "echo" => Ok(json!(args)),
+            "busy_db" => {
+                let db = self.db.borrow().clone();
+                self.test_work.busy_database(db, arg(), cx).map(|()| json!(null))
+            }
+            "hang_net" => self.test_work.hang_request(arg(), cx).map(|()| json!(null)),
+            _ => return None,
+        })
     }
 }
 
@@ -213,6 +233,79 @@ impl Render for DemoPage {
                     .text_color(t.text_tertiary)
                     .child(format!("Opened {n} times (from the database)."))
             }))
+    }
+}
+
+/// Work the end-to-end tests start, to quit while it runs (`cv-app/tests/hooks.rs`). Test builds only.
+#[cfg(feature = "test-hooks")]
+mod test_work {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use cv_app_api::{Db, Net, Reach, Request};
+    use gpui::{App, Task};
+
+    /// Owner: the demo feature; its tasks are dropped with it, at quit.
+    #[derive(Default)]
+    pub struct TestWork {
+        net: RefCell<Option<Net>>,
+        busy: Arc<AtomicBool>,
+        tasks: RefCell<Vec<Task<()>>>,
+    }
+
+    impl TestWork {
+        pub fn set_net(&self, net: Option<Net>) {
+            *self.net.borrow_mut() = net;
+        }
+
+        /// Drops the tasks: what waits on them stops waiting (the work itself is stopped by its owner: the
+        /// database thread finishes the call, the runtime drops the request).
+        pub fn stop(&self) {
+            self.tasks.borrow_mut().clear();
+        }
+
+        /// Whether a `busy_db` call is running on the database thread now.
+        pub fn database_busy(&self) -> bool {
+            self.busy.load(Ordering::SeqCst)
+        }
+
+        /// Holds the database thread for `ms` milliseconds.
+        pub fn busy_database(&self, db: Option<Db>, ms: &str, cx: &mut App) -> Result<(), String> {
+            let db = db.ok_or("no database")?;
+            let ms: u64 = ms
+                .parse()
+                .map_err(|_| format!("busy_db takes milliseconds, not {ms:?}"))?;
+            let busy = self.busy.clone();
+            self.tasks.borrow_mut().push(cx.background_executor().spawn(async move {
+                let result = db
+                    .call(move |_| {
+                        busy.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(ms));
+                        busy.store(false, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await;
+                if let Err(e) = result {
+                    log::info!("demo: busy_db: {e}");
+                }
+            }));
+            Ok(())
+        }
+
+        /// Starts a request to `url` (a server that never answers, in the tests).
+        pub fn hang_request(&self, url: &str, cx: &mut App) -> Result<(), String> {
+            let net = self.net.borrow().clone().ok_or("no network")?;
+            let request =
+                Request::get(url, 1024, Duration::from_secs(300), Reach::UserConfigured).map_err(|e| e.to_string())?;
+            self.tasks.borrow_mut().push(cx.background_executor().spawn(async move {
+                if let Err(e) = net.fetch(request).await {
+                    log::info!("demo: hang_net: {e}");
+                }
+            }));
+            Ok(())
+        }
     }
 }
 
