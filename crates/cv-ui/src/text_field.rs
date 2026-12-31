@@ -263,6 +263,8 @@ impl TextField {
         cx.emit(TextFieldEvent::Submitted(self.buffer.text().to_owned().into()));
     }
 
+    // macOS only: elsewhere GPUI has no character palette (the call is deprecated there and does nothing).
+    #[cfg(target_os = "macos")]
     #[allow(clippy::unused_self, reason = "GPUI action listeners take &mut self")]
     fn show_character_palette(&mut self, _: &ShowCharacterPalette, w: &mut Window, _: &mut Context<Self>) {
         w.show_character_palette();
@@ -444,11 +446,12 @@ impl Render for TextField {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::show_character_palette))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move));
+        #[cfg(target_os = "macos")]
+        let field = field.on_action(cx.listener(Self::show_character_palette));
         field
             .h(t.button_height)
             .w_full()
