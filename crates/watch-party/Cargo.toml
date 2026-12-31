@@ -1,0 +1,42 @@
+[package]
+name = "cv-watch-party"
+description = "Cinevale's watch-party feature: the room's transports (peeroxide and an in-memory test network) and the install identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cv-core = { path = "../cv-core" }
+cv-room-protocol = { path = "../room-protocol" }
+thiserror.workspace = true
+# `sync` for the in-memory network's channels, `io-util` for peeroxide's split link halves.
+tokio = { workspace = true, features = ["sync", "io-util"] }
+peeroxide.workspace = true
+# The link halves' types (peeroxide hands out its DHT's encrypted streams); the same packages peeroxide builds.
+peeroxide-dht.workspace = true
+libudx.workspace = true
+# Transport keys are the room key pairs cv-room-protocol derives.
+ed25519-dalek.workspace = true
+# The in-memory network's handshake hashes.
+blake2.workspace = true
+# The identity seed, from the OS's random source.
+getrandom.workspace = true
+# identity.key is JSON (PLAN.md section 3.12).
+serde.workspace = true
+serde_json.workspace = true
+# Wiping the identity file's bytes once read.
+zeroize = { workspace = true, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+# Opening identity.key without following a symbolic link or blocking on a FIFO, without `unsafe` here.
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

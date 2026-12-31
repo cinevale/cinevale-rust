@@ -78,6 +78,15 @@ ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"
 # unassigned characters and combining marks, which std doesn't expose (it has only whitespace and alphanumerics). New
 # to the tree; yeslogic, Apache-2.0, pure Rust, no_std, no dependencies, one lookup table (Unicode 16).
 unicode-general-category = "1.1"
+# Rooms' network (watch-party): our peeroxide fork, the Rust hyperswarm the C++ app's rooms spoke, at the room-gaps
+# head (key firewall, message cap, addresses on dialled and hole-punched links). std has no P2P networking. New to the
+# tree with its DHT and UDX crates and their RustCrypto ciphers (chacha20poly1305, xsalsa20poly1305 and their parts,
+# ed25519's pkcs8 with der, spki, base64ct, const-oid), if-addrs, rand_core 0.6 and windows-sys 0.59; all MIT or
+# Apache-2.0 (if-addrs MIT or BSD-3-Clause), pure Rust.
+peeroxide = { git = "https://github.com/cinevale/peeroxide", rev = "6f419ff419acc6430bd8103c45cbe57cda9f67c9" }
+# The same fork's DHT and UDX crates: the types of a link's halves, and in tests a bootstrap node on 127.0.0.1.
+peeroxide-dht = { git = "https://github.com/cinevale/peeroxide", rev = "6f419ff419acc6430bd8103c45cbe57cda9f67c9" }
+libudx = { git = "https://github.com/cinevale/peeroxide", rev = "6f419ff419acc6430bd8103c45cbe57cda9f67c9" }
 
 # Tests only.
 tempfile = "3"
