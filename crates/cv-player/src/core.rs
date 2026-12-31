@@ -665,19 +665,29 @@ impl PlayerCore {
     /// A recording was finished: says how it went.
     fn recording_settled(&mut self, key: u64, settled: record::Settled, cx: &mut Context<Self>) {
         self.finishing.remove(&key);
-        let (file, message) = match settled {
-            record::Settled::Saved(path) => (Some(path), "Recording saved in the recordings folder."),
-            record::Settled::Nothing => (None, "Nothing could be recorded from this stream."),
+        let file = match settled {
+            record::Settled::Saved(path) => {
+                // "Recording saved. Click to open the folder." (`PlayerView.qml:34-41`): the button shows the file.
+                let shown = path.clone();
+                cv_app_api::notify_user_with(
+                    "Recording saved.",
+                    "Show in folder",
+                    move |cx| cx.reveal_path(&shown),
+                    cx,
+                );
+                Some(path)
+            }
+            record::Settled::Nothing => {
+                cv_app_api::notify_user("Nothing could be recorded from this stream.", cx);
+                None
+            }
             record::Settled::Failed(why) => {
                 log::warn!("player: the recording couldn't be saved: {why}");
-                (
-                    None,
-                    "Couldn't save the recording. Check that there's space on the disk.",
-                )
+                cv_app_api::notify_user("Couldn't save the recording. Check that there's space on the disk.", cx);
+                None
             }
         };
         self.events.push(PlayerEvent::RecordingSaved { file });
-        cv_app_api::notify_user(message, cx);
         self.send_later(cx);
     }
 

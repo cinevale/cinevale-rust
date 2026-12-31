@@ -23,7 +23,7 @@ pub use test_ids::tracked_div;
 pub use text_buffer::{DEFAULT_MAX_CHARS, SECRET_DOT, TextBuffer};
 pub use text_field::{TextField, TextFieldEvent};
 pub use theme::{Theme, faded};
-pub use toast::{MAX_WAITING, ToastQueue, Toasts};
+pub use toast::{MAX_WAITING, Toast, ToastQueue, ToastRun, Toasts};
 pub use tooltip::Tooltip;
 
 /// Sets up the look for the whole app: the theme and the font.

@@ -1157,6 +1157,11 @@ fn recording_saves_a_file_and_its_note_and_ends_with_what_plays() {
         p["recording"] == false && p["finishing"] == 0
     });
     toast_until(&mut client, "Recording saved", Duration::from_secs(10));
+    // Its button shows the file in the folder (not clicked here: it would open the file manager).
+    assert!(
+        on_screen(&mut client, "toast-action"),
+        "the toast's Show in folder button"
+    );
     let files = saved_until(home.path(), 1, Duration::from_secs(10));
     let note_name = files
         .iter()

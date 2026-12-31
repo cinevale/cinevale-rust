@@ -99,13 +99,27 @@ pub fn show_home(cx: &mut gpui::App) {
 
 /// Short messages for the user from any feature (a subtitle file that couldn't be read, a recording saved), shown by
 /// the shell as toasts in order. Add with [`notify_user`]; the shell takes them as they arrive.
-#[derive(Debug, Clone, Default)]
-pub struct Notices(pub Vec<gpui::SharedString>);
+#[derive(Clone, Default)]
+pub struct Notices(pub Vec<cv_ui::Toast>);
 
 impl gpui::Global for Notices {}
 
 /// Shows `message` to the user as a toast.
 pub fn notify_user(message: impl Into<gpui::SharedString>, cx: &mut gpui::App) {
-    let message = message.into();
-    cx.default_global::<Notices>().0.push(message);
+    cx.default_global::<Notices>().0.push(cv_ui::Toast {
+        message: message.into(),
+        action: None,
+    });
+}
+
+/// Shows `message` as a toast with a button labelled `label` that runs `run` (the toast closes after).
+pub fn notify_user_with(
+    message: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    run: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    cx.default_global::<Notices>()
+        .0
+        .push(cv_ui::Toast::with_action(message, label, run));
 }

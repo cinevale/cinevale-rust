@@ -4,26 +4,87 @@
 //! The rules live in [`ToastQueue`] (plain Rust, tested without a window); [`Toasts`] shows it in GPUI.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, div, px,
+    App, Context, FontWeight, IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _,
+    Styled, Task, Window, div, px,
 };
 
 use crate::assets::{FONT_FAMILY, Icon};
-use crate::button::{IconButtonSize, icon_button};
+use crate::button::{ButtonKind, IconButtonSize, button, icon_button};
 use crate::theme::Theme;
 
 /// The most messages waiting behind the one showing. When full, the oldest waiting one is dropped: newer news
 /// matters more, and a burst of errors mustn't queue for minutes.
 pub const MAX_WAITING: usize = 8;
 
+/// A toast: its message and, maybe, a button that does something ("Show in folder").
+#[derive(Clone)]
+pub struct Toast {
+    /// What it says.
+    pub message: SharedString,
+    /// Its button, if any: the label and what a click runs (the toast closes after).
+    pub action: Option<(SharedString, ToastRun)>,
+}
+
+/// What a toast's button runs.
+pub type ToastRun = Rc<dyn Fn(&mut App)>;
+
+impl Toast {
+    /// A toast with a button labelled `label` that runs `run`.
+    pub fn with_action(
+        message: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        run: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            action: Some((label.into(), Rc::new(run))),
+        }
+    }
+}
+
+impl PartialEq for Toast {
+    /// The same words and button label: a repeat, whatever the button runs.
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message && self.action.as_ref().map(|(l, _)| l) == other.action.as_ref().map(|(l, _)| l)
+    }
+}
+
+impl std::fmt::Debug for Toast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Toast")
+            .field("message", &self.message)
+            .field("action", &self.action.as_ref().map(|(l, _)| l))
+            .finish()
+    }
+}
+
+impl From<SharedString> for Toast {
+    fn from(message: SharedString) -> Self {
+        Self { message, action: None }
+    }
+}
+
+impl From<&'static str> for Toast {
+    fn from(message: &'static str) -> Self {
+        SharedString::from(message).into()
+    }
+}
+
+impl From<String> for Toast {
+    fn from(message: String) -> Self {
+        SharedString::from(message).into()
+    }
+}
+
 /// One toast at a time, the rest waiting in order.
 #[derive(Debug, Clone)]
 pub struct ToastQueue {
-    showing: Option<(SharedString, Instant)>,
-    waiting: VecDeque<SharedString>,
+    showing: Option<(Toast, Instant)>,
+    waiting: VecDeque<Toast>,
     time: Duration,
 }
 
@@ -39,7 +100,7 @@ impl ToastQueue {
     }
 
     /// Adds a message. The same message as the one showing, or the last waiting, isn't repeated.
-    pub fn push(&mut self, message: impl Into<SharedString>, now: Instant) {
+    pub fn push(&mut self, message: impl Into<Toast>, now: Instant) {
         let message = message.into();
         let repeat = self.showing.as_ref().is_some_and(|(m, _)| *m == message) && self.waiting.is_empty()
             || self.waiting.back() == Some(&message);
@@ -59,7 +120,13 @@ impl ToastQueue {
     /// The message showing, if any.
     #[must_use]
     pub fn current(&self) -> Option<&SharedString> {
-        self.showing.as_ref().map(|(m, _)| m)
+        self.showing.as_ref().map(|(t, _)| &t.message)
+    }
+
+    /// The toast showing, with its button.
+    #[must_use]
+    pub fn current_toast(&self) -> Option<&Toast> {
+        self.showing.as_ref().map(|(t, _)| t)
     }
 
     /// Moves on when the toast showing has had its time. Returns whether anything changed.
@@ -112,7 +179,7 @@ impl Toasts {
     }
 
     /// Shows `message` now, or after the ones before it.
-    pub fn show(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn show(&mut self, message: impl Into<Toast>, cx: &mut Context<Self>) {
         self.queue.push(message, Instant::now());
         self.schedule(cx);
         cx.notify();
@@ -141,9 +208,19 @@ impl Toasts {
 impl Render for Toasts {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
-        let Some(message) = self.queue.current().cloned() else {
+        let Some(toast) = self.queue.current_toast().cloned() else {
             return div();
         };
+        let action = toast.action.map(|(label, run)| {
+            button("toast-action", label, None, ButtonKind::Secondary, cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    run(cx);
+                    this.queue.dismiss(Instant::now());
+                    this.schedule(cx);
+                    cx.notify();
+                },
+            ))
+        });
         div()
             .absolute()
             .bottom(t.margin)
@@ -170,7 +247,8 @@ impl Render for Toasts {
                     .font_family(FONT_FAMILY)
                     .text_size(t.font_body)
                     .font_weight(FontWeight::NORMAL)
-                    .child(message)
+                    .child(toast.message)
+                    .children(action)
                     .child(
                         icon_button("toast-close", Icon::X, IconButtonSize::Normal, "Close", cx).on_click(cx.listener(
                             |this, _, _, cx| {
@@ -189,6 +267,30 @@ mod tests {
     use super::*;
 
     const FIVE: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_toast_keeps_its_button_and_a_button_makes_it_a_different_toast() {
+        let t0 = Instant::now();
+        let mut q = ToastQueue::new(FIVE);
+        q.push(Toast::with_action("Recording saved.", "Show in folder", |_| {}), t0);
+        q.push("Recording saved.", t0);
+        let showing = q.current_toast().unwrap();
+        assert_eq!(showing.action.as_ref().map(|(l, _)| l.as_ref()), Some("Show in folder"));
+        assert!(q.tick(t0 + FIVE));
+        assert!(
+            q.current_toast().unwrap().action.is_none(),
+            "the plain one wasn't taken for a repeat"
+        );
+        q.push(
+            Toast::with_action("Recording saved.", "Show in folder", |_| {}),
+            t0 + FIVE,
+        );
+        q.push(
+            Toast::with_action("Recording saved.", "Show in folder", |_| {}),
+            t0 + FIVE,
+        );
+        assert_eq!(q.waiting.len(), 1, "the same toast with the same button is a repeat");
+    }
 
     #[test]
     fn one_toast_at_a_time_each_for_its_time() {
@@ -227,8 +329,8 @@ mod tests {
             q.push(format!("error {i}"), t0);
         }
         assert_eq!(q.waiting.len(), MAX_WAITING);
-        assert_eq!(q.waiting.front().map(SharedString::as_ref), Some("error 12"));
-        assert_eq!(q.waiting.back().map(SharedString::as_ref), Some("error 19"));
+        assert_eq!(q.waiting.front().map(|t| t.message.as_ref()), Some("error 12"));
+        assert_eq!(q.waiting.back().map(|t| t.message.as_ref()), Some("error 19"));
     }
 
     #[test]

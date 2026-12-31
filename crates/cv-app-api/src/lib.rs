@@ -25,7 +25,7 @@ pub use serde_json;
 pub use services::{ServiceError, Services};
 pub use ui::{
     HeaderButton, Notices, PageId, PageSpec, SettingsTabSpec, ShowHome, StageCover, StagePage, UiContributions,
-    ViewBuilder, notify_user, show_home,
+    ViewBuilder, notify_user, notify_user_with, show_home,
 };
 
 /// What [`Feature::init`] gets.
