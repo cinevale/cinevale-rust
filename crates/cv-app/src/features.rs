@@ -17,7 +17,7 @@ pub fn built() -> Vec<Rc<dyn Feature>> {
         // The player is always built, and first: the others find it as a service.
         Rc::new(cv_player::PlayerFeature::default()),
         #[cfg(feature = "demo")]
-        Rc::new(crate::demo::Demo::default()),
+        Rc::new(crate::demo::Demo::from_env()),
     ]
 }
 

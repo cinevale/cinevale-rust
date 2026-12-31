@@ -64,6 +64,11 @@ impl App {
         )
     }
 
+    /// Starts the app with the demo feature standing in for a room (`control` or `watch`).
+    fn start_in_demo_room(home: &Path, mode: &str) -> Self {
+        Self::launch_with(home, Screen::shared(), &[("CINEVALE_DEMO_SYNC", mode)])
+    }
+
     /// Starts the app with the menu bar drawn in its window, as on Linux and Windows.
     fn start_with_menu_bar(home: &Path) -> Self {
         Self::launch_with(home, Screen::shared(), &[("CINEVALE_MENU_BAR", "1")])
@@ -2020,6 +2025,55 @@ fn the_pause_screen_shows_after_its_delay_untouched_and_a_touch_takes_it_away() 
     client.ok("hover", &["player"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["pause_screen"] == false);
     client.ok("player.play", &[]).unwrap();
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
+    if !has_display() {
+        return;
+    }
+    // Controlling: Space, the seek bar's skips and the speed go to the room, which applies them back.
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start_in_demo_room(home.path(), "control");
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("key", &["space"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
+    client.ok("key", &["space"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == true);
+    client.ok("menu", &["Playback/Playback Speed/1.5×"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 1.5);
+    let calls = client.ok("state", &[]).unwrap()["features"]["demo"]["room_calls"].clone();
+    assert_eq!(calls, serde_json::json!(["play", "pause", "rate 1.5"]));
+    // Next Frame would put this viewer out of step: refused, saying so.
+    client.ok("key", &["e"]).unwrap();
+    toast_until(&mut client, "out of step", Duration::from_secs(5));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    // Watching: refused with the room's notice; the player doesn't play.
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start_in_demo_room(home.path(), "watch");
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("key", &["space"]).unwrap();
+    toast_until(
+        &mut client,
+        "Only the host controls playback here.",
+        Duration::from_secs(5),
+    );
+    assert_eq!(player(&mut client)["paused"], true);
+    let calls = client.ok("state", &[]).unwrap()["features"]["demo"]["room_calls"].clone();
+    assert_eq!(calls, serde_json::json!([]));
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

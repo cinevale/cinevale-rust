@@ -527,19 +527,13 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(OpenLink, |h, a, cx| h.show_open_dialog(cx));
     on!(AddSubtitleFile, |h, a, cx| h.menu_subtitle_file(cx));
     on!(Stop, |h, a, cx| h.stop(cx));
-    on!(PlayPause, |h, a, cx| {
-        if h.state(cx).paused {
-            h.play(cx);
-        } else {
-            h.pause(cx);
-        }
-    });
+    on!(PlayPause, |h, a, cx| h.with_core(cx, PlayerCore::user_play_pause));
     on!(Record, |h, a, cx| h.menu_record(cx));
     on!(Slower, |h, a, cx| h.step_speed(-1, cx));
-    on!(NormalSpeed, |h, a, cx| {
+    on!(NormalSpeed, |h, a, cx| h.with_core(cx, |core, cx| {
         // In range: 1 is.
-        let _ = h.set_speed(1.0, cx);
-    });
+        let _ = core.user_speed(1.0, cx);
+    }));
     on!(Faster, |h, a, cx| h.step_speed(1, cx));
     on!(JumpForward, |h, a, cx| h.skip(cv_player_rules::limits::SKIP, cx));
     on!(JumpBack, |h, a, cx| h.skip(-cv_player_rules::limits::SKIP, cx));
@@ -557,8 +551,11 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
     });
     on!(FullScreen, |h, a, cx| h.toggle_fullscreen(cx));
     on!(SetSpeed, |h, a, cx| {
-        // From the presets: in range.
-        let _ = h.set_speed(a.speed, cx);
+        let speed = a.speed;
+        h.with_core(cx, move |core, cx| {
+            // From the presets: in range.
+            let _ = core.user_speed(speed, cx);
+        });
     });
     on!(SelectAudio, |h, a, cx| {
         if let Err(e) = h.select_audio(a.id, cx) {

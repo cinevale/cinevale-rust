@@ -70,6 +70,91 @@ pub struct Demo {
     /// Work started by the test commands (a database call, a request), owned here like a real feature's work.
     #[cfg(feature = "test-hooks")]
     test_work: test_work::TestWork,
+    /// The room stand-in, in test builds with `CINEVALE_DEMO_SYNC` set.
+    #[cfg(feature = "test-hooks")]
+    room: Option<Rc<DemoRoom>>,
+}
+
+impl Demo {
+    /// The demo, with the room stand-in when `CINEVALE_DEMO_SYNC` asks for it (test builds).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            #[cfg(feature = "test-hooks")]
+            room: DemoRoom::from_env(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A stand-in for a room (`watch-party`), for testing that the player sends the user's playback to one
+/// (`CINEVALE_DEMO_SYNC=control`: it notes each call and applies it to the player, as a room does; `watch`: this
+/// viewer may not control).
+#[cfg(feature = "test-hooks")]
+pub struct DemoRoom {
+    control: bool,
+    calls: RefCell<Vec<String>>,
+    player: RefCell<Option<Rc<dyn cv_app_api::player::PlayerApi>>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl DemoRoom {
+    fn from_env() -> Option<Rc<Self>> {
+        let mode = std::env::var("CINEVALE_DEMO_SYNC").ok()?;
+        Some(Rc::new(Self {
+            control: mode == "control",
+            calls: RefCell::new(Vec::new()),
+            player: RefCell::new(None),
+        }))
+    }
+
+    fn note(&self, call: String) -> Option<Rc<dyn cv_app_api::player::PlayerApi>> {
+        self.calls.borrow_mut().push(call);
+        self.player.borrow().clone()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl cv_app_api::player::PlaybackSync for DemoRoom {
+    fn play(&self, cx: &mut App) {
+        if let Some(player) = self.note("play".to_owned()) {
+            player.play(cx);
+        }
+    }
+
+    fn pause(&self, cx: &mut App) {
+        if let Some(player) = self.note("pause".to_owned()) {
+            player.pause(cx);
+        }
+    }
+
+    fn seek(&self, to: std::time::Duration, cx: &mut App) {
+        if let Some(player) = self.note(format!("seek {}", to.as_millis())) {
+            player.seek(to, cv_app_api::player::SeekMode::Exact, cx);
+        }
+    }
+
+    fn set_rate(&self, rate: f64, cx: &mut App) {
+        if let Some(player) = self.note(format!("rate {rate}")) {
+            // A rate the player gave: in range.
+            let _ = player.set_speed(rate, cx);
+        }
+    }
+
+    fn sync_to_host(&self, _cx: &mut App) {
+        self.calls.borrow_mut().push("sync".to_owned());
+    }
+
+    fn view(&self, _cx: &App) -> cv_app_api::player::SyncView {
+        cv_app_api::player::SyncView {
+            playing: false,
+            rate: 1.0,
+            can_control: self.control,
+            can_sync_to_host: false,
+            notice: (!self.control).then(|| "Only the host controls playback here.".to_owned()),
+            open_hint: None,
+        }
+    }
 }
 
 /// The pause screen's card, as `media-library` will give one: what's playing, a fact, an overview.
@@ -110,12 +195,22 @@ impl Feature for Demo {
         }
         ctx.services
             .provide_many::<dyn cv_app_api::player::PauseScreenSource>(Rc::new(DemoPauseCard));
+        #[cfg(feature = "test-hooks")]
+        if let Some(room) = &self.room {
+            ctx.services
+                .provide::<dyn cv_app_api::player::PlaybackSync>(room.clone())
+                .map_err(|e| InitError(e.to_string().into()))?;
+        }
         ctx.services
             .provide::<dyn Greeting>(Rc::new(SettingsGreeting(settings.greeting.into())))
             .map_err(|e| InitError(e.to_string().into()))
     }
 
     fn ui(&self, services: &Services) -> UiContributions {
+        #[cfg(feature = "test-hooks")]
+        if let Some(room) = &self.room {
+            *room.player.borrow_mut() = services.get::<dyn cv_app_api::player::PlayerApi>();
+        }
         let Some(greeting) = services.get::<dyn Greeting>() else {
             return UiContributions::default();
         };
@@ -167,6 +262,7 @@ impl Feature for Demo {
         Some(cv_app_api::serde_json::json!({
             "database": self.db.borrow().is_some(),
             "database_busy": self.test_work.database_busy(),
+            "room_calls": self.room.as_ref().map(|r| r.calls.borrow().clone()),
         }))
     }
 

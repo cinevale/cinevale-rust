@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use cv_app_api::player::{
     CachePolicy, FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PauseCard,
-    PauseScreenSource, PlayerError, PlayerEvent, PlayerFailure, PlayerListener, PlayerMode, PlayerState, RecordKind,
-    RecordingState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
+    PauseScreenSource, PlaybackSync, PlayerError, PlayerEvent, PlayerFailure, PlayerListener, PlayerMode, PlayerState,
+    RecordKind, RecordingState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
 };
 use cv_app_api::{StageCover, StagePage};
 use cv_core::error::UserMessage;
@@ -296,6 +296,8 @@ pub struct PlayerCore {
     card_task: Option<Task<()>>,
     pause_timer: Option<Task<()>>,
     pause_showing: bool,
+    /// A room (`PlaybackSync`): the user's play, pause, seek and speed go to it instead.
+    sync: Option<Rc<dyn PlaybackSync>>,
     /// A snapshot being saved (owned: dropped with the core).
     snapshot_task: Option<Task<()>>,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
@@ -441,6 +443,7 @@ impl PlayerCore {
             card_task: None,
             pause_timer: None,
             pause_showing: false,
+            sync: None,
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -645,7 +648,7 @@ impl PlayerCore {
         };
         if let Some(&speed) = next {
             // A preset: in range.
-            let _ = self.set_speed(speed, cx);
+            let _ = self.user_speed(speed, cx);
             self.send_later(cx);
         }
     }
@@ -1502,7 +1505,7 @@ impl PlayerCore {
 
     /// Playback ▸ Next Frame (E): paused, one frame on.
     pub(crate) fn step_frame(&mut self, cx: &mut Context<Self>) {
-        if self.state.open.is_some() && self.live.is_none() {
+        if self.state.open.is_some() && self.live.is_none() && !self.room_refuses(cx) {
             self.with_player(cx, gpui_video::Player::step_frame);
             self.wake(cx);
         }
@@ -1551,6 +1554,75 @@ impl PlayerCore {
                 }
             });
         }));
+    }
+
+    /// The room that takes the user's play, pause, seek and speed, if a feature gives one.
+    pub(crate) fn set_sync(&mut self, sync: Option<Rc<dyn PlaybackSync>>) {
+        self.sync = sync;
+    }
+
+    /// For a user's action on playback: the room to send it to (`Some`), the player itself (`None`), or refused
+    /// (`Err`, with the room's notice shown) when this viewer can't control playback.
+    fn route(&self, cx: &mut Context<Self>) -> Result<Option<Rc<dyn PlaybackSync>>, ()> {
+        let Some(sync) = self.sync.clone() else {
+            return Ok(None);
+        };
+        let view = sync.view(cx);
+        if view.can_control {
+            return Ok(Some(sync));
+        }
+        cv_app_api::notify_user(
+            view.notice
+                .unwrap_or_else(|| "Only the host can control playback in this room.".to_owned()),
+            cx,
+        );
+        Err(())
+    }
+
+    /// A user's play or pause (the bar, Space, the menu).
+    pub(crate) fn user_play_pause(&mut self, cx: &mut Context<Self>) {
+        if self.state.open.is_none() {
+            return;
+        }
+        let paused = self.state.paused;
+        match self.route(cx) {
+            // After this update: the room calls the player back.
+            Ok(Some(sync)) => cx.defer(move |cx| if paused { sync.play(cx) } else { sync.pause(cx) }),
+            Ok(None) if paused => self.play(cx),
+            Ok(None) => self.pause(cx),
+            Err(()) => {}
+        }
+    }
+
+    /// A user's seek (the seek bar, the skips, chapters, Jump to Time).
+    pub(crate) fn user_seek(&mut self, to: Duration, cx: &mut Context<Self>) {
+        match self.route(cx) {
+            Ok(Some(sync)) => cx.defer(move |cx| sync.seek(to, cx)),
+            Ok(None) => self.seek(to, SeekMode::Exact, cx),
+            Err(()) => {}
+        }
+    }
+
+    /// A user's speed (the list, the menu).
+    pub(crate) fn user_speed(&mut self, speed: f64, cx: &mut Context<Self>) -> Result<(), PlayerError> {
+        if !(SPEED_RANGE.0..=SPEED_RANGE.1).contains(&speed) {
+            return Err(PlayerError::OutOfRange);
+        }
+        match self.route(cx) {
+            Ok(Some(sync)) => cx.defer(move |cx| sync.set_rate(speed, cx)),
+            Ok(None) => return self.set_speed(speed, cx),
+            Err(()) => {}
+        }
+        Ok(())
+    }
+
+    /// Whether a room refuses a local-only extra (Next Frame, A→B Loop): it would put this viewer out of step. Says
+    /// so when it does.
+    fn room_refuses(&self, cx: &mut Context<Self>) -> bool {
+        if self.sync.is_some() {
+            cv_app_api::notify_user("Not in a room: it would put you out of step with the others.", cx);
+        }
+        self.sync.is_some()
     }
 
     /// The features' pause screen card sources.
@@ -1618,6 +1690,7 @@ impl PlayerCore {
     }
 
     /// Whether the pause screen shows (the test hooks).
+    #[cfg(feature = "test-hooks")]
     pub(crate) fn pause_showing(&self) -> bool {
         self.pause_showing
     }
@@ -1640,13 +1713,14 @@ impl PlayerCore {
     }
 
     /// The subtitle delay, in ms.
+    #[cfg(feature = "test-hooks")]
     pub(crate) fn subtitle_delay(&self) -> i64 {
         self.subtitle_delay
     }
 
     /// Playback ▸ A→B Loop: sets A, then B, then clears.
     pub(crate) fn press_ab(&mut self, cx: &mut Context<Self>) {
-        if self.state.open.is_some() && self.live.is_none() {
+        if self.state.open.is_some() && self.live.is_none() && !self.room_refuses(cx) {
             self.ab.press(self.state.position);
             self.refresh_menus_if_changed(cx);
             cx.notify();
@@ -1656,21 +1730,21 @@ impl PlayerCore {
     /// Playback ▸ Chapter ▸ one, by its place in the list.
     pub(crate) fn go_to_chapter(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(start) = self.chapters.get(index).map(|c| c.start) {
-            self.seek(start, SeekMode::Exact, cx);
+            self.user_seek(start, cx);
         }
     }
 
     /// Playback ▸ Next Chapter.
     pub(crate) fn next_chapter(&mut self, cx: &mut Context<Self>) {
         if let Some(start) = crate::extras::next_chapter(&self.chapter_starts(), self.state.position) {
-            self.seek(start, SeekMode::Exact, cx);
+            self.user_seek(start, cx);
         }
     }
 
     /// Playback ▸ Previous Chapter.
     pub(crate) fn previous_chapter(&mut self, cx: &mut Context<Self>) {
         if let Some(start) = crate::extras::previous_chapter(&self.chapter_starts(), self.state.position) {
-            self.seek(start, SeekMode::Exact, cx);
+            self.user_seek(start, cx);
         }
     }
 
@@ -1693,7 +1767,7 @@ impl PlayerCore {
         match crate::extras::parse_time(&text) {
             Some(to) if to <= duration => {
                 self.dialogs.jump.owner_hidden();
-                self.seek(to, SeekMode::Exact, cx);
+                self.user_seek(to, cx);
                 self.wants_focus = true;
             }
             Some(_) => {
@@ -2041,7 +2115,7 @@ impl PlayerCore {
             seconds
         };
         let to = (self.state.position.as_secs_f64() + seconds).max(0.0);
-        self.seek(Duration::try_from_secs_f64(to).unwrap_or_default(), SeekMode::Exact, cx);
+        self.user_seek(Duration::try_from_secs_f64(to).unwrap_or_default(), cx);
     }
 
     /// The live minute bar was set to `at` (0 is a minute behind, 1 is live): there, within what's cached.
@@ -2050,7 +2124,7 @@ impl PlayerCore {
         let value = f64::from(at.clamp(0.0, 1.0)) * cv_player_rules::limits::LIVE_REWIND;
         if let Some(step) = self.live.as_mut().and_then(|clock| clock.bar_seek(value, back, now)) {
             let to = (self.state.position.as_secs_f64() + step).max(0.0);
-            self.seek(Duration::try_from_secs_f64(to).unwrap_or_default(), SeekMode::Exact, cx);
+            self.user_seek(Duration::try_from_secs_f64(to).unwrap_or_default(), cx);
             self.send_later(cx);
         }
     }
@@ -2160,7 +2234,7 @@ impl PlayerCore {
         let result = match pick {
             Pick::Audio(id) => self.select_audio(id, cx),
             Pick::Subtitle(id) => self.select_subtitle(id, cx),
-            Pick::Speed(speed) => self.set_speed(speed, cx),
+            Pick::Speed(speed) => self.user_speed(speed, cx),
             Pick::Aspect(shape) => {
                 self.set_aspect(shape, cx);
                 Ok(())
@@ -2251,15 +2325,7 @@ impl PlayerCore {
     /// Runs a control or key, then shows the controls.
     pub(crate) fn run(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
         match control {
-            Control::PlayPause => {
-                if self.state.open.is_some() {
-                    if self.state.paused {
-                        self.play(cx);
-                    } else {
-                        self.pause(cx);
-                    }
-                }
-            }
+            Control::PlayPause => self.user_play_pause(cx),
             Control::Back => self.skip(-SKIP, cx),
             Control::Forward => self.skip(SKIP, cx),
             Control::VolumeUp => self.set_volume(self.state.volume.saturating_add(VOLUME_STEP), cx),
@@ -2339,7 +2405,7 @@ impl PlayerCore {
         if let Some(at) = self.seek_drag.take()
             && let Some(length) = self.state.duration
         {
-            self.seek(length.mul_f32(at), SeekMode::Exact, cx);
+            self.user_seek(length.mul_f32(at), cx);
             self.send_later(cx);
         }
     }

@@ -46,6 +46,8 @@ pub struct PlayerHandle {
     link_handlers: RefCell<Vec<Rc<dyn LinkHandler>>>,
     /// The features' pause screen cards, handed over the same way.
     pause_sources: RefCell<Vec<Rc<dyn cv_app_api::player::PauseScreenSource>>>,
+    /// A room that takes the user's playback actions, handed over the same way.
+    sync: RefCell<Option<Rc<dyn cv_app_api::player::PlaybackSync>>>,
 }
 
 impl PlayerHandle {
@@ -56,6 +58,7 @@ impl PlayerHandle {
             next_listener: Cell::new(0),
             link_handlers: RefCell::new(Vec::new()),
             pause_sources: RefCell::new(Vec::new()),
+            sync: RefCell::new(None),
         }
     }
 
@@ -65,6 +68,9 @@ impl PlayerHandle {
         let handlers = std::mem::take(&mut *self.link_handlers.borrow_mut());
         if !handlers.is_empty() {
             self.core.update(cx, |core, _| core.set_link_handlers(handlers));
+        }
+        if let Some(sync) = self.sync.borrow_mut().take() {
+            self.core.update(cx, |core, _| core.set_sync(Some(sync)));
         }
         let sources = std::mem::take(&mut *self.pause_sources.borrow_mut());
         if !sources.is_empty() {
@@ -435,6 +441,7 @@ impl Feature for PlayerFeature {
         let sources = services.all::<dyn cv_app_api::player::PauseScreenSource>();
         let pause_screen = !sources.is_empty();
         *handle.pause_sources.borrow_mut() = sources;
+        *handle.sync.borrow_mut() = services.get::<dyn cv_app_api::player::PlaybackSync>();
         let tab_player = Rc::clone(&handle);
         let menu_player = Rc::clone(&handle);
         UiContributions {
