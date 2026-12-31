@@ -60,6 +60,10 @@ A feature implements `cv_app_api::Feature`:
 - **Services:** a feature offers something to others by registering a trait object in `init`
   (`services.provide::<dyn Trait>(rc)`), and others find it by the trait (`services.get::<dyn Trait>()`). The trait
   lives in `cv-app-api`, so users don't depend on the provider's crate.
+- **Playing video** goes through `cv_app_api::player::PlayerApi`: open a `Source` with `OpenOptions`, control it, read
+  its `PlayerState`, subscribe to its events. Every open has an `OpenId`; a call with an older one is refused
+  (`Overtaken`), so a late answer can't act on the next video. Tests use `player::fake::FakePlayer` (dev-dependency
+  feature `fake-player`). Rooms take the bar's play, pause, seek and speed by providing `PlaybackSync`.
 - **Requests** go through `Net::fetch` with a `Request` that states its size limit, timeout and reach
   (`Reach::PublicOnly` for anything the user didn't aim at a server of their own).
 

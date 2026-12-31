@@ -8,6 +8,7 @@
 //! Features never import each other's crates (except where one implies another): they talk through service traits
 //! registered in [`Services`].
 
+pub mod player;
 mod services;
 mod ui;
 

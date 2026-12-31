@@ -12,15 +12,21 @@ publish.workspace = true
 cv-core = { path = "../cv-core" }
 cv-db = { path = "../cv-db" }
 cv-net = { path = "../cv-net" }
+cv-player-rules = { path = "../cv-player-rules" }
 tokio.workspace = true
 cv-ui = { path = "../cv-ui" }
 gpui.workspace = true
 thiserror.workspace = true
 serde_json = { workspace = true, optional = true }
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [features]
 # The test hooks' part of the contract (never in a build for users).
 test-hooks = ["dep:serde_json", "cv-ui/test-hooks"]
+# `player::fake::FakePlayer`, for other crates' tests (dev-dependencies only; never in a build for users).
+fake-player = []
 
 [lints]
 workspace = true

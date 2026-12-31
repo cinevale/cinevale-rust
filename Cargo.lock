@@ -1056,6 +1056,7 @@ dependencies = [
  "cv-core",
  "cv-db",
  "cv-net",
+ "cv-player-rules",
  "cv-ui",
  "gpui",
  "serde_json",
