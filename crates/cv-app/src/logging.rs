@@ -1,5 +1,6 @@
-//! The app's log: `<home>/logs/cinevale.log`, one line per message, every line scrubbed (secrets and URL query
-//! values hidden, AGENTS.md section 5), rotated at [`MAX_LOG_BYTES`] keeping one previous file.
+//! The app's log: `<home>/logs/cinevale.log`, one line per message (the app's own at the chosen level, other
+//! libraries' warnings and errors only), every line scrubbed (secrets and URL query values hidden, AGENTS.md
+//! section 5), rotated at [`MAX_LOG_BYTES`] keeping one previous file.
 //!
 //! Messages go to a writer thread through a bounded queue, so logging never makes the UI thread wait on the disk.
 //! When the queue is full the newest messages are dropped and counted (a flood mustn't slow the app); the count is
@@ -99,6 +100,14 @@ fn open_append(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
+/// Whether a message is logged: the app's own code at the chosen level, other libraries only warnings and errors
+/// (they're chatty: zbus logs every handshake at info).
+#[must_use]
+pub fn allowed(target: &str, level: log::Level, max: log::LevelFilter) -> bool {
+    let ours = target == "cinevale" || target.starts_with("cinevale::") || target.starts_with("cv_");
+    level <= max && (ours || level <= log::Level::Warn)
+}
+
 /// One log line: `2026-12-31T07:00:00.123Z INFO target: message`, scrubbed, on one line.
 #[must_use]
 pub fn format_line(at: UnixMillis, level: log::Level, target: &str, message: &str) -> String {
@@ -125,7 +134,7 @@ struct Logger {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= self.level
+        allowed(metadata.target(), metadata.level(), self.level)
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -230,6 +239,27 @@ mod tests {
             "first\nsecond",
         );
         assert_eq!(line, "2026-12-31T06:47:34.123Z WARN cv_app: first second");
+    }
+
+    #[test]
+    fn other_libraries_log_only_warnings_and_errors() {
+        use log::{Level, LevelFilter};
+        assert!(allowed("cinevale::features", Level::Info, LevelFilter::Info));
+        assert!(allowed("cv_core::settings", Level::Info, LevelFilter::Info));
+        assert!(!allowed(
+            "zbus::connection::handshake::common",
+            Level::Info,
+            LevelFilter::Info
+        ));
+        assert!(allowed("zbus::connection", Level::Warn, LevelFilter::Info));
+        assert!(allowed("gpui", Level::Error, LevelFilter::Info));
+        // Asking for more (CINEVALE_LOG=debug) shows more of ours, not the libraries' chatter.
+        assert!(allowed("cinevale", Level::Debug, LevelFilter::Debug));
+        assert!(!allowed("zbus", Level::Debug, LevelFilter::Debug));
+        // Nothing passes the chosen level.
+        assert!(!allowed("cinevale", Level::Debug, LevelFilter::Info));
+        // A name that only starts like ours isn't ours.
+        assert!(!allowed("cinevalex", Level::Info, LevelFilter::Info));
     }
 
     #[test]
