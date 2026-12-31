@@ -33,6 +33,7 @@ use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
 use crate::lists::{self, BUTTONS, List, Pick};
 use crate::menus::MenuView;
+use crate::playlist::{AtEnd, Entry, Playlist, Repeat};
 use crate::record;
 use cv_ui::Theme;
 use gpui::{
@@ -105,6 +106,16 @@ pub enum Control {
     ToggleRemaining,
     /// Start or stop recording.
     Record,
+    /// The playlist's previous item.
+    Previous,
+    /// The playlist's next item.
+    Next,
+    /// Random on or off.
+    Random,
+    /// Repeat off → All → One → off.
+    Repeat,
+    /// The playlist panel shown or not.
+    Playlist,
 }
 
 /// The controls' state, for the test hooks.
@@ -246,6 +257,16 @@ pub struct PlayerCore {
     settings: PlayerSettings,
     /// What the menu bar last showed of the player.
     menu_view: Option<crate::menus::MenuView>,
+    /// The playlist, and the open that's its current item (only that one moves it on at its end).
+    playlist: Playlist,
+    queued_from: Option<OpenId>,
+    /// Open Folder's dialog and listing, a playlist file's size being read, what's next after an end: owned, and
+    /// dropped (cancelled) with the core.
+    folder_prompt: Option<Task<()>>,
+    entry_stat: Option<Task<()>>,
+    after_end: Option<Task<()>>,
+    /// The View menu's switches.
+    view: ViewFlags,
     /// The live clock of a live stream (`PLAN.md` §3.4); `None` for anything else.
     live: Option<LiveClock>,
     /// The live clock's zero.
@@ -276,6 +297,27 @@ struct MiniPress {
 const DRAG_DISTANCE: f32 = 10.0;
 /// How often a player that isn't drawn is polled.
 const HIDDEN_POLL: Duration = Duration::from_millis(100);
+
+/// Where a user's open goes in the playlist.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Queue {
+    /// At the end, as the current item.
+    Add,
+    /// It is this item.
+    Entry(usize),
+}
+
+/// The View menu's switches (per session, as VLC's toolbars).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent switches")]
+pub struct ViewFlags {
+    /// Previous and Next on the bar.
+    pub previous_next: bool,
+    /// Shuffle and Repeat on the bar.
+    pub shuffle_repeat: bool,
+    /// The playlist panel.
+    pub playlist: bool,
+}
 
 /// A recording running.
 struct Recording {
@@ -336,6 +378,12 @@ impl PlayerCore {
             unchecked: None,
             settings: PlayerSettings::default(),
             menu_view: None,
+            playlist: Playlist::new(u64::try_from(now().0).unwrap_or(1)),
+            queued_from: None,
+            folder_prompt: None,
+            entry_stat: None,
+            after_end: None,
+            view: ViewFlags::default(),
             live: None,
             epoch: Instant::now(),
             live_tick: None,
@@ -545,9 +593,33 @@ impl PlayerCore {
         }
     }
 
+    /// The item ended: its recording stops, and the playlist moves on if it's from there.
+    fn on_ended(&mut self, id: OpenId, cx: &mut Context<Self>) {
+        self.ended = true;
+        self.events.push(PlayerEvent::Ended { id });
+        // At the end of the file, the recording ends (`MpvPlayer.cpp:1335-1336`).
+        self.stop_recording(cx);
+        // From the playlist: what comes next, once this update is over.
+        if self.queued_from == Some(id) {
+            match self.playlist.at_end() {
+                AtEnd::Play(index) => {
+                    self.after_end = Some(cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |core, cx| core.play_entry(index, cx));
+                    }));
+                }
+                AtEnd::Quit => {
+                    self.after_end = Some(cx.spawn(async move |_, cx| {
+                        cx.update(|cx| cx.quit());
+                    }));
+                }
+                AtEnd::Stop => {}
+            }
+        }
+    }
+
     /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
     fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
-        let menus = MenuView::of(&self.state);
+        let menus = MenuView::of(&self.state, &self.playlist, self.view);
         if self.menu_view.as_ref() != Some(&menus) {
             self.menu_view = Some(menus);
             cv_app_api::refresh_menus(cx);
@@ -1147,7 +1219,7 @@ impl PlayerCore {
             let result = match handlers.iter().find(|h| h.claims(&text)) {
                 Some(handler) => handler.open(&text, cx),
                 None => this
-                    .update(cx, |core, cx| core.open_pasted(&text, cx))
+                    .update(cx, |core, cx| core.open_pasted(&text, Queue::Add, cx))
                     .unwrap_or(Ok(())),
             };
             // The player may be gone (quit).
@@ -1157,7 +1229,7 @@ impl PlayerCore {
 
     /// A pasted link, opened as a stream: checked (`StreamUrl`), named and judged live as the C++ app did
     /// (`PlayerControl.cpp:136-157`); it plays once open.
-    pub(crate) fn open_pasted(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), UserMessage> {
+    pub(crate) fn open_pasted(&mut self, text: &str, queue: Queue, cx: &mut Context<Self>) -> Result<(), UserMessage> {
         let url = StreamUrl::parse(text).map_err(|e| UserMessage::just(e.to_string()))?;
         let link = classify_link(&url);
         let mut options = OpenOptions::new(cv_app_api::player::MediaIdentity::Link, link.title);
@@ -1167,8 +1239,133 @@ impl PlayerCore {
         }
         options.play_when_open = true;
         self.open(&Source::Url(url), options, cx)
-            .map(|_| ())
+            .map(|_| self.queue_opened(queue, Entry::Link(text.to_owned())))
             .map_err(|e| UserMessage::just(e.to_string()))
+    }
+
+    /// An open the user made (or the playlist's): it's the playlist's current item from now on.
+    fn queue_opened(&mut self, queue: Queue, entry: Entry) {
+        let index = match queue {
+            Queue::Add => self.playlist.push(entry),
+            Queue::Entry(index) => index,
+        };
+        self.playlist.set_current(index);
+        self.queued_from = Some(self.last);
+    }
+
+    /// Plays the playlist's item at `index` (a file's size read off the UI thread first).
+    pub(crate) fn play_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.playlist.items().get(index).cloned() else {
+            return;
+        };
+        match entry {
+            Entry::File(path) => {
+                let asked_after = self.last;
+                let stat_path = path.clone();
+                self.entry_stat = Some(cx.spawn(async move |this, cx| {
+                    let size = cx
+                        .background_executor()
+                        .spawn(async move { std::fs::metadata(&stat_path).map(|m| m.len()) })
+                        .await;
+                    // The player may be gone (quit).
+                    let _ = this.update(cx, |core, cx| {
+                        core.open_chosen_file(path, size, asked_after, Queue::Entry(index), cx);
+                    });
+                }));
+            }
+            Entry::Link(url) => {
+                if let Err(e) = self.open_pasted(&url, Queue::Entry(index), cx) {
+                    cv_app_api::notify_user(e.what, cx);
+                }
+                self.send_later(cx);
+            }
+        }
+    }
+
+    /// Playback ▸ Next.
+    pub(crate) fn play_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.playlist.next() {
+            self.play_entry(index, cx);
+        }
+    }
+
+    /// Playback ▸ Previous.
+    pub(crate) fn play_previous(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.playlist.previous() {
+            self.play_entry(index, cx);
+        }
+    }
+
+    /// The playlist, for the panel, the menus and the hooks.
+    pub(crate) fn playlist(&self) -> &Playlist {
+        &self.playlist
+    }
+
+    /// Changes the playlist's modes (Random, Repeat, Quit after Playback) or removes an item.
+    pub(crate) fn edit_playlist(&mut self, edit: impl FnOnce(&mut Playlist), cx: &mut Context<Self>) {
+        edit(&mut self.playlist);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+        cx.notify();
+    }
+
+    /// View ▸ Show Previous & Next Buttons, Show Shuffle & Repeat Buttons, Show Playlist.
+    pub(crate) fn edit_view(&mut self, edit: impl FnOnce(&mut ViewFlags), cx: &mut Context<Self>) {
+        edit(&mut self.view);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+        cx.notify();
+    }
+
+    /// The View menu's switches.
+    pub(crate) fn view(&self) -> ViewFlags {
+        self.view
+    }
+
+    /// File ▸ Open Folder…: its videos (listed and sorted off the UI thread) replace the playlist and the first plays.
+    pub(crate) fn ask_folder(&mut self, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            starting_directory: None,
+            prompt: Some("Open Folder".into()),
+            filters: Vec::new(),
+        });
+        self.folder_prompt = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |core, cx| core.open_folder(dir, cx));
+        }));
+    }
+
+    /// Lists `dir`'s videos off the UI thread, then plays them as the playlist.
+    pub(crate) fn open_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let listing = cx.background_executor().spawn(async move {
+            std::fs::read_dir(&dir).map(|entries| {
+                crate::playlist::videos_in(
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                        .map(|e| e.path())
+                        .collect(),
+                )
+            })
+        });
+        self.folder_prompt = Some(cx.spawn(async move |this, cx| {
+            let videos = listing.await;
+            let _ = this.update(cx, |core, cx| match videos {
+                Ok(videos) if !videos.is_empty() => {
+                    core.playlist.replace(videos.into_iter().map(Entry::File).collect());
+                    core.play_entry(0, cx);
+                }
+                Ok(_) => cv_app_api::notify_user("There are no videos in that folder.", cx),
+                Err(e) => {
+                    log::warn!("player: open folder: {e}");
+                    cv_app_api::notify_user("Couldn't read that folder. Check that it's still there.", cx);
+                }
+            });
+        }));
     }
 
     /// The test hooks' `open`: `text` in the link field of the showing Open dialog, then Play.
@@ -1226,7 +1423,9 @@ impl PlayerCore {
                 .background_executor()
                 .spawn(async move { std::fs::metadata(&stat_path).map(|m| m.len()) })
                 .await;
-            let _ = this.update(cx, |core, cx| core.open_chosen_file(path, size, asked_after, cx));
+            let _ = this.update(cx, |core, cx| {
+                core.open_chosen_file(path, size, asked_after, Queue::Add, cx);
+            });
         }));
     }
 
@@ -1237,6 +1436,7 @@ impl PlayerCore {
         path: PathBuf,
         size: std::io::Result<u64>,
         asked_after: OpenId,
+        queue: Queue,
         cx: &mut Context<Self>,
     ) {
         if self.last != asked_after {
@@ -1265,8 +1465,9 @@ impl PlayerCore {
             },
             title,
         );
-        if self.open(&Source::File(path), options, cx).is_ok() {
+        if self.open(&Source::File(path.clone()), options, cx).is_ok() {
             self.dialogs.open.owner_hidden();
+            self.queue_opened(queue, Entry::File(path));
         }
         self.send_later(cx);
     }
@@ -1658,6 +1859,20 @@ impl PlayerCore {
                     cv_app_api::notify_user(e.what, cx);
                 }
             }
+            Control::Previous => self.play_previous(cx),
+            Control::Next => self.play_next(cx),
+            Control::Random => self.edit_playlist(|p| p.set_random(!p.random()), cx),
+            Control::Repeat => self.edit_playlist(
+                |p| {
+                    p.set_repeat(match p.repeat() {
+                        Repeat::Off => Repeat::All,
+                        Repeat::All => Repeat::One,
+                        Repeat::One => Repeat::Off,
+                    });
+                },
+                cx,
+            ),
+            Control::Playlist => self.edit_view(|v| v.playlist = !v.playlist, cx),
         }
         self.wake(cx);
         self.send_later(cx);
@@ -1829,10 +2044,7 @@ impl PlayerCore {
             self.state.subtitle_tracks = subtitles;
         }
         if state == State::Ended && !self.ended {
-            self.ended = true;
-            self.events.push(PlayerEvent::Ended { id });
-            // At the end of the file, the recording ends (`MpvPlayer.cpp:1335-1336`).
-            self.stop_recording(cx);
+            self.on_ended(id, cx);
         }
         // The position counts as a change only every tenth of a second of video.
         let step = Duration::from_secs(1) / POSITION_STEPS;
@@ -1977,6 +2189,24 @@ fn top_fade(cx: &App) -> gpui::Div {
         ))
 }
 
+impl PlayerCore {
+    /// Esc: closes the topmost thing (a dialog, a list), then leaves full screen, then goes to the shell.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialogs.error.is_open() {
+            self.dismiss_error(cx);
+        } else if self.dialogs.open.is_open() {
+            self.dismiss_open_dialog(cx);
+        } else if self.list.is_some() {
+            self.close_list(cx);
+        } else if window.is_fullscreen() {
+            // Esc leaves full screen first (`Main.qml:103-113`).
+            window.toggle_fullscreen();
+        } else {
+            cx.propagate();
+        }
+    }
+}
+
 impl Render for PlayerCore {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ask_decoding(window, cx);
@@ -2008,6 +2238,9 @@ impl Render for PlayerCore {
                 seek_area: &self.seek_area,
                 volume_area: &self.volume_area,
                 list_areas: &self.list_areas,
+                view: self.view,
+                random: self.playlist.random(),
+                repeat: self.playlist.repeat(),
             };
             if self.fullscreen {
                 bar::floating(&look, window, cx)
@@ -2022,6 +2255,12 @@ impl Render for PlayerCore {
                 self.list_areas[list.anchor()].get(),
                 cx,
             )
+        });
+        // Between the shell's header and the bar while they show (their heights with padding).
+        let playlist = self.view.playlist.then(|| {
+            let shown = controls.is_some();
+            let top = if shown && !self.fullscreen { 72. } else { 0. };
+            crate::panel::render(&self.playlist, top, if shown { 72. } else { 0. }, cx)
         });
         self.send_later(cx);
         cv_ui::tracked_div("player")
@@ -2038,20 +2277,7 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleRecord, w, cx| core.run(Control::Record, w, cx)))
-            .on_action(cx.listener(|core, _: &CloseList, window, cx| {
-                if core.dialogs.error.is_open() {
-                    core.dismiss_error(cx);
-                } else if core.dialogs.open.is_open() {
-                    core.dismiss_open_dialog(cx);
-                } else if core.list.is_some() {
-                    core.close_list(cx);
-                } else if window.is_fullscreen() {
-                    // Esc leaves full screen first (`Main.qml:103-113`).
-                    window.toggle_fullscreen();
-                } else {
-                    cx.propagate();
-                }
-            }))
+            .on_action(cx.listener(|core, _: &CloseList, window, cx| core.escape(window, cx)))
             .on_mouse_move(cx.listener(|core, e: &MouseMoveEvent, _, cx| core.pointer_moved(e, cx)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2070,6 +2296,7 @@ impl Render for PlayerCore {
             .children(self.video.clone())
             // Behind the floating header, so it reads over a bright picture.
             .children((self.controls && self.showing() && !self.fullscreen).then(|| top_fade(cx)))
+            .children(playlist)
             .children(controls)
             .children(
                 self.recording_for()

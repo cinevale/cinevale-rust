@@ -16,8 +16,9 @@ use gpui::{
     linear_gradient, px, relative,
 };
 
-use crate::core::{Control, PlayerCore};
+use crate::core::{Control, PlayerCore, ViewFlags};
 use crate::lists::{BUTTONS, List, speed_text};
+use crate::playlist::Repeat;
 
 /// A slider's bounds, as last drawn (where a click lands on it).
 pub type Area = Rc<Cell<Bounds<Pixels>>>;
@@ -228,6 +229,61 @@ pub struct Look<'a> {
     pub volume_area: &'a Area,
     /// Each list button's bounds, by [`List::anchor`] (the list opens above it).
     pub list_areas: &'a [Area; BUTTONS],
+    /// The View menu's switches (Previous/Next and Shuffle/Repeat on the bar).
+    pub view: ViewFlags,
+    /// Random on.
+    pub random: bool,
+    /// The repeat mode.
+    pub repeat: Repeat,
+}
+
+/// Previous and Next, when View shows them (VLC's toolbar buttons).
+fn previous_next(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Option<(AnyElement, AnyElement)> {
+    look.view.previous_next.then(|| {
+        (
+            control(
+                "player-previous",
+                Icon::SkipBack,
+                20.,
+                "Previous",
+                Control::Previous,
+                cx,
+            ),
+            control("player-next", Icon::SkipForward, 20., "Next", Control::Next, cx),
+        )
+    })
+}
+
+/// Random and Repeat, when View shows them: lit when on; Repeat's icon says One or All.
+fn shuffle_repeat(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Vec<AnyElement> {
+    if !look.view.shuffle_repeat {
+        return Vec::new();
+    }
+    let dim = |on: bool, button: gpui::Stateful<gpui::Div>| if on { button } else { button.opacity(0.45) };
+    let random = dim(
+        look.random,
+        bar_button(ElementId::from("player-random"), Icon::Shuffle, px(20.), "Random", cx),
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(cx.listener(|core, _, window, cx| core.run(Control::Random, window, cx)));
+    let (icon, label) = match look.repeat {
+        Repeat::One => (Icon::RepeatOnce, "Repeat One"),
+        Repeat::All | Repeat::Off => (
+            Icon::Repeat,
+            if look.repeat == Repeat::All {
+                "Repeat All"
+            } else {
+                "Repeat"
+            },
+        ),
+    };
+    let repeat = dim(
+        look.repeat != Repeat::Off,
+        bar_button(ElementId::from("player-repeat"), icon, px(20.), label, cx),
+    )
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_click(cx.listener(|core, _, window, cx| core.run(Control::Repeat, window, cx)));
+    vec![random.into_any_element(), repeat.into_any_element()]
 }
 
 /// What a list button shows.
@@ -355,7 +411,9 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
         .gap(px(6.))
         .font_family(FONT_FAMILY)
         .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
+        .children(previous_next(look, cx).map(|(previous, _)| previous))
         .child(play_pause(look.state, 20., cx))
+        .children(previous_next(look, cx).map(|(_, next)| next))
         .child(skip_control(
             look,
             "player-back",
@@ -374,6 +432,7 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             Control::Forward,
             cx,
         ))
+        .children(shuffle_repeat(look, cx))
         .children(look.state.live.as_ref().map(|live| live_mark(live, cx)))
         .children(look.state.live.as_ref().and_then(|live| minute_bar(look, live, cx)))
         .child(
@@ -395,6 +454,18 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
         .children((has_length && !is_live).then(|| time(look.state, look.played, look.remaining, cx)))
         .children(list_buttons(look, cx))
         .children(wide.then(|| volume(look, cx)))
+        .child(control(
+            "player-playlist",
+            Icon::ListBullets,
+            20.,
+            if look.view.playlist {
+                "Hide playlist"
+            } else {
+                "Show playlist"
+            },
+            Control::Playlist,
+            cx,
+        ))
         .child(control(
             "player-fullscreen",
             Icon::CornersOut,

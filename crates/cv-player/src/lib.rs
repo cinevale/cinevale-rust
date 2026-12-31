@@ -12,6 +12,8 @@ mod core;
 mod dialogs;
 mod lists;
 pub mod menus;
+mod panel;
+pub mod playlist;
 mod record;
 mod settings;
 
@@ -108,6 +110,43 @@ impl PlayerHandle {
     /// Playback ▸ Playback Speed ▸ Slower (`direction` < 0) or Faster.
     pub fn step_speed(&self, direction: i8, cx: &mut App) {
         self.run(cx, |core, cx| core.step_speed(direction, cx));
+    }
+
+    /// What the menu bar shows of the player now.
+    #[must_use]
+    pub fn menu_view(&self, cx: &App) -> menus::MenuView {
+        let core = self.core.read(cx);
+        menus::MenuView::of(&core.state(), core.playlist(), core.view())
+    }
+
+    /// File ▸ Open Folder….
+    pub fn menu_open_folder(&self, cx: &mut App) {
+        self.core.update(cx, PlayerCore::ask_folder);
+    }
+
+    /// Plays `dir`'s videos as the playlist (Open Folder… once a folder is chosen; the test hooks).
+    pub fn open_folder(&self, dir: std::path::PathBuf, cx: &mut App) {
+        self.core.update(cx, |core, cx| core.open_folder(dir, cx));
+    }
+
+    /// Playback ▸ Previous.
+    pub fn menu_previous(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::play_previous);
+    }
+
+    /// Playback ▸ Next.
+    pub fn menu_next(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::play_next);
+    }
+
+    /// Changes the playlist's modes or items.
+    pub fn edit_playlist(&self, edit: impl FnOnce(&mut playlist::Playlist), cx: &mut App) {
+        self.core.update(cx, |core, cx| core.edit_playlist(edit, cx));
+    }
+
+    /// Changes the View menu's switches.
+    pub fn edit_view(&self, edit: impl FnOnce(&mut core::ViewFlags), cx: &mut App) {
+        self.core.update(cx, |core, cx| core.edit_view(edit, cx));
     }
 
     /// Settings → Playback changed: they apply to the next open.
@@ -341,9 +380,7 @@ impl Feature for PlayerFeature {
         let menu_player = Rc::clone(&handle);
         UiContributions {
             overlays: vec![Rc::new(move |_, cx| handle.view(cx))],
-            menus: vec![Rc::new(move |cx| {
-                menus::menus(&menus::MenuView::of(&PlayerApi::state(&*menu_player, cx)))
-            })],
+            menus: vec![Rc::new(move |cx| menus::menus(&menu_player.menu_view(cx)))],
             settings_tabs: vec![cv_app_api::SettingsTabSpec {
                 title: "Playback".into(),
                 order: 100,
@@ -371,6 +408,15 @@ impl Feature for PlayerFeature {
         let handle = self.handle.borrow().clone()?;
         let mut state = hooks::state(&PlayerApi::state(&*handle, cx), &handle.ui(cx));
         state["pointer_visible"] = cx.is_cursor_visible().into();
+        let core = handle.core.read(cx);
+        let playlist = core.playlist();
+        state["playlist"] = cv_app_api::serde_json::json!({
+            "items": playlist.items().iter().map(playlist::Entry::title).collect::<Vec<_>>(),
+            "current": playlist.current(),
+            "random": playlist.random(),
+            "repeat": format!("{:?}", playlist.repeat()).to_lowercase(),
+            "shown": core.view().playlist,
+        });
         Some(state)
     }
 

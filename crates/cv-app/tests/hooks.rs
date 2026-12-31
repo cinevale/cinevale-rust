@@ -1332,12 +1332,17 @@ fn a_live_link_shows_live_falls_behind_while_paused_and_goes_back() {
     client.ok("player.pause", &[]).unwrap();
     client.ok("hover", &["player"]).unwrap();
     assert!(on_screen(&mut client, "player-live-bar"), "the minute bar");
-    let at = ms(&player(&mut client), "position_ms");
+    let before = player(&mut client);
+    let (at, behind) = (ms(&before, "position_ms"), ms(&before["live"], "behind_ms"));
     client.ok("key", &["left"]).unwrap();
+    // Back within what's cached (under 3 s here, so it may still count as live: `AT_LIVE`).
     let p = player_until(&mut client, Duration::from_secs(5), |p| {
         ms(p, "position_ms") + 1000 <= at
     });
-    assert_eq!(p["live"]["at_live"], false, "back from the edge: {p}");
+    assert!(
+        ms(&p["live"], "behind_ms") >= behind + 1000,
+        "further from the edge: {p}"
+    );
     // Paused, it falls behind; LIVE says how far, and a click goes back.
     let p = player_until(&mut client, Duration::from_secs(10), |p| p["live"]["at_live"] == false);
     assert!(ms(&p["live"], "behind_ms") >= 3000, "{p}");
@@ -1682,6 +1687,44 @@ fn the_menu_bar_drives_the_player_and_shows_its_state() {
     // The app's own: Settings and About.
     client.ok("menu", &["Help/About Cinevale"]).unwrap();
     assert_eq!(page(&mut client), "settings");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn a_folder_plays_as_a_playlist_and_moves_on_by_itself() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    // A person's order ("2" before "10"); what isn't a video is left out.
+    std::fs::copy(media("testsrc-4s.mp4"), folder.path().join("Part 10.mp4")).unwrap();
+    std::fs::copy(media("tracks-4s.mkv"), folder.path().join("Part 2.mkv")).unwrap();
+    std::fs::write(folder.path().join("notes.txt"), "not a video").unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client
+        .ok("player.folder", &[&folder.path().display().to_string()])
+        .unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["playlist"]["current"] == 0 && p["opening"] == false && p["title"] == "Part 2.mkv"
+    });
+    assert_eq!(p["playlist"]["items"], serde_json::json!(["Part 2.mkv", "Part 10.mp4"]));
+    client.ok("menu", &["Playback/Next"]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["playlist"]["current"] == 1 && p["title"] == "Part 10.mp4"
+    });
+    // At its end, Repeat All goes round to the first.
+    client.ok("menu", &["Playback/Repeat All"]).unwrap();
+    client.ok("menu", &["Playback/Playback Speed/2×"]).unwrap();
+    client.ok("menu", &["Playback/Play"]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["playlist"]["current"] == 0 && p["playlist"]["repeat"] == "all"
+    });
+    // The panel shows and hides from View.
+    client.ok("menu", &["View/Show Playlist"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["playlist"]["shown"] == true);
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

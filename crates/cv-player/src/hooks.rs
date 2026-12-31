@@ -178,6 +178,16 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
                 Err("subfile takes an absolute path".to_owned())
             }
         }
+        // A folder's videos as the playlist, as Open Folder… once a folder is chosen.
+        "folder" => {
+            let path = PathBuf::from(arg());
+            if path.is_absolute() {
+                handle.open_folder(path, cx);
+                Ok(Value::Null)
+            } else {
+                Err("folder takes an absolute path".to_owned())
+            }
+        }
         // Opens a list over the bar (audio, subtitles, speed, more, aspect, crop), or closes it (none).
         "list" => match arg() {
             "none" => {

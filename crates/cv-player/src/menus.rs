@@ -13,7 +13,9 @@ use cv_player_rules::shape::{ASPECTS, CROPS};
 use gpui::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
 use crate::PlayerHandle;
+use crate::core::ViewFlags;
 use crate::lists::speed_text;
+use crate::playlist::{Playlist, Repeat};
 
 actions!(
     player_menu,
@@ -47,7 +49,27 @@ actions!(
         /// Audio ▸ Mute.
         Mute,
         /// Video ▸ Full Screen.
-        FullScreen
+        FullScreen,
+        /// File ▸ Open Folder….
+        OpenFolder,
+        /// Playback ▸ Previous.
+        Previous,
+        /// Playback ▸ Next.
+        Next,
+        /// Playback ▸ Random.
+        Random,
+        /// Playback ▸ Repeat One.
+        RepeatOne,
+        /// Playback ▸ Repeat All.
+        RepeatAll,
+        /// Playback ▸ Quit after Playback.
+        QuitAfterPlayback,
+        /// View ▸ Show Previous & Next Buttons.
+        ShowPreviousNext,
+        /// View ▸ Show Shuffle & Repeat Buttons.
+        ShowShuffleRepeat,
+        /// View ▸ Show Playlist, Window ▸ Playlist….
+        ShowPlaylist
     ]
 );
 
@@ -105,12 +127,17 @@ pub struct MenuView {
     subtitles: Vec<(u32, String, bool)>,
     aspect: Option<Shape>,
     crop: Option<Shape>,
+    queued: usize,
+    random: bool,
+    repeat: Repeat,
+    quit_after: bool,
+    view: ViewFlags,
 }
 
 impl MenuView {
     /// What the menus show for the player in `state`.
     #[must_use]
-    pub fn of(state: &PlayerState) -> Self {
+    pub fn of(state: &PlayerState, playlist: &Playlist, view: ViewFlags) -> Self {
         let tracks = |list: &[cv_app_api::player::Track]| {
             list.iter()
                 .map(|t| (t.id, t.label.clone(), t.selected))
@@ -127,6 +154,11 @@ impl MenuView {
             subtitles: tracks(&state.subtitle_tracks),
             aspect: state.aspect,
             crop: state.crop,
+            queued: playlist.items().len(),
+            random: playlist.random(),
+            repeat: playlist.repeat(),
+            quit_after: playlist.quit_after(),
+            view,
         }
     }
 }
@@ -202,6 +234,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
     vec![
         Menu::new("File").items([
             MenuItem::action("Open File…", OpenFile),
+            MenuItem::action("Open Folder…", OpenFolder),
             MenuItem::action("Open Link…", OpenLink),
             MenuItem::separator(),
             MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
@@ -218,7 +251,20 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Jump Forward", JumpForward).disabled(!open),
             MenuItem::action("Jump Back", JumpBack).disabled(!open),
+            MenuItem::separator(),
+            MenuItem::action("Previous", Previous).disabled(view.queued == 0),
+            MenuItem::action("Next", Next).disabled(view.queued == 0),
+            MenuItem::action("Random", Random).checked(view.random),
+            MenuItem::action("Repeat One", RepeatOne).checked(view.repeat == Repeat::One),
+            MenuItem::action("Repeat All", RepeatAll).checked(view.repeat == Repeat::All),
+            MenuItem::action("Quit after Playback", QuitAfterPlayback).checked(view.quit_after),
         ]),
+        Menu::new("View").items([
+            MenuItem::action("Show Previous & Next Buttons", ShowPreviousNext).checked(view.view.previous_next),
+            MenuItem::action("Show Shuffle & Repeat Buttons", ShowShuffleRepeat).checked(view.view.shuffle_repeat),
+            MenuItem::action("Show Playlist", ShowPlaylist).checked(view.view.playlist),
+        ]),
+        Menu::new("Window").items([MenuItem::action("Playlist…", ShowPlaylist).checked(view.view.playlist)]),
         Menu::new("Audio").items([
             MenuItem::action("Increase Volume", Louder),
             MenuItem::action("Decrease Volume", Quieter),
@@ -241,9 +287,8 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
     ]
 }
 
-/// The menus' shortcuts (VLC's, Cmd on macOS and Ctrl elsewhere, where they don't clash with the C++ app's keys)
-/// and what their actions do, app-wide.
-pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
+/// The menus' shortcuts: VLC's, where they don't clash with the C++ app's keys.
+fn bind_keys(cx: &mut App) {
     // Cmd on macOS, Ctrl elsewhere.
     macro_rules! keys {
         ($m:literal, $alt_m:literal) => {
@@ -261,6 +306,12 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
                 KeyBinding::new(concat!($m, "--"), Slower, None),
                 KeyBinding::new(concat!($m, "-="), NormalSpeed, None),
                 KeyBinding::new(concat!($m, "-+"), Faster, None),
+                KeyBinding::new(concat!("shift-", $m, "-o"), OpenFolder, None),
+                KeyBinding::new(concat!($m, "-left"), Previous, None),
+                KeyBinding::new(concat!($m, "-right"), Next, None),
+                KeyBinding::new(concat!($m, "-z"), Random, None),
+                KeyBinding::new(concat!($m, "-l"), RepeatAll, None),
+                KeyBinding::new(concat!($alt_m, "-p"), ShowPlaylist, None),
             ]
         };
     }
@@ -268,6 +319,12 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
     cx.bind_keys(keys!("cmd", "alt-cmd"));
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys(keys!("ctrl", "alt-ctrl"));
+}
+
+/// The menus' shortcuts (VLC's, Cmd on macOS and Ctrl elsewhere, where they don't clash with the C++ app's keys)
+/// and what their actions do, app-wide.
+pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
+    bind_keys(cx);
     macro_rules! on {
         ($action:ty, |$h:ident, $a:ident, $cx:ident| $body:expr) => {{
             let $h = Rc::clone(handle);
@@ -327,6 +384,47 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(SetAspect, |h, a, cx| h
         .set_aspect(Shape::parse(a.name).ok().flatten(), cx));
     on!(SetCrop, |h, a, cx| h.set_crop(Shape::parse(a.name).ok().flatten(), cx));
+    bind_playlist(handle, cx);
+}
+
+/// The playlist's and View's menu actions.
+fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
+    macro_rules! on {
+        ($action:ty, |$h:ident, $a:ident, $cx:ident| $body:expr) => {{
+            let $h = Rc::clone(handle);
+            cx.on_action(move |$a: &$action, $cx: &mut App| {
+                let _ = $a;
+                $body;
+            });
+        }};
+    }
+    on!(OpenFolder, |h, a, cx| h.menu_open_folder(cx));
+    on!(Previous, |h, a, cx| h.menu_previous(cx));
+    on!(Next, |h, a, cx| h.menu_next(cx));
+    on!(Random, |h, a, cx| h.edit_playlist(|p| p.set_random(!p.random()), cx));
+    on!(RepeatOne, |h, a, cx| h.edit_playlist(
+        |p| p.set_repeat(if p.repeat() == Repeat::One {
+            Repeat::Off
+        } else {
+            Repeat::One
+        }),
+        cx
+    ));
+    on!(RepeatAll, |h, a, cx| h.edit_playlist(
+        |p| p.set_repeat(if p.repeat() == Repeat::All {
+            Repeat::Off
+        } else {
+            Repeat::All
+        }),
+        cx
+    ));
+    on!(QuitAfterPlayback, |h, a, cx| h
+        .edit_playlist(|p| p.set_quit_after(!p.quit_after()), cx));
+    on!(ShowPreviousNext, |h, a, cx| h
+        .edit_view(|v| v.previous_next = !v.previous_next, cx));
+    on!(ShowShuffleRepeat, |h, a, cx| h
+        .edit_view(|v| v.shuffle_repeat = !v.shuffle_repeat, cx));
+    on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
 }
 
 #[cfg(test)]
@@ -377,9 +475,16 @@ mod tests {
 
     #[test]
     fn with_nothing_open_only_opening_and_volume_act() {
-        let menus = menus(&MenuView::of(&PlayerState::default()));
+        let menus = menus(&MenuView::of(
+            &PlayerState::default(),
+            &Playlist::default(),
+            ViewFlags::default(),
+        ));
         let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
-        assert_eq!(names, ["File", "Playback", "Audio", "Video", "Subtitles"]);
+        assert_eq!(
+            names,
+            ["File", "Playback", "View", "Window", "Audio", "Video", "Subtitles"]
+        );
         let file = find(&menus, "File");
         assert!(!item(file, "Open File…").1);
         assert!(item(file, "Close").1, "nothing to close");
@@ -415,7 +520,7 @@ mod tests {
             ],
             ..PlayerState::default()
         };
-        let menus = menus(&MenuView::of(&state));
+        let menus = menus(&MenuView::of(&state, &Playlist::default(), ViewFlags::default()));
         let playback = find(&menus, "Playback");
         assert_eq!(names(playback)[0], "Pause", "playing: Pause");
         let speeds = sub(playback, "Playback Speed");
@@ -438,11 +543,15 @@ mod tests {
             open: Some(OpenId::new(1)),
             ..PlayerState::default()
         };
-        let before = MenuView::of(&state);
+        let before = MenuView::of(&state, &Playlist::default(), ViewFlags::default());
         state.position = std::time::Duration::from_secs(30);
-        assert_eq!(MenuView::of(&state), before, "a position tick rebuilds nothing");
+        assert_eq!(
+            MenuView::of(&state, &Playlist::default(), ViewFlags::default()),
+            before,
+            "a position tick rebuilds nothing"
+        );
         state.paused = !state.paused;
-        assert_ne!(MenuView::of(&state), before);
+        assert_ne!(MenuView::of(&state, &Playlist::default(), ViewFlags::default()), before);
     }
 
     #[test]
@@ -457,7 +566,7 @@ mod tests {
             }),
             ..PlayerState::default()
         };
-        let menus = menus(&MenuView::of(&state));
+        let menus = menus(&MenuView::of(&state, &Playlist::default(), ViewFlags::default()));
         assert!(item(sub(find(&menus, "Playback"), "Playback Speed"), "Faster").1);
     }
 }
