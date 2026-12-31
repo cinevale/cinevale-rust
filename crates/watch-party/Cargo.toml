@@ -1,6 +1,6 @@
 [package]
 name = "cv-watch-party"
-description = "Cinevale's watch-party feature: the room's transports (peeroxide and an in-memory test network) and the install identity"
+description = "Cinevale's watch-party feature: the room engine, its transports (peeroxide and an in-memory test network) and the install identity"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
