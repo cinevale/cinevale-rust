@@ -7,6 +7,8 @@
 #[cfg(feature = "demo")]
 mod demo;
 mod features;
+#[cfg(feature = "test-hooks")]
+mod hooks;
 mod instance;
 mod logging;
 mod settings_page;
@@ -19,7 +21,8 @@ use cv_app_api::{Db, Feature, Net, Services};
 use cv_core::home::AppHome;
 use cv_core::settings::{Secrets, Settings};
 use gpui::{
-    App, Bounds, Focusable, Global, SharedString, Subscription, Task, WindowBounds, WindowOptions, prelude::*, px, size,
+    App, Bounds, Focusable, Global, SharedString, Subscription, Task, WindowBounds, WindowHandle, WindowOptions,
+    prelude::*, px, size,
 };
 
 use crate::instance::{Claim, Request};
@@ -44,6 +47,16 @@ struct AppState {
     _net: Option<Net>,
     /// The database, closed after the features and the runtime stop.
     db: Option<Db>,
+    /// The test hooks, once the window is open; stopped first at quit.
+    #[cfg(feature = "test-hooks")]
+    hooks: Option<hooks::Hooks>,
+}
+
+/// The features that started (for the test hooks).
+#[cfg(feature = "test-hooks")]
+fn started_features(cx: &App) -> Vec<Rc<dyn Feature>> {
+    cx.try_global::<AppState>()
+        .map_or_else(Vec::new, |s| s.features.clone())
 }
 
 impl Global for AppState {}
@@ -213,26 +226,13 @@ fn run_app(boot: Boot, cx: &mut App) {
     });
 
     let requests = listener.as_ref().map(instance::Listener::requests);
-    let startup = cx.spawn(async move |cx| {
-        let window = match opening.await {
-            Ok(window) => window,
-            Err(e) => {
-                // No window means nothing to show: say why and leave rather than run on invisible.
-                log::error!("the window couldn't open: {e:#}");
-                eprintln!("Cinevale couldn't open its window: {e:#}");
-                cx.update(|cx| cx.quit());
-                return;
-            }
-        };
-        // A later start asked to see this copy: bring its window to the front.
-        let Some(requests) = requests else { return };
-        while let Ok(Request::Show) = requests.recv().await {
-            if window.update(cx, |_, window, _| window.activate_window()).is_err() {
-                break;
-            }
-            cx.update(|cx| cx.activate(true));
-        }
-    });
+    let startup = after_window_opens(
+        opening,
+        requests,
+        #[cfg(feature = "test-hooks")]
+        (home.clone(), runtime.handle().clone()),
+        cx,
+    );
 
     let subscriptions = quit_hooks(cx);
     cx.set_global(AppState {
@@ -244,6 +244,8 @@ fn run_app(boot: Boot, cx: &mut App) {
         runtime: Some(runtime),
         _net: net,
         db,
+        #[cfg(feature = "test-hooks")]
+        hooks: None,
     });
     cx.activate(true);
 }
@@ -265,6 +267,10 @@ fn quit_hooks(cx: &mut App) -> Vec<Subscription> {
                 let state = cx.remove_global::<AppState>();
                 features::shut_down(&state.features, cx);
                 let mut state = state;
+                #[cfg(feature = "test-hooks")]
+                if let Some(hooks) = state.hooks.take() {
+                    hooks.remove_files();
+                }
                 if let Some(rt) = state.runtime.take() {
                     // Network requests in flight are abandoned; nothing waits on them any more.
                     rt.shutdown_timeout(std::time::Duration::from_secs(2));
@@ -281,4 +287,36 @@ fn quit_hooks(cx: &mut App) -> Vec<Subscription> {
             async {}
         }),
     ]
+}
+
+/// Waits for the window, then (in `test-hooks` builds) starts the hooks on it, then brings it forward whenever a
+/// later start asks.
+fn after_window_opens(
+    opening: Task<gpui::Result<WindowHandle<Shell>>>,
+    requests: Option<async_channel::Receiver<Request>>,
+    #[cfg(feature = "test-hooks")] hooks: (AppHome, tokio::runtime::Handle),
+    cx: &mut App,
+) -> Task<()> {
+    cx.spawn(async move |cx| {
+        let window = match opening.await {
+            Ok(window) => window,
+            Err(e) => {
+                // No window means nothing to show: say why and leave rather than run on invisible.
+                log::error!("the window couldn't open: {e:#}");
+                eprintln!("Cinevale couldn't open its window: {e:#}");
+                cx.update(|cx| cx.quit());
+                return;
+            }
+        };
+        #[cfg(feature = "test-hooks")]
+        cx.update(|cx| hooks::start_for(&hooks.0, &hooks.1, window, cx));
+        // A later start asked to see this copy: bring its window to the front.
+        let Some(requests) = requests else { return };
+        while let Ok(Request::Show) = requests.recv().await {
+            if window.update(cx, |_, window, _| window.activate_window()).is_err() {
+                break;
+            }
+            cx.update(|cx| cx.activate(true));
+        }
+    })
 }

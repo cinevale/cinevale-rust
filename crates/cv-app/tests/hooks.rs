@@ -1,0 +1,177 @@
+//! The app end to end through its test hooks: the real binary, a scratch home, driven as a user would.
+//! Needs a display (on Linux, `DISPLAY` or `WAYLAND_DISPLAY`, e.g. under Xvfb); without one it says so and skips.
+
+#![cfg(all(unix, feature = "test-hooks"))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use cv_test_hooks::client::Client;
+use serde_json::Value;
+
+/// The first start on macOS compiles the GPU shaders.
+const START: Duration = Duration::from_secs(60);
+
+/// The app, killed if a test fails before it quits.
+struct App(Option<Child>);
+
+impl App {
+    fn start(home: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_cinevale"))
+            .env("CINEVALE_HOME", home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(Some(child))
+    }
+
+    /// Waits for the app to exit, up to `limit`.
+    fn wait_exit(&mut self, limit: Duration) -> std::process::ExitStatus {
+        let started = Instant::now();
+        let child = self.0.as_mut().unwrap();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                self.0 = None;
+                return status;
+            }
+            assert!(started.elapsed() < limit, "the app didn't exit within {limit:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn kill(&mut self) {
+        let mut child = self.0.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn has_display() -> bool {
+    if cfg!(target_os = "linux")
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
+        eprintln!("skipped: no display (set DISPLAY, e.g. under Xvfb, to run it)");
+        return false;
+    }
+    true
+}
+
+fn page(client: &mut Client) -> String {
+    client.ok("state", &[]).unwrap()["page"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn the_hooks_drive_the_app_like_a_user() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    assert_eq!(page(&mut client), "home");
+
+    // Click by element id, then wait on the state (no sleeps).
+    client.ok("click", &["header-settings"]).unwrap();
+    // Straight after the click, with no wait: `state` describes the screen as drawn after it.
+    let state = client.ok("state", &[]).unwrap();
+    assert_eq!(state["page"], "settings");
+    let elements: Vec<&str> = state["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(elements.contains(&"settings-tab-0"), "{elements:?}");
+    client.ok("wait", &["page==settings", "5s"]).unwrap();
+    client.ok("key", &["escape"]).unwrap();
+    client.ok("wait", &["page==home", "5s"]).unwrap();
+
+    // An element that isn't on screen is an error, not a click somewhere else.
+    let err = client.call("click", &["settings-tab-0"]).unwrap().unwrap_err();
+    assert!(err.contains("not") || err.contains("no element"), "{err}");
+    // A wait that isn't met says what the state was.
+    let err = client.call("wait", &["page==settings", "200ms"]).unwrap().unwrap_err();
+    assert!(err.contains("\"page\":\"home\""), "{err}");
+
+    // A screenshot is a PNG of the window's size.
+    let shot = home.path().join("shot.png");
+    let info = client.ok("screenshot", &[shot.to_str().unwrap()]).unwrap();
+    let bytes = std::fs::read(&shot).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let (w, h) = (
+        u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
+        u32::from_be_bytes(bytes[20..24].try_into().unwrap()),
+    );
+    assert_eq!(
+        (Value::from(w), Value::from(h)),
+        (info["width"].clone(), info["height"].clone())
+    );
+    assert!(w > 100 && h > 100);
+
+    #[cfg(feature = "demo")]
+    {
+        assert_eq!(client.ok("demo.echo", &["a"]).unwrap(), serde_json::json!(["a"]));
+        assert_eq!(
+            client.ok("state", &[]).unwrap()["features"]["demo"]["database"],
+            Value::Bool(true)
+        );
+        client.ok("click", &["header-demo"]).unwrap();
+        client.ok("wait", &["page==demo", "5s"]).unwrap();
+    }
+
+    // Someone without the token gets nothing.
+    let socket = client.file.socket.clone();
+    let mut stranger = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stranger.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    writeln!(stranger, "{}", "0".repeat(64)).unwrap();
+    writeln!(stranger, r#"{{"cmd":"quit"}}"#).unwrap();
+    let mut line = String::new();
+    BufReader::new(&stranger).read_line(&mut line).unwrap();
+    assert!(line.contains("wrong token"), "{line}");
+    assert_eq!(
+        page(&mut client),
+        if cfg!(feature = "demo") { "demo" } else { "home" },
+        "still running"
+    );
+
+    // Quit: the app exits cleanly and removes its hooks files.
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    assert!(!home.path().join("hooks.json").exists());
+    assert!(!socket.exists());
+}
+
+#[test]
+fn after_a_crash_the_next_start_replaces_the_hooks_files() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let first = Client::connect(home.path(), START).unwrap().file;
+    app.kill();
+    // Left behind by the crash.
+    assert!(home.path().join("hooks.json").exists());
+
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    assert_ne!(client.file.pid, first.pid);
+    assert_ne!(client.file.token, first.token, "a new token each start");
+    assert_eq!(page(&mut client), "home");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

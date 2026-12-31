@@ -105,6 +105,12 @@ impl Toasts {
         }
     }
 
+    /// The message showing, if any.
+    #[must_use]
+    pub fn current(&self) -> Option<&SharedString> {
+        self.queue.current()
+    }
+
     /// Shows `message` now, or after the ones before it.
     pub fn show(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.queue.push(message, Instant::now());

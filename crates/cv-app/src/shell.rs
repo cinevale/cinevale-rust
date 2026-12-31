@@ -5,7 +5,8 @@ use cv_app_api::{HeaderButton, PageId, PageSpec};
 use cv_ui::{FONT_FAMILY, Icon, IconButtonSize, Theme, Toasts, icon_button, logo};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Render, StatefulInteractiveElement as _, Styled, Window, actions, div, px,
+    IntoElement, KeyBinding, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Window,
+    actions, div, px,
 };
 
 use crate::settings_page::SettingsPage;
@@ -83,6 +84,22 @@ impl Shell {
         self.show(if self.page == page { Page::Home } else { page }, cx);
     }
 
+    /// The page showing, as the test hooks name it: `home`, `settings` or the feature page's id.
+    #[cfg(feature = "test-hooks")]
+    pub fn page_name(&self) -> &'static str {
+        match self.page {
+            Page::Home => "home",
+            Page::Settings => "settings",
+            Page::Feature(id) => id,
+        }
+    }
+
+    /// The toast showing, if any (for the test hooks).
+    #[cfg(feature = "test-hooks")]
+    pub fn toast(&self, cx: &App) -> Option<SharedString> {
+        self.toasts.read(cx).current().cloned()
+    }
+
     /// Esc: back to the start page from wherever the stage is.
     fn back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Home {
@@ -112,11 +129,16 @@ impl Shell {
             );
         }
         bar = bar.child(div().flex_1());
-        for (i, b) in self.buttons.iter().enumerate() {
+        for b in &self.buttons {
             let page = Page::Feature(b.opens);
             bar = bar.child(
-                icon_button(("header-button", i), b.icon, IconButtonSize::Normal, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(page, cx))),
+                icon_button(
+                    SharedString::from(format!("header-{}", b.opens)),
+                    b.icon,
+                    IconButtonSize::Normal,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(page, cx))),
             );
         }
         bar.child(
@@ -150,6 +172,9 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Every view renders in the frame the root starts: positions from earlier frames stop counting.
+        #[cfg(feature = "test-hooks")]
+        cv_ui::test_ids::begin_frame(cx);
         let t = *Theme::get(cx);
         let stage = self.stage(window, cx);
         div()

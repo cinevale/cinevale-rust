@@ -108,8 +108,7 @@ impl Render for SettingsPage {
             .enumerate()
             .map(|(i, tab)| {
                 let hover = t.control_hover;
-                div()
-                    .id(("settings-tab", i))
+                cv_ui::tracked_div(("settings-tab", i))
                     .px(px(16.))
                     .py(px(8.))
                     .rounded_full()

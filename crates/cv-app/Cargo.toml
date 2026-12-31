@@ -26,6 +26,11 @@ async-channel.workspace = true
 serde = { workspace = true, optional = true }
 gpui.workspace = true
 gpui_platform.workspace = true
+# The test hooks (feature `test-hooks`).
+cv-test-hooks = { path = "../cv-test-hooks", optional = true }
+serde_json = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+futures-lite = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # The current user id, to trust or replace only this user's socket (src/instance.rs). Already in the tree.
@@ -44,11 +49,23 @@ gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 # here, named as in communications/plans/app/README.md, and one line in src/features.rs.
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
 
 [features]
 default = []
 # Development only, never in a build for users: a feature that uses every part of the feature contract.
 demo = ["dep:serde"]
+# Development only, never in a build for users: a local socket that drives the app for tests (`hooks.json` in the
+# home). GPUI's `test-support` is for capturing the window (it adds test APIs; the app runs on the real platform).
+test-hooks = [
+    "dep:cv-test-hooks",
+    "dep:serde_json",
+    "dep:png",
+    "dep:futures-lite",
+    "cv-app-api/test-hooks",
+    "cv-ui/test-hooks",
+    "gpui_platform/test-support",
+]
 
 [lints]
 workspace = true

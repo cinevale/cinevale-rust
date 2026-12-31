@@ -19,6 +19,8 @@ pub use cv_net::Net;
 use gpui::{App, SharedString};
 
 pub use cv_db::{Db, DbError, Migration};
+#[cfg(feature = "test-hooks")]
+pub use serde_json;
 pub use services::{ServiceError, Services};
 pub use ui::{HeaderButton, PageId, PageSpec, SettingsTabSpec, UiContributions, ViewBuilder};
 
@@ -95,6 +97,18 @@ pub trait Feature: 'static {
 
     /// Stops it at quit, quickly: features stop in reverse start order.
     fn shutdown(&self, _cx: &mut App) {}
+
+    /// Test hooks: this feature's part of the app's state tree (`features.<id>`), for `state` and `wait`.
+    #[cfg(feature = "test-hooks")]
+    fn hook_state(&self, _cx: &App) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Test hooks: runs this feature's command `<id>.<name>`; `None` when it has no such command.
+    #[cfg(feature = "test-hooks")]
+    fn hook_command(&self, _name: &str, _args: &[String], _cx: &mut App) -> Option<Result<serde_json::Value, String>> {
+        None
+    }
 }
 
 /// Why the features can't be put in order.

@@ -35,7 +35,7 @@ mod imp {
     use super::{Claim, Request, WAITING};
     use cv_core::task::{StopFlag, Tasks};
     use std::io::{self, BufRead, BufReader, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -110,19 +110,7 @@ mod imp {
         if ask_running(&path)? {
             return Ok(Claim::Second);
         }
-        // Nothing answered: a socket file left by a crash is ours to replace (it's in our owner-only home or named
-        // after it), anything else at that path isn't.
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} isn't a socket", path.display()),
-                ));
-            }
-            std::fs::remove_file(&path)?;
-        }
-        let listener = match UnixListener::bind(&path) {
+        let listener = match super::bind_fresh(&path) {
             Ok(l) => l,
             // Another copy started at the same moment and bound first: it's the first copy.
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
@@ -130,10 +118,6 @@ mod imp {
             }
             Err(e) => return Err(e),
         };
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
         let (tx, requests) = async_channel::bounded(WAITING);
         let mut tasks = Tasks::new(Duration::from_secs(2));
         let stop = tasks
@@ -174,18 +158,19 @@ mod imp {
 #[cfg(unix)]
 pub use imp::Listener;
 
-/// The socket's path for `home`: in it when short enough, else in this user's private runtime folder, named after
-/// the home. `None`: the path is too long and there's no private folder.
+/// The path of the socket `name` (`instance`, `hooks`) for `home`: `<home>/<name>.sock` when short enough, else in
+/// this user's private runtime folder, named after the home. `None`: the path is too long and there's no private
+/// folder.
 #[cfg(unix)]
 #[must_use]
-pub fn socket_path(home: &AppHome) -> Option<PathBuf> {
-    socket_path_for(home.root(), private_runtime_dir().as_deref())
+pub fn socket_path(home: &AppHome, name: &str) -> Option<PathBuf> {
+    socket_path_for(home.root(), name, private_runtime_dir().as_deref())
 }
 
 #[cfg(unix)]
-fn socket_path_for(root: &Path, private: Option<&Path>) -> Option<PathBuf> {
+fn socket_path_for(root: &Path, name: &str, private: Option<&Path>) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
-    let inside = root.join("instance.sock");
+    let inside = root.join(format!("{name}.sock"));
     if inside.as_os_str().len() < 100 {
         return Some(inside);
     }
@@ -194,7 +179,7 @@ fn socket_path_for(root: &Path, private: Option<&Path>) -> Option<PathBuf> {
     // upgrade with a long home path could miss a running older copy once.
     let mut h = std::hash::DefaultHasher::new();
     root.hash(&mut h);
-    Some(private.join(format!("cinevale-{:016x}.sock", h.finish())))
+    Some(private.join(format!("cinevale-{name}-{:016x}.sock", h.finish())))
 }
 
 /// A folder only this user can use, for sockets: `$XDG_RUNTIME_DIR` (made by the login session on Linux), else on
@@ -241,13 +226,36 @@ fn check_ours(meta: &std::fs::Metadata, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Binds an owner-only socket at `path`, first removing a socket file left there by a crash (only a socket of this
+/// user's: anything else at that path is refused, not replaced). The caller knows nothing answers there.
+///
+/// # Errors
+/// When the path holds something else, or binding fails (`AddrInUse`: another process bound it first).
+#[cfg(unix)]
+pub fn bind_fresh(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        check_ours(&meta, path)?;
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} isn't a socket", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 /// Claims this home for this copy.
 ///
 /// # Errors
 /// When the socket can't be checked or made (the app then runs without the single-copy check).
 #[cfg(unix)]
 pub fn claim(home: &AppHome) -> io::Result<Claim> {
-    let path = socket_path(home).ok_or_else(|| {
+    let path = socket_path(home, "instance").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "the data folder's path is too long for its socket, and there's no private folder for it",
@@ -312,7 +320,7 @@ mod tests {
         assert_eq!(next_request(&first), Request::Show);
         drop(first);
         assert!(
-            !socket_path(&home).unwrap().exists(),
+            !socket_path(&home, "instance").unwrap().exists(),
             "the socket is removed when the first copy quits"
         );
         // With the first gone, the next start is the first again.
@@ -325,7 +333,7 @@ mod tests {
     fn a_start_waits_for_the_answer_before_closing() {
         use std::io::{BufRead, BufReader, Read, Write};
         let (_dir, home) = home();
-        let path = socket_path(&home).unwrap();
+        let path = socket_path(&home, "instance").unwrap();
         let server = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let asking = std::thread::spawn({
             let path = path.clone();
@@ -348,7 +356,7 @@ mod tests {
     #[test]
     fn a_socket_left_by_a_crash_is_replaced() {
         let (_dir, home) = home();
-        let path = socket_path(&home).unwrap();
+        let path = socket_path(&home, "instance").unwrap();
         // A crash leaves the file with nobody listening.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(path.exists());
@@ -358,7 +366,7 @@ mod tests {
     #[test]
     fn something_else_at_the_socket_path_is_left_alone() {
         let (_dir, home) = home();
-        let path = socket_path(&home).unwrap();
+        let path = socket_path(&home, "instance").unwrap();
         std::fs::write(&path, b"not ours").unwrap();
         assert!(claim(&home).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"not ours");
@@ -371,7 +379,7 @@ mod tests {
         let Claim::First(first) = claim(&home).unwrap() else {
             panic!("expected the first copy")
         };
-        let path = socket_path(&home).unwrap();
+        let path = socket_path(&home, "instance").unwrap();
         let _silent = std::os::unix::net::UnixStream::connect(&path).unwrap();
         std::os::unix::net::UnixStream::connect(&path)
             .unwrap()
@@ -387,17 +395,20 @@ mod tests {
     fn a_long_home_puts_the_socket_in_the_private_folder_or_nowhere() {
         let long = Path::new("/").join("x".repeat(120));
         let private = Path::new("/run/user/1000");
-        let p = socket_path_for(&long, Some(private)).unwrap();
+        let p = socket_path_for(&long, "instance", Some(private)).unwrap();
         assert!(p.starts_with(private) && p.as_os_str().len() < 100);
         assert_eq!(
             Some(p),
-            socket_path_for(&long, Some(private)),
+            socket_path_for(&long, "instance", Some(private)),
             "the same home gives the same name"
         );
         // No private folder: no single-copy check, rather than a shared folder anyone can write to.
-        assert_eq!(socket_path_for(&long, None), None);
+        assert_eq!(socket_path_for(&long, "instance", None), None);
         let short = Path::new("/home/a/.cinevale-next");
-        assert_eq!(socket_path_for(short, None), Some(short.join("instance.sock")));
+        assert_eq!(
+            socket_path_for(short, "instance", None),
+            Some(short.join("instance.sock"))
+        );
     }
 
     #[test]
@@ -426,7 +437,7 @@ mod tests {
     #[test]
     fn a_symlink_at_the_socket_path_is_neither_asked_nor_replaced() {
         let (_dir, home) = home();
-        let path = socket_path(&home).unwrap();
+        let path = socket_path(&home, "instance").unwrap();
         let elsewhere = home.root().join("elsewhere.sock");
         let _other = std::os::unix::net::UnixListener::bind(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();

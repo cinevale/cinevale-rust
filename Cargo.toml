@@ -45,6 +45,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
 # Web addresses (cv-net checks hosts). Already in the tree through reqwest; MIT/Apache-2.0.
 url = "2"
+# JSON (the test hooks' commands and state). Already in the tree through GPUI; MIT/Apache-2.0.
+serde_json = "1"
+# PNG files (the test hooks' screenshots). Already in the tree through GPUI; MIT/Apache-2.0.
+png = "0.18"
 
 # Tests only.
 tempfile = "3"

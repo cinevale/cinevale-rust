@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::assets::{FONT_FAMILY, Icon};
+use crate::test_ids::tracked_div;
 use crate::theme::Theme;
 
 /// What a button does, which decides its look.
@@ -41,8 +42,7 @@ pub fn button(
 ) -> Stateful<Div> {
     let t = Theme::get(cx);
     let (bg, hover, fg) = kind.colours(t);
-    let mut b = div()
-        .id(id)
+    let mut b = tracked_div(id)
         .h(t.button_height)
         .px(px(18.))
         .flex()
@@ -85,8 +85,7 @@ pub fn icon_button(id: impl Into<ElementId>, which: Icon, size: IconButtonSize, 
         IconButtonSize::Large => (t.icon_button_large, px(22.)),
     };
     let hover = t.control_hover;
-    div()
-        .id(id)
+    tracked_div(id)
         .size(diameter)
         .flex()
         .items_center()
@@ -105,8 +104,7 @@ pub fn icon_button(id: impl Into<ElementId>, which: Icon, size: IconButtonSize, 
 pub fn player_button(id: impl Into<ElementId>, which: Icon, diameter: Pixels, cx: &App) -> Stateful<Div> {
     let t = Theme::get(cx);
     let hover = t.player_control_hover;
-    div()
-        .id(id)
+    tracked_div(id)
         .size(diameter)
         .flex()
         .items_center()

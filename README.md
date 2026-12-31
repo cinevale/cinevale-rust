@@ -19,3 +19,21 @@ On macOS no Xcode is needed: the Command Line Tools are enough (GPUI's shaders a
 ## Developing
 
 Read `AGENTS.md` first: the rules every change follows. `scripts/check.sh` runs every check a change must pass.
+
+Development-only features (never in a build for users):
+
+- `test-hooks`: a socket in the app's home that drives the app as a user would, for tests: click elements by id,
+  press keys, type, read the state as JSON, wait on it, take screenshots. `tests/hooks.py` drives it from Python,
+  `cv_test_hooks::client` from Rust (`crates/cv-app/tests/hooks.rs`). Always run it with a scratch home:
+
+  ```sh
+  cargo build --features test-hooks
+  CINEVALE_HOME=/tmp/cv-scratch ./target/debug/cinevale &
+  python3 tests/hooks.py /tmp/cv-scratch click header-settings
+  python3 tests/hooks.py /tmp/cv-scratch screenshot /tmp/cv-scratch/settings.png
+  python3 tests/hooks.py /tmp/cv-scratch quit
+  ```
+
+  Its end-to-end tests run in `scripts/check.sh` and need a display (on Linux, `DISPLAY` or `WAYLAND_DISPLAY`, e.g.
+  under Xvfb); without one they say so and skip.
+- `demo`: a feature that uses every part of the feature contract.

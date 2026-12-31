@@ -6,6 +6,7 @@
 mod assets;
 mod button;
 mod dialog;
+pub mod test_ids;
 mod text_buffer;
 mod text_field;
 mod theme;
@@ -14,6 +15,7 @@ mod toast;
 pub use assets::{Assets, FONT_FAMILY, Icon, LOGO_PATH, register_fonts};
 pub use button::{ButtonKind, IconButtonSize, button, icon, icon_button, logo, player_button, progress_bar};
 pub use dialog::{CloseReason, Dialog, DialogEvent, DialogState};
+pub use test_ids::tracked_div;
 pub use text_buffer::{DEFAULT_MAX_CHARS, SECRET_DOT, TextBuffer};
 pub use text_field::{TextField, TextFieldEvent};
 pub use theme::{Theme, faded};

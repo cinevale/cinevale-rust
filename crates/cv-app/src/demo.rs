@@ -131,6 +131,21 @@ impl Feature for Demo {
     fn shutdown(&self, _cx: &mut App) {
         log::info!("demo: shutting down");
     }
+
+    #[cfg(feature = "test-hooks")]
+    fn hook_state(&self, _cx: &App) -> Option<cv_app_api::serde_json::Value> {
+        Some(cv_app_api::serde_json::json!({ "database": self.db.borrow().is_some() }))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn hook_command(
+        &self,
+        name: &str,
+        args: &[String],
+        _cx: &mut App,
+    ) -> Option<Result<cv_app_api::serde_json::Value, String>> {
+        (name == "echo").then(|| Ok(cv_app_api::serde_json::json!(args)))
+    }
 }
 
 struct DemoPage {

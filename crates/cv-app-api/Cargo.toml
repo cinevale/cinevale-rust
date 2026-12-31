@@ -16,6 +16,11 @@ tokio.workspace = true
 cv-ui = { path = "../cv-ui" }
 gpui.workspace = true
 thiserror.workspace = true
+serde_json = { workspace = true, optional = true }
+
+[features]
+# The test hooks' part of the contract (never in a build for users).
+test-hooks = ["dep:serde_json", "cv-ui/test-hooks"]
 
 [lints]
 workspace = true
