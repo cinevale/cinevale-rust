@@ -27,6 +27,8 @@ rustix = { version = "1", default-features = false, features = ["std"] }
 # scripts); MIT/Apache-2.0, pure Rust, the format the plan picked for settings.
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
+# Grapheme boundaries for the text field's cursor. Already in the tree through GPUI; MIT/Apache-2.0.
+unicode-segmentation = "1"
 
 # Tests only.
 tempfile = "3"

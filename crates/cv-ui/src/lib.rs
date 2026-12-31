@@ -1,0 +1,30 @@
+//! Cinevale's look: the [`Theme`], the font and icons, and the components every screen is built from (buttons, icon
+//! buttons, text fields, dialogs, toasts). Screens never write a colour or a size themselves.
+//!
+//! Call [`init`] once at start, and give GPUI [`Assets`] (`Application::with_assets`) so icons load.
+
+mod assets;
+mod button;
+mod dialog;
+mod text_buffer;
+mod text_field;
+mod theme;
+mod toast;
+
+pub use assets::{Assets, FONT_FAMILY, Icon, register_fonts};
+pub use button::{ButtonKind, IconButtonSize, button, icon, icon_button};
+pub use dialog::{CloseReason, Dialog, DialogEvent, DialogState};
+pub use text_buffer::{DEFAULT_MAX_CHARS, SECRET_DOT, TextBuffer};
+pub use text_field::{TextField, TextFieldEvent};
+pub use theme::{Theme, faded};
+pub use toast::{MAX_WAITING, ToastQueue, Toasts};
+
+/// Sets up the look for the whole app: the theme and the font.
+///
+/// # Errors
+/// When the font can't be registered (the app still works, in the system font).
+pub fn init(cx: &mut gpui::App) -> gpui::Result<()> {
+    cx.set_global(Theme::DARK);
+    text_field::bind_keys(cx);
+    register_fonts(cx)
+}

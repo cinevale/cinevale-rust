@@ -13,6 +13,7 @@ name = "cinevale"
 path = "src/main.rs"
 
 [dependencies]
+cv-ui = { path = "../cv-ui" }
 gpui.workspace = true
 gpui_platform.workspace = true
 
