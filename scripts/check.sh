@@ -22,7 +22,8 @@ else
 fi
 if have hack; then
     echo "== each feature on its own"
-    cargo hack --locked check --workspace --each-feature --no-dev-deps
+    # Dev-dependencies stay in: stripping them (--no-dev-deps) changes the lock file, which --locked refuses.
+    cargo hack --locked check --workspace --each-feature
 else
     skipped="$skipped cargo-hack"
 fi
