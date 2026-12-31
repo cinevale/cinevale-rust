@@ -1299,6 +1299,7 @@ dependencies = [
  "cv-app-api",
  "cv-core",
  "cv-player-rules",
+ "cv-ui",
  "gpui",
  "gpui-video",
  "log",

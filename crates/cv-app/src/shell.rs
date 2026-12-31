@@ -1,7 +1,7 @@
 //! The main window: the header (logo, title, the features' buttons, Settings) over the stage, which shows the current
 //! page with the features' overlays (the player) over it, and the toasts over everything. Esc goes back; Cmd+Q (Ctrl+Q elsewhere) quits.
 
-use cv_app_api::{HeaderButton, PageId, PageSpec, ViewBuilder};
+use cv_app_api::{HeaderButton, PageId, PageSpec, StageCover, ViewBuilder};
 use cv_ui::{FONT_FAMILY, Icon, IconButtonSize, Theme, Toasts, icon_button, logo};
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -52,6 +52,8 @@ pub struct Shell {
     overlays: Vec<(ViewBuilder, Option<AnyView>)>,
     toasts: Entity<Toasts>,
     focus: FocusHandle,
+    /// Redraws when the player starts or stops covering the stage.
+    _cover: gpui::Subscription,
 }
 
 impl Shell {
@@ -74,6 +76,7 @@ impl Shell {
             overlays: overlays.into_iter().map(|b| (b, None)).collect(),
             toasts: cx.new(Toasts::new),
             focus: cx.focus_handle(),
+            _cover: cx.observe_global::<StageCover>(|_, cx| cx.notify()),
         }
     }
 
@@ -187,7 +190,15 @@ impl Render for Shell {
             .iter_mut()
             .map(|(build, view)| view.get_or_insert_with(|| build(window, cx)).clone())
             .collect();
-        div()
+        let cover = cx.try_global::<StageCover>().copied().unwrap_or_default();
+        // In full screen only the stage shows; over the full player the header comes and goes with its controls.
+        let header = (!window.is_fullscreen() && (!cover.covered || cover.header))
+            .then(|| self.header(window, cx).into_any_element());
+        let stage = div()
+            .relative()
+            .child(stage)
+            .children(overlays.into_iter().map(|v| div().absolute().inset_0().child(v)));
+        let root = div()
             .id("shell")
             .key_context("Shell")
             .track_focus(&self.focus)
@@ -198,16 +209,14 @@ impl Render for Shell {
             .flex_col()
             .bg(t.page_background())
             .font_family(FONT_FAMILY)
-            .text_color(t.text_primary)
-            .child(self.header(window, cx))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(stage)
-                    .children(overlays.into_iter().map(|v| div().absolute().inset_0().child(v))),
-            )
-            .child(self.toasts.clone())
+            .text_color(t.text_primary);
+        let root = if cover.covered {
+            // The picture fills the window; the header floats over it, without a background.
+            root.child(stage.absolute().inset_0())
+                .children(header.map(|h| div().absolute().top_0().left_0().right_0().child(h)))
+        } else {
+            root.children(header).child(stage.flex_1().min_h_0())
+        };
+        root.child(self.toasts.clone())
     }
 }

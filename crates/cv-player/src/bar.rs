@@ -1,0 +1,351 @@
+//! The player's controls (`PLAN.md` §1.1): VLC's layout in the app's look. In a window, a bar docked along the
+//! bottom; in full screen, VLC's floating panel. Both are drawn from the player's state by [`PlayerCore`]'s render;
+//! what they do is the core's ([`Control`]).
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use cv_app_api::player::PlayerState;
+use cv_player_rules::format_time;
+use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, progress_bar};
+use gpui::{
+    AnyElement, Bounds, Context, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, StatefulInteractiveElement as _, Styled, Window, canvas, div, linear_color_stop,
+    linear_gradient, px, relative,
+};
+
+use crate::core::{Control, PlayerCore};
+
+/// A slider's bounds, as last drawn (where a click lands on it).
+pub type Area = Rc<Cell<Bounds<Pixels>>>;
+
+/// Where `x` falls along `area`, from 0 to 1.
+pub fn fraction(area: &Area, x: Pixels) -> f32 {
+    let b = area.get();
+    let width = f32::from(b.size.width);
+    if width <= 0.0 {
+        0.0
+    } else {
+        (f32::from(x - b.origin.x) / width).clamp(0.0, 1.0)
+    }
+}
+
+/// A slider: a thin track, filled to `filled` (0 to 1), in a taller strip that takes the clicks. Its bounds go to
+/// `area` each frame; a press starts `start` at where it landed.
+fn slider(
+    id: &'static str,
+    filled: f32,
+    knob: bool,
+    area: &Area,
+    start: fn(&mut PlayerCore, f32, &mut Context<PlayerCore>),
+    cx: &mut Context<PlayerCore>,
+) -> AnyElement {
+    let record = area.clone();
+    let hit = area.clone();
+    let t = Theme::get(cx);
+    let share = if filled.is_finite() { filled.clamp(0., 1.) } else { 0. };
+    cv_ui::tracked_div(id)
+        .relative()
+        .flex()
+        .items_center()
+        .h(px(16.))
+        .cursor_pointer()
+        .child(progress_bar(filled, filled, cx))
+        // The volume's knob, as in the reference: a dot at the level.
+        .children(knob.then(|| {
+            div()
+                .absolute()
+                .left(relative(share))
+                .ml(px(-6.))
+                .size(px(12.))
+                .rounded_full()
+                .bg(t.progress_played)
+        }))
+        .child(
+            canvas(move |bounds, _, _| record.set(bounds), |_, (), _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |core, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                start(core, fraction(&hit, e.position.x), cx);
+            }),
+        )
+        .into_any_element()
+}
+
+/// A flat control (an icon, no disc) that runs `run` on the core; `size` is the icon's.
+fn control(
+    id: &'static str,
+    icon: Icon,
+    size: f32,
+    label: impl Into<gpui::SharedString>,
+    run: Control,
+    cx: &mut Context<PlayerCore>,
+) -> AnyElement {
+    bar_button(ElementId::from(id), icon, px(size), label, cx)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |core, _, window, cx| core.run(run, window, cx)))
+        .into_any_element()
+}
+
+/// The time, elapsed or (after a click) remaining, against the length.
+fn time(state: &PlayerState, shown_at: f32, remaining: bool, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = Theme::get(cx);
+    let length = state.duration.map_or(0.0, |d| d.as_secs_f64());
+    let at = f64::from(shown_at) * length;
+    let now = if remaining {
+        format!("−{}", format_time(length - at))
+    } else {
+        format_time(at)
+    };
+    cv_ui::tracked_div("player-time")
+        .text_size(t.font_small)
+        .text_color(t.player_text)
+        .cursor_pointer()
+        .child(format!("{now} / {}", format_time(length)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|core, _, window, cx| core.run(Control::ToggleRemaining, window, cx)))
+        .into_any_element()
+}
+
+/// What both bars show.
+pub struct Look<'a> {
+    /// The player's state.
+    pub state: &'a PlayerState,
+    /// Where the seek bar's handle is, 0 to 1 (the drag, while dragging).
+    pub played: f32,
+    /// Remaining time shown in place of elapsed.
+    pub remaining: bool,
+    /// The seek bar's bounds.
+    pub seek_area: &'a Area,
+    /// The volume bar's bounds.
+    pub volume_area: &'a Area,
+}
+
+fn volume(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let (icon, label) = if look.state.muted {
+        (Icon::SpeakerX, "Unmute (M)")
+    } else {
+        (Icon::SpeakerHigh, "Mute (M)")
+    };
+    let level = if look.state.muted {
+        0.0
+    } else {
+        f32::from(look.state.volume) / 100.0
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(control("player-mute", icon, 20., label, Control::ToggleMute, cx))
+        .child(div().w(px(80.)).child(slider(
+            "player-volume",
+            level,
+            true,
+            look.volume_area,
+            PlayerCore::volume_from,
+            cx,
+        )))
+        .into_any_element()
+}
+
+fn play_pause(state: &PlayerState, size: f32, cx: &mut Context<PlayerCore>) -> AnyElement {
+    if state.paused {
+        control("player-play", Icon::Play, size, "Play (Space)", Control::PlayPause, cx)
+    } else {
+        control(
+            "player-play",
+            Icon::Pause,
+            size,
+            "Pause (Space)",
+            Control::PlayPause,
+            cx,
+        )
+    }
+}
+
+/// In a window: a flat bar along the bottom over a fade (the reference build's: play, back, forward; the seek bar;
+/// the time; volume with its knob; full screen).
+pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let has_length = look.state.duration.is_some();
+    let wide = f32::from(window.viewport_size().width) > 700.0;
+    div()
+        .id("player-bar")
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .px(t.margin)
+        .pt(px(48.))
+        .pb(px(14.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(gpui::transparent_black(), 0.),
+            linear_color_stop(t.player_scrim_bottom, 1.),
+        ))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .font_family(FONT_FAMILY)
+        .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
+        .child(play_pause(look.state, 20., cx))
+        .child(control(
+            "player-back",
+            Icon::Rewind,
+            20.,
+            "Back 10 seconds (←)",
+            Control::Back,
+            cx,
+        ))
+        .child(control(
+            "player-forward",
+            Icon::FastForward,
+            20.,
+            "Forward 10 seconds (→)",
+            Control::Forward,
+            cx,
+        ))
+        .child(div().flex_1().min_w_0().mx(px(10.)).children(has_length.then(|| {
+            slider(
+                "player-seekbar",
+                look.played,
+                false,
+                look.seek_area,
+                PlayerCore::seek_from,
+                cx,
+            )
+        })))
+        .children(has_length.then(|| time(look.state, look.played, look.remaining, cx)))
+        .children(wide.then(|| volume(look, cx)))
+        .child(control(
+            "player-fullscreen",
+            Icon::CornersOut,
+            20.,
+            "Full screen (F)",
+            Control::Fullscreen,
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// In full screen: VLC's floating panel (times and title; seek bar; volume, back, play, forward; leave full screen).
+pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let length = look.state.duration.map_or(0.0, |d| d.as_secs_f64());
+    let at = f64::from(look.played) * length;
+    let title = look.state.media.as_ref().map_or(String::new(), |m| m.title.clone());
+    let width = (f32::from(window.viewport_size().width) - 32.0).min(560.0);
+    let small = |text: String| {
+        div()
+            .text_size(t.font_small)
+            .text_color(t.player_text_secondary)
+            .child(text)
+    };
+    div()
+        .absolute()
+        .bottom(px(48.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .id("player-panel")
+                .w(px(width))
+                .p(px(14.))
+                .rounded(t.radius_panel)
+                .bg(t.player_control)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .font_family(FONT_FAMILY)
+                .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(small(format_time(at)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_center()
+                                .text_size(t.font_small)
+                                .text_color(t.player_text)
+                                .child(title),
+                        )
+                        .child(small(format_time(length))),
+                )
+                .children(look.state.duration.is_some().then(|| {
+                    slider(
+                        "player-seekbar",
+                        look.played,
+                        false,
+                        look.seek_area,
+                        PlayerCore::seek_from,
+                        cx,
+                    )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().child(volume(look, cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(14.))
+                                .child(control(
+                                    "player-back",
+                                    Icon::Rewind,
+                                    32.,
+                                    "Back 10 seconds (←)",
+                                    Control::Back,
+                                    cx,
+                                ))
+                                .child(play_pause(look.state, 28., cx))
+                                .child(control(
+                                    "player-forward",
+                                    Icon::FastForward,
+                                    22.,
+                                    "Forward 10 seconds (→)",
+                                    Control::Forward,
+                                    cx,
+                                )),
+                        )
+                        .child(div().flex_1().flex().justify_end().child(control(
+                            "player-fullscreen",
+                            Icon::CornersIn,
+                            32.,
+                            "Leave full screen (F)",
+                            Control::Fullscreen,
+                            cx,
+                        ))),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Where the seek bar shows the playhead, 0 to 1.
+pub fn played(state: &PlayerState, drag: Option<f32>) -> f32 {
+    drag.unwrap_or_else(|| {
+        let length = state.duration.map_or(0.0, |d| d.as_secs_f64());
+        if length > 0.0 {
+            #[allow(clippy::cast_possible_truncation, reason = "a share between 0 and 1")]
+            let share = (state.position.as_secs_f64() / length).clamp(0.0, 1.0) as f32;
+            share
+        } else {
+            0.0
+        }
+    })
+}

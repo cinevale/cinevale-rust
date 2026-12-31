@@ -61,3 +61,16 @@ pub struct UiContributions {
     /// nothing to show.
     pub overlays: Vec<ViewBuilder>,
 }
+
+/// Whether a view covers the whole stage and window (the full player with something open): the shell then draws the
+/// stage under its header, which floats over it without a background and shows only when `header` says (with the
+/// player's controls). Set by the player when it changes; read by the shell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageCover {
+    /// The stage is covered.
+    pub covered: bool,
+    /// The header shows over it.
+    pub header: bool,
+}
+
+impl gpui::Global for StageCover {}

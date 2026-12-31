@@ -12,13 +12,14 @@ publish.workspace = true
 cv-app-api = { path = "../cv-app-api" }
 cv-core = { path = "../cv-core" }
 cv-player-rules = { path = "../cv-player-rules" }
+cv-ui = { path = "../cv-ui" }
 gpui.workspace = true
 gpui-video.workspace = true
 log.workspace = true
 
 [features]
 # The player's hook commands and state (never in a build for users).
-test-hooks = ["cv-app-api/test-hooks"]
+test-hooks = ["cv-app-api/test-hooks", "cv-ui/test-hooks"]
 
 [lints]
 workspace = true

@@ -13,15 +13,79 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use cv_app_api::StageCover;
 use cv_app_api::player::{
     FailureKind, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent, PlayerFailure, PlayerListener,
     PlayerMode, PlayerState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
 };
 use cv_core::error::UserMessage;
-use cv_player_rules::limits::{POSITION_STEPS, SPEED_RANGE, VOLUME_MAX};
-use cv_player_rules::track_label;
-use gpui::{App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Task, Window, div};
+use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, VOLUME_MAX, VOLUME_STEP};
+use cv_player_rules::{controls_hide, track_label};
+
+use crate::bar::{self, Area};
+use cv_ui::Theme;
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Render, Styled, Task, Window, actions, div, linear_color_stop,
+    linear_gradient, px,
+};
 use gpui_video::{DecodePath, Decoding, State, VideoView};
+
+actions!(
+    player,
+    [
+        /// Play or pause.
+        PlayPause,
+        /// Back 10 s.
+        SkipBack,
+        /// Forward 10 s.
+        SkipForward,
+        /// Volume up 5.
+        VolumeUp,
+        /// Volume down 5.
+        VolumeDown,
+        /// Mute or unmute.
+        ToggleMute,
+        /// Full screen or not.
+        ToggleFullscreen
+    ]
+);
+
+/// The player's keys, the C++ app's (`PlayerView.qml:253-272`): they act while the player has the keyboard.
+pub fn bind_keys(cx: &mut App) {
+    let context = Some("Player");
+    cx.bind_keys([
+        KeyBinding::new("space", PlayPause, context),
+        KeyBinding::new("k", PlayPause, context),
+        KeyBinding::new("left", SkipBack, context),
+        KeyBinding::new("right", SkipForward, context),
+        KeyBinding::new("up", VolumeUp, context),
+        KeyBinding::new("down", VolumeDown, context),
+        KeyBinding::new("m", ToggleMute, context),
+        KeyBinding::new("f", ToggleFullscreen, context),
+    ]);
+}
+
+/// What a control or key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Play or pause.
+    PlayPause,
+    /// Back [`SKIP`].
+    Back,
+    /// Forward [`SKIP`].
+    Forward,
+    /// Volume up [`VOLUME_STEP`].
+    VolumeUp,
+    /// Volume down [`VOLUME_STEP`].
+    VolumeDown,
+    /// Mute or unmute.
+    ToggleMute,
+    /// Full screen or not.
+    Fullscreen,
+    /// Remaining time in place of elapsed, or back.
+    ToggleRemaining,
+}
 
 /// How often the track lists are read again.
 const TRACKS_EVERY: Duration = Duration::from_millis(500);
@@ -64,6 +128,10 @@ struct Queued {
 }
 
 /// The one player. See the module's notes.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of the player and its controls"
+)]
 pub struct PlayerCore {
     state: PlayerState,
     video: Option<Entity<VideoView>>,
@@ -85,6 +153,27 @@ pub struct PlayerCore {
     tracks_read: Option<Instant>,
     pub(crate) events: Vec<PlayerEvent>,
     pub(crate) listeners: Listeners,
+    // The controls. Owner: this view; the hide timer is dropped (cancelled) with each wake.
+    focus: FocusHandle,
+    /// The controls are showing.
+    controls: bool,
+    hide_timer: Option<Task<()>>,
+    /// The pointer is over the bar or panel (they don't hide under it).
+    over_bar: bool,
+    /// Remaining time shown in place of elapsed.
+    remaining: bool,
+    /// The seek bar being dragged: where to, 0 to 1 (sought on release).
+    seek_drag: Option<f32>,
+    /// The volume bar being dragged.
+    volume_drag: bool,
+    seek_area: Area,
+    volume_area: Area,
+    /// Full screen asked for without a window at hand (the test hooks): applied at the next draw.
+    fullscreen_asked: bool,
+    /// The window was full screen when last drawn.
+    fullscreen: bool,
+    /// Take the keyboard at the next draw (a new open in the full player).
+    wants_focus: bool,
 }
 
 impl PlayerCore {
@@ -105,6 +194,18 @@ impl PlayerCore {
             tracks_read: None,
             events: Vec::new(),
             listeners: Listeners::default(),
+            focus: cx.focus_handle(),
+            controls: true,
+            hide_timer: None,
+            over_bar: false,
+            remaining: false,
+            seek_drag: None,
+            volume_drag: false,
+            seek_area: Area::default(),
+            volume_area: Area::default(),
+            fullscreen_asked: false,
+            fullscreen: false,
+            wants_focus: false,
         }
     }
 
@@ -164,6 +265,8 @@ impl PlayerCore {
         self.state.pending = Some(identity.clone());
         self.state.mode = PlayerMode::Full;
         self.events.push(PlayerEvent::Opening { id, identity });
+        self.wants_focus = true;
+        self.wake(cx);
         id
     }
 
@@ -487,6 +590,125 @@ impl PlayerCore {
         })
     }
 
+    /// The controls' and full screen's state, for the test hooks.
+    pub(crate) fn ui(&self) -> (bool, bool, bool) {
+        (self.controls, self.fullscreen, self.remaining)
+    }
+
+    /// Shows the controls, and hides them again after [`CONTROLS_HIDE`] if nothing keeps them up
+    /// ([`controls_hide`]: playing, the pointer off the bar).
+    pub(crate) fn wake(&mut self, cx: &mut Context<Self>) {
+        if !self.controls {
+            self.controls = true;
+            cx.notify();
+        }
+        self.hide_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CONTROLS_HIDE).await;
+            // The player may be gone (quit); then there's nothing to hide.
+            let _ = this.update(cx, |core, cx| {
+                let playing = core.state.open.is_some() && !core.state.paused;
+                if controls_hide(
+                    playing,
+                    false,
+                    core.over_bar,
+                    core.seek_drag.is_some() || core.volume_drag,
+                ) {
+                    core.controls = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The pointer went onto the bar or off it. Only a change counts: the bar is drawn anew each frame.
+    pub(crate) fn bar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.over_bar != hovered {
+            self.over_bar = hovered;
+            self.wake(cx);
+        }
+    }
+
+    /// Asks for full screen (or out of it) from where there's no window: done at the next draw.
+    pub(crate) fn ask_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_asked = true;
+        cx.notify();
+    }
+
+    /// Runs a control or key, then shows the controls.
+    pub(crate) fn run(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
+        match control {
+            Control::PlayPause => {
+                if self.state.open.is_some() {
+                    if self.state.paused {
+                        self.play(cx);
+                    } else {
+                        self.pause(cx);
+                    }
+                }
+            }
+            Control::Back => self.skip(-SKIP, cx),
+            Control::Forward => self.skip(SKIP, cx),
+            Control::VolumeUp => self.set_volume(self.state.volume.saturating_add(VOLUME_STEP), cx),
+            Control::VolumeDown => self.set_volume(self.state.volume.saturating_sub(VOLUME_STEP), cx),
+            Control::ToggleMute => self.set_muted(!self.state.muted, cx),
+            Control::Fullscreen => window.toggle_fullscreen(),
+            Control::ToggleRemaining => {
+                self.remaining = !self.remaining;
+                cx.notify();
+            }
+        }
+        self.wake(cx);
+        self.send_later(cx);
+    }
+
+    /// The seek bar was pressed at `at` (0 to 1): it follows the pointer, and seeks on release.
+    pub(crate) fn seek_from(&mut self, at: f32, cx: &mut Context<Self>) {
+        self.seek_drag = Some(at);
+        self.wake(cx);
+        cx.notify();
+    }
+
+    /// The volume bar was pressed at `at` (0 to 1): the volume follows the pointer.
+    pub(crate) fn volume_from(&mut self, at: f32, cx: &mut Context<Self>) {
+        self.volume_drag = true;
+        self.set_volume_share(at, cx);
+    }
+
+    fn set_volume_share(&mut self, at: f32, cx: &mut Context<Self>) {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "0 to 100 by the clamp"
+        )]
+        let volume = (at.clamp(0.0, 1.0) * f32::from(VOLUME_MAX)).round() as u8;
+        if self.state.muted {
+            self.set_muted(false, cx);
+        }
+        self.set_volume(volume, cx);
+        self.send_later(cx);
+    }
+
+    fn pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.seek_drag.is_some() {
+            self.seek_drag = Some(bar::fraction(&self.seek_area, e.position.x));
+            cx.notify();
+        }
+        if self.volume_drag {
+            self.set_volume_share(bar::fraction(&self.volume_area, e.position.x), cx);
+        }
+        self.wake(cx);
+    }
+
+    fn released(&mut self, cx: &mut Context<Self>) {
+        self.volume_drag = false;
+        if let Some(at) = self.seek_drag.take()
+            && let Some(length) = self.state.duration
+        {
+            self.seek(length.mul_f32(at), SeekMode::Exact, cx);
+            self.send_later(cx);
+        }
+    }
+
     /// Asks the window how to decode, once; a waiting open goes ahead when it answers.
     fn ask_decoding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.decoding, DecodingChoice::Unknown) {
@@ -559,6 +781,10 @@ impl PlayerCore {
             }
         }
         self.state.paused = !matches!(state, State::Playing | State::Buffering);
+        // Playing started or stopped (the end, a failure): the controls show, and hide again only while playing.
+        if self.state.paused != before.paused {
+            self.wake(cx);
+        }
         self.state.buffering = state == State::Buffering;
         self.state.position = position;
         self.state.duration = duration;
@@ -642,11 +868,88 @@ impl Render for PlayerCore {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ask_decoding(window, cx);
         self.sync(cx);
-        self.send_later(cx);
-        match (self.state.mode, &self.video) {
-            // Nothing drawn, nothing to click: the stage shows through.
-            (PlayerMode::Hidden, _) => div(),
-            (_, video) => div().size_full().bg(gpui::black()).children(video.clone()),
+        if std::mem::take(&mut self.fullscreen_asked) {
+            window.toggle_fullscreen();
         }
+        self.fullscreen = window.is_fullscreen();
+        // The shell lays the header over the picture while the full player shows something, with the controls.
+        let cover = StageCover {
+            covered: self.state.mode == PlayerMode::Full && self.state.open.is_some(),
+            header: self.controls,
+        };
+        if cx.try_global::<StageCover>() != Some(&cover) {
+            cx.set_global(cover);
+        }
+        if self.state.mode == PlayerMode::Hidden {
+            self.send_later(cx);
+            // Nothing drawn, nothing to click: the stage shows through.
+            return div().into_any_element();
+        }
+        if std::mem::take(&mut self.wants_focus) {
+            window.focus(&self.focus, cx);
+        }
+        let controls = (self.controls && self.state.open.is_some()).then(|| {
+            let look = bar::Look {
+                state: &self.state,
+                played: bar::played(&self.state, self.seek_drag),
+                remaining: self.remaining,
+                seek_area: &self.seek_area,
+                volume_area: &self.volume_area,
+            };
+            if self.fullscreen {
+                bar::floating(&look, window, cx)
+            } else {
+                bar::docked(&look, window, cx)
+            }
+        });
+        self.send_later(cx);
+        cv_ui::tracked_div("player")
+            .key_context("Player")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .bg(gpui::black())
+            .on_action(cx.listener(|core, _: &PlayPause, w, cx| core.run(Control::PlayPause, w, cx)))
+            .on_action(cx.listener(|core, _: &SkipBack, w, cx| core.run(Control::Back, w, cx)))
+            .on_action(cx.listener(|core, _: &SkipForward, w, cx| core.run(Control::Forward, w, cx)))
+            .on_action(cx.listener(|core, _: &VolumeUp, w, cx| core.run(Control::VolumeUp, w, cx)))
+            .on_action(cx.listener(|core, _: &VolumeDown, w, cx| core.run(Control::VolumeDown, w, cx)))
+            .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
+            .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
+            .on_mouse_move(cx.listener(|core, e: &MouseMoveEvent, _, cx| core.pointer_moved(e, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|core, e: &MouseDownEvent, window, cx| {
+                    window.focus(&core.focus, cx);
+                    // A double click toggles full screen (`PlayerView.qml:253`); a click only shows the controls.
+                    if e.click_count == 2 && core.state.open.is_some() {
+                        core.run(Control::Fullscreen, window, cx);
+                    } else {
+                        core.wake(cx);
+                    }
+                }),
+            )
+            .on_mouse_up(MouseButton::Left, cx.listener(|core, _, _, cx| core.released(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|core, _, _, cx| core.released(cx)))
+            .children(self.video.clone())
+            // Behind the floating header, so it reads over a bright picture.
+            .children(
+                (self.controls && self.state.open.is_some() && !self.fullscreen).then(|| {
+                    let t = Theme::get(cx);
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(t.header_height + px(24.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(t.player_scrim_top, 0.),
+                            linear_color_stop(gpui::transparent_black(), 1.),
+                        ))
+                }),
+            )
+            .children(controls)
+            .into_any_element()
     }
 }

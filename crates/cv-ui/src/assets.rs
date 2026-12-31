@@ -1,7 +1,8 @@
 //! The font and icons, built into the binary: nothing is read from disk at run time.
 //!
 //! Be Vietnam Pro (SIL Open Font License 1.1, `assets/fonts/LICENSE-BeVietnamPro.txt`) and Phosphor icons (MIT,
-//! `assets/icons/LICENSE-phosphor`), the same files the Qt app shipped.
+//! `assets/icons/LICENSE-phosphor`), the same files the Qt app shipped, plus `stop` (Phosphor 2.1.1, fill weight, as
+//! `play` and `pause` are).
 
 use std::borrow::Cow;
 
@@ -87,6 +88,7 @@ icons! {
     SpeakerX => "speaker-x",
     StarFill => "star-fill",
     Star => "star",
+    Stop => "stop",
     Subtitles => "subtitles",
     TelevisionSimple => "television-simple",
     Translate => "translate",

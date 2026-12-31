@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bar;
 mod core;
 
 use std::cell::{Cell, RefCell};
@@ -44,6 +45,17 @@ impl PlayerHandle {
     #[must_use]
     pub fn view(&self) -> AnyView {
         self.core.clone().into()
+    }
+
+    /// The controls are showing, the window is full screen, remaining time is shown: for the test hooks.
+    #[must_use]
+    pub fn ui(&self, cx: &App) -> (bool, bool, bool) {
+        self.core.read(cx).ui()
+    }
+
+    /// Full screen, or out of it, at the next draw.
+    pub fn toggle_fullscreen(&self, cx: &mut App) {
+        self.core.update(cx, PlayerCore::ask_fullscreen);
     }
 
     /// Runs `f` on the core, then sends the events it queued, outside the update.
@@ -231,6 +243,7 @@ impl Feature for PlayerFeature {
     }
 
     fn init(&self, ctx: &mut InitContext<'_>, cx: &mut App) -> Result<(), InitError> {
+        crate::core::bind_keys(cx);
         let handle = Rc::new(PlayerHandle::new(cx));
         ctx.services
             .provide::<dyn PlayerApi>(handle.clone())
@@ -259,7 +272,7 @@ impl Feature for PlayerFeature {
     #[cfg(feature = "test-hooks")]
     fn hook_state(&self, cx: &App) -> Option<cv_app_api::serde_json::Value> {
         let handle = self.handle.borrow().clone()?;
-        Some(hooks::state(&PlayerApi::state(&*handle, cx)))
+        Some(hooks::state(&PlayerApi::state(&*handle, cx), handle.ui(cx)))
     }
 
     #[cfg(feature = "test-hooks")]
@@ -270,7 +283,7 @@ impl Feature for PlayerFeature {
         cx: &mut App,
     ) -> Option<Result<cv_app_api::serde_json::Value, String>> {
         let handle = self.handle.borrow().clone()?;
-        hooks::command(&*handle, name, args, cx)
+        hooks::command(&handle, name, args, cx)
     }
 }
 

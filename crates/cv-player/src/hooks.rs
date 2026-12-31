@@ -9,7 +9,7 @@ use cv_app_api::serde_json::{Value, json};
 use gpui::App;
 
 /// `features.player`: what the bar and the tests read.
-pub fn state(s: &PlayerState) -> Value {
+pub fn state(s: &PlayerState, (controls, fullscreen, remaining): (bool, bool, bool)) -> Value {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     json!({
         "open": s.open.map(cv_app_api::player::OpenId::get),
@@ -28,13 +28,61 @@ pub fn state(s: &PlayerState) -> Value {
         "audio_tracks": s.audio_tracks.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
         "subtitle_tracks": s.subtitle_tracks.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
         "error": s.error.as_ref().map(|e| e.message.what.clone()),
+        "controls": controls,
+        "fullscreen": fullscreen,
+        "remaining": remaining,
     })
 }
 
 /// Runs `player.<name>`; `None` when there's no such command.
-pub fn command(player: &dyn PlayerApi, name: &str, args: &[String], cx: &mut App) -> Option<Result<Value, String>> {
+pub fn command(
+    handle: &crate::PlayerHandle,
+    name: &str,
+    args: &[String],
+    cx: &mut App,
+) -> Option<Result<Value, String>> {
+    let player: &dyn PlayerApi = handle;
     let arg = || args.first().map_or("", String::as_str);
+    let number = |what: &str| {
+        arg()
+            .parse::<f64>()
+            .map_err(|_| format!("{name} takes {what}, not {:?}", arg()))
+    };
     Some(match name {
+        "volume" => number("0 to 100").and_then(|v| {
+            if !(0.0..=100.0).contains(&v) {
+                return Err(format!("volume takes 0 to 100, not {v}"));
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "0 to 100 by the check"
+            )]
+            player.set_volume(v.round() as u8, cx);
+            Ok(Value::Null)
+        }),
+        "mute" => match arg() {
+            "" | "toggle" => {
+                let muted = player.state(cx).muted;
+                player.set_muted(!muted, cx);
+                Ok(Value::Null)
+            }
+            "on" | "off" => {
+                player.set_muted(arg() == "on", cx);
+                Ok(Value::Null)
+            }
+            other => Err(format!("mute takes on, off or toggle, not {other:?}")),
+        },
+        "rate" => number("a speed like 1.5")
+            .and_then(|r| player.set_speed(r, cx).map(|()| Value::Null).map_err(|e| e.to_string())),
+        "skip" => number("seconds").map(|s| {
+            player.skip(s, cx);
+            Value::Null
+        }),
+        "fullscreen" => {
+            handle.toggle_fullscreen(cx);
+            Ok(Value::Null)
+        }
         // A file on this computer, opened paused as from the Open dialog.
         "file" => open_file(player, arg(), cx),
         "play" => {

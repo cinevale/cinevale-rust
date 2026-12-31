@@ -555,3 +555,143 @@ fn many_opens_and_stops_leave_no_threads_or_files_behind() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+/// Opens the 4 s test clip and waits until it's open.
+fn open_clip(client: &mut Client) -> Value {
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["error"].is_null()
+    })
+}
+
+#[test]
+fn the_bar_and_the_keys_drive_the_player() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    let p = open_clip(&mut client);
+    assert_eq!(p["controls"], true, "the bar shows on open");
+
+    // Play and pause, by the button and by Space (the player has the keyboard once something opens).
+    client.ok("click", &["player-play"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
+    client.ok("click", &["player-play"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == true);
+    client.ok("key", &["space"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
+    client.ok("key", &["k"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == true);
+
+    // The seek bar: a click in its middle goes to the middle (sought on release).
+    client.ok("click", &["player-seekbar"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        (1500..=2500).contains(&ms(p, "position_ms"))
+    });
+    assert!((1500..=2500).contains(&ms(&p, "position_ms")), "{p}");
+    // Back 10 s stops at the start; forward 10 s stops at the end.
+    client.ok("click", &["player-back"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") < 300);
+    client.ok("key", &["right"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") >= 3500);
+    client.ok("key", &["left"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") < 300);
+
+    // Volume: ↑ and ↓ by 5, M mutes, the bar's middle is 50, the speaker unmutes.
+    client.ok("player.volume", &["50"]).unwrap();
+    client.ok("key", &["up"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["volume"] == 55);
+    client.ok("key", &["down"]).unwrap();
+    client.ok("key", &["down"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["volume"] == 45);
+    client.ok("key", &["m"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["muted"] == true);
+    client.ok("click", &["player-mute"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["muted"] == false);
+    client.ok("player.volume", &["100"]).unwrap();
+    client.ok("click", &["player-volume"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        (45..=55).contains(&p["volume"].as_u64().unwrap_or(0))
+    });
+
+    // The time shows the remaining time after a click.
+    client.ok("click", &["player-time"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["remaining"] == true);
+
+    // Speed and skips from the hooks, and their limits.
+    client.ok("player.rate", &["1.5"]).unwrap();
+    assert_eq!(player(&mut client)["speed"], 1.5);
+    assert!(client.call("player.rate", &["9"]).unwrap().is_err());
+    assert!(client.call("player.volume", &["101"]).unwrap().is_err());
+
+    // Stop (the Playback menu's, later; the bar has none): nothing open, no bar.
+    client.ok("player.stop", &[]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| p["open"].is_null());
+    assert!(
+        !client.ok("state", &[]).unwrap()["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-play"),
+        "{p}"
+    );
+
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn the_controls_hide_while_playing_and_come_back_on_a_move() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    open_clip(&mut client);
+    // Paused: they stay.
+    std::thread::sleep(cv_player_rules_hide() + Duration::from_millis(500));
+    assert_eq!(player(&mut client)["controls"], true, "paused, the controls stay");
+    client.ok("player.play", &[]).unwrap();
+    // The pointer to the middle of the picture, off the bar (the controls stay while it's on the bar; on a desktop
+    // the real pointer may be resting there).
+    client.ok("hover", &["player"]).unwrap();
+    // Playing, untouched: gone after 2.5 s.
+    player_until(&mut client, Duration::from_secs(10), |p| p["controls"] == false);
+    client.ok("hover", &["player"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["controls"] == true);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// How long the controls wait before hiding (`cv_player_rules::limits::CONTROLS_HIDE`).
+fn cv_player_rules_hide() -> Duration {
+    Duration::from_millis(2500)
+}
+
+/// Full screen by F and back by the panel's button; the header hides in full screen. macOS only: under Xvfb there's
+/// no window manager to make a window full screen.
+#[cfg(target_os = "macos")]
+#[test]
+fn f_makes_the_player_full_screen_with_the_floating_panel() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    open_clip(&mut client);
+    client.ok("key", &["f"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["fullscreen"] == true);
+    let elements = client.ok("state", &[]).unwrap()["elements"].clone();
+    assert!(
+        !elements.as_array().unwrap().iter().any(|e| e == "header-settings"),
+        "the header hides: {elements}"
+    );
+    client.ok("click", &["player-fullscreen"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["fullscreen"] == false);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}

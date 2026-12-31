@@ -111,6 +111,30 @@ pub fn icon_button(
         .named(label)
 }
 
+/// A flat control in the player's bar: a white icon with no disc, a faint round highlight under the pointer.
+/// `label` as for [`icon_button`].
+#[must_use]
+pub fn bar_button(
+    id: impl Into<ElementId>,
+    which: Icon,
+    glyph: Pixels,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = Theme::get(cx);
+    let hover = t.player_control_hover;
+    tracked_div(id)
+        .size(glyph + px(14.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon(which, glyph, t.player_text))
+        .named(label)
+}
+
 /// A round control over the video: a white icon on a dark, see-through disc. `label` as for [`icon_button`].
 #[must_use]
 pub fn player_button(
