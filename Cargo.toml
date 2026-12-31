@@ -18,6 +18,16 @@ gpui = { git = "https://github.com/cinevale/gpui", rev = "0250a9bb0a67cfa00ec54a
 # GPUI's platform backends (windows, input, the renderer per OS).
 gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "0250a9bb0a67cfa00ec54a74fe2274e540fd0c33", default-features = false }
 
+# Small crates, each already in the tree through GPUI (so no new code is built), at the versions it uses.
+thiserror = "2"
+getrandom = "0.3"
+rustix = { version = "1", default-features = false, features = ["std"] }
+
+# Tests only.
+tempfile = "3"
+# Property tests (AGENTS.md section 10). New to the tree, test builds only; MIT/Apache-2.0, pure Rust.
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 # The lint floor from AGENTS.md section 4. A lint is allowed only per item, with a reason.
 [workspace.lints.rust]
 unsafe_code = "forbid"
