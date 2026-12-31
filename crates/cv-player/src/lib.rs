@@ -11,6 +11,7 @@ mod bar;
 mod core;
 mod dialogs;
 mod lists;
+mod record;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -194,12 +195,13 @@ impl PlayerApi for PlayerHandle {
     /// Needs gpui-video's live cache (G2): nothing until then.
     fn go_live(&self, _cx: &mut App) {}
 
-    /// Recording arrives with player slice 8.
-    fn start_recording(&self, _cx: &mut App) -> Result<(), UserMessage> {
-        Err(UserMessage::just("Recording isn't in this version of the player yet."))
+    fn start_recording(&self, cx: &mut App) -> Result<(), UserMessage> {
+        self.run(cx, PlayerCore::start_recording)
     }
 
-    fn stop_recording(&self, _cx: &mut App) {}
+    fn stop_recording(&self, cx: &mut App) {
+        self.run(cx, PlayerCore::stop_recording);
+    }
 
     fn state(&self, cx: &App) -> PlayerState {
         self.core.read(cx).state()
@@ -282,6 +284,10 @@ impl Feature for PlayerFeature {
     fn init(&self, ctx: &mut InitContext<'_>, cx: &mut App) -> Result<(), InitError> {
         crate::core::bind_keys(cx);
         let handle = Rc::new(PlayerHandle::new(cx));
+        let recordings = ctx.home.root().join(crate::record::DIR);
+        handle
+            .core
+            .update(cx, |core, cx| core.set_recordings_folder(recordings, cx));
         ctx.services
             .provide::<dyn PlayerApi>(handle.clone())
             .map_err(|e| InitError(e.to_string().into()))?;
@@ -303,6 +309,7 @@ impl Feature for PlayerFeature {
     /// Ends what plays: its decoder threads stop and are joined (gpui-video's drop, under 2 s even mid-playback).
     fn shutdown(&self, cx: &mut App) {
         if let Some(handle) = self.handle.borrow().clone() {
+            handle.core.update(cx, PlayerCore::finish_recording_now);
             handle.stop(cx);
         }
     }

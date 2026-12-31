@@ -22,7 +22,7 @@ gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "c710f7b730822
 # Our video playback crate (GPL-3.0): lumina-video's decoding, sound and sync drawn through our GPUI fork, at the
 # rev that pins the same GPUI. **C code**: FFmpeg (LGPL/GPL) and libass (ISC), linked from the system; `hwdec` adds
 # hardware decoding (VideoToolbox, VA-API, NVDEC), loaded at run time.
-gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "5ba1ee474c0299ba4514e712eeeeceafbba770f6", features = ["hwdec"] }
+gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "f40c52b43f258d5eca80ad0c02067cd6639b638a", features = ["hwdec"] }
 
 # Small crates, each already in the tree through GPUI (so no new code is built), at the versions it uses.
 thiserror = "2"
@@ -54,6 +54,9 @@ url = "2"
 percent-encoding = "2"
 # JSON (the test hooks' commands and state). Already in the tree through GPUI; MIT/Apache-2.0.
 serde_json = "1"
+# Local time for recording names (the system's time zone database). Already built through GPUI; Unlicense/MIT,
+# pure Rust.
+jiff = "1.1"
 # Saving settings.toml without losing the user's comments and layout (cv-core). Same project as toml; MIT/Apache-2.0,
 # pure Rust.
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }

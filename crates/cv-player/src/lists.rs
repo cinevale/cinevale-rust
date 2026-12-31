@@ -91,6 +91,8 @@ pub enum Pick {
     Aspect(Option<Shape>),
     /// Crops the picture to this shape (`None`: no crop).
     Crop(Option<Shape>),
+    /// Starts or stops recording.
+    Record,
     /// Opens another list in this one's place.
     Open(List),
 }
@@ -139,6 +141,16 @@ pub fn rows(list: List, state: &PlayerState) -> Vec<Row> {
             .collect()
         }
         List::More => vec![
+            Row {
+                text: if state.recording.is_some() {
+                    "Stop recording (R)"
+                } else {
+                    "Record (R)"
+                }
+                .into(),
+                checked: false,
+                pick: Pick::Record,
+            },
             Row {
                 text: format!("Aspect ratio · {}", shape_text(state.aspect, &ASPECTS)).into(),
                 checked: false,
@@ -365,7 +377,7 @@ mod tests {
             .into_iter()
             .map(|r| r.text.to_string())
             .collect();
-        assert_eq!(more, ["Aspect ratio · 4:3", "Crop · 2.39:1"]);
+        assert_eq!(more, ["Record (R)", "Aspect ratio · 4:3", "Crop · 2.39:1"]);
         // 16:9 and 16:10 are close; only the right one is checked.
         let state = PlayerState {
             crop: Shape::parse("16:10").unwrap(),
@@ -386,7 +398,7 @@ mod tests {
             ..PlayerState::default()
         };
         let more = rows(List::More, &state);
-        assert_eq!(more[0].text, "Aspect ratio · 3.00:1");
+        assert_eq!(more[1].text, "Aspect ratio · 3.00:1");
         assert!(rows(List::Aspect, &state).iter().all(|r| !r.checked));
     }
 }

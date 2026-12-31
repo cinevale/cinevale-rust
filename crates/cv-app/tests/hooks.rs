@@ -855,17 +855,17 @@ fn the_caret_sets_the_aspect_ratio_and_crop() {
     let mut client = Client::connect(home.path(), START).unwrap();
     open_clip(&mut client);
     client.ok("hover", &["player"]).unwrap();
-    // The caret's list names what's chosen, and opens each list in its place.
+    // The caret's list (Record, then the aspect ratio and crop it names) opens each list in its place.
     client.ok("click", &["player-more-button"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "more");
-    client.ok("click", &["player-more-0"]).unwrap();
+    client.ok("click", &["player-more-1"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "aspect");
     client.ok("click", &["player-aspect-2"]).unwrap();
     let p = player_until(&mut client, Duration::from_secs(5), |p| p["aspect"] == "1.33:1");
     assert!(p["list"].is_null(), "choosing closes the list: {p}");
     client.ok("click", &["player-more-button"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "more");
-    client.ok("click", &["player-more-1"]).unwrap();
+    client.ok("click", &["player-more-2"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "crop");
     client.ok("click", &["player-crop-7"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["crop"] == "2.39:1");
@@ -1080,4 +1080,164 @@ fn the_open_dialog_plays_links_and_failures_open_the_error_dialog() {
     assert_eq!(page(&mut client), "home");
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// The recordings folder's files, sorted.
+fn recordings(home: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home.join("recordings")).map_or_else(
+        |_| Vec::new(),
+        |d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        },
+    );
+    names.sort();
+    names
+}
+
+/// Waits until the recordings folder holds `n` saved recordings (each a `.mkv` with its `.json` note).
+fn saved_until(home: &Path, n: usize, limit: Duration) -> Vec<String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let files = recordings(home);
+        let has = |ext: &str| {
+            files
+                .iter()
+                .filter(|f| Path::new(f).extension().is_some_and(|x| x == ext))
+                .count()
+        };
+        let (mkv, notes) = (has("mkv"), has("json"));
+        if mkv == n && notes == n {
+            return files;
+        }
+        assert!(Instant::now() < deadline, "{n} recordings in {limit:?}: {files:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn recording_saves_a_file_and_its_note_and_ends_with_what_plays() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    // What a crash left, and the user's own file.
+    let dir = home.path().join("recordings");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("old 2026-01-01 10.00.00.mkv.part"), b"half").unwrap();
+    std::fs::write(dir.join("mine.txt"), b"mine").unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    // At start the unfinished recording goes; nothing else is touched.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while recordings(home.path()) != ["mine.txt"] {
+        assert!(Instant::now() < deadline, "{:?}", recordings(home.path()));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Nothing playing: refused, saying so.
+    let refused = client.call("player.record", &["on"]).unwrap();
+    assert_eq!(refused, Err("Nothing is playing.".to_owned()));
+
+    // R records; the badge shows; a click on it stops; the file and its note are saved.
+    open_clip(&mut client);
+    client.ok("player.rate", &["0.25"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("key", &["r"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    assert!(on_screen(&mut client, "player-rec"), "the REC badge");
+    client.ok("click", &["player-rec"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| {
+        p["recording"] == false && p["finishing"] == 0
+    });
+    toast_until(&mut client, "Recording saved", Duration::from_secs(10));
+    let files = saved_until(home.path(), 1, Duration::from_secs(10));
+    let note_name = files
+        .iter()
+        .find(|f| Path::new(f).extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    assert!(
+        note_name.starts_with("testsrc-4s.mp4 "),
+        "named by the title and the time: {files:?}"
+    );
+    let note: Value = serde_json::from_slice(&std::fs::read(dir.join(note_name)).unwrap()).unwrap();
+    assert_eq!(note["version"], 1);
+    assert_eq!(note["title"], "testsrc-4s.mp4");
+    assert_eq!(note["source"], "file");
+    assert!(note["duration"].as_f64().is_some_and(|d| d >= 0.0), "{note}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "the folder is the user's alone: {mode:o}");
+    }
+
+    // A recording ends with a new open.
+    client.ok("player.record", &["on"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    open_clip(&mut client);
+    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == false);
+    saved_until(home.path(), 2, Duration::from_secs(10));
+
+    // ... and at the end of the file.
+    client.ok("player.rate", &["4"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    client.ok("player.record", &["on"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    player_until(&mut client, Duration::from_secs(20), |p| p["recording"] == false);
+    saved_until(home.path(), 3, Duration::from_secs(10));
+    assert!(recordings(home.path()).contains(&"mine.txt".to_owned()));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn a_recording_killed_mid_way_is_cleaned_up_at_the_next_start() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    open_clip(&mut client);
+    client.ok("player.rate", &["0.25"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    client.ok("player.record", &["on"]).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["recording"] == true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !recordings(home.path())
+        .iter()
+        .any(|f| Path::new(f).extension().is_some_and(|x| x == "part"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "a .part while recording: {:?}",
+            recordings(home.path())
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(client);
+    app.kill();
+    let left = recordings(home.path());
+    assert!(
+        left.iter()
+            .all(|f| Path::new(f).extension().is_some_and(|x| x == "part")),
+        "nothing looks finished: {left:?}"
+    );
+
+    let mut app = App::start(home.path());
+    let client = Client::connect(home.path(), START).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !recordings(home.path()).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the .part goes: {:?}",
+            recordings(home.path())
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(client);
+    app.kill();
 }

@@ -140,7 +140,7 @@ fn list_button(look: &Look<'_>, list: List, face: Face, cx: &mut Context<PlayerC
         List::Audio => "Audio track",
         List::Subtitles => "Subtitles",
         List::Speed => "Playback speed",
-        List::More | List::Aspect | List::Crop => "Aspect ratio and crop",
+        List::More | List::Aspect | List::Crop => "Record, aspect ratio and crop",
     };
     let id = ElementId::from(gpui::SharedString::from(format!("player-{}-button", list.name())));
     let button = match face {
@@ -443,4 +443,35 @@ pub fn played(state: &PlayerState, drag: Option<f32>) -> f32 {
             0.0
         }
     })
+}
+
+/// The REC badge (`PlayerView.qml:865-902`): a red dot, "REC" and the time; above the bar while it shows, in the
+/// corner when it hides. A click stops recording.
+pub fn rec_badge(recording_for: std::time::Duration, above_bar: bool, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let badge = cv_ui::tracked_div("player-rec")
+        .absolute()
+        .right(t.margin)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(4.))
+        .rounded_full()
+        .bg(faded(t.player_scrim_bottom, 0.85))
+        .font_family(FONT_FAMILY)
+        .text_size(t.font_small)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.player_text)
+        .cursor_pointer()
+        .child(div().size(px(8.)).rounded_full().bg(t.danger))
+        .child(format!("REC {}", format_time(recording_for.as_secs_f64())))
+        .tooltip(cv_ui::Tooltip::text("Stop recording (R)"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|core, _, window, cx| core.run(Control::Record, window, cx)));
+    if above_bar {
+        badge.bottom(px(76.)).into_any_element()
+    } else {
+        badge.top(t.margin).into_any_element()
+    }
 }

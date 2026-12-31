@@ -9,6 +9,7 @@
 //! calls the player back can't meet it mid-update.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -16,15 +17,18 @@ use std::time::{Duration, Instant};
 use cv_app_api::StageCover;
 use cv_app_api::player::{
     FailureKind, LinkHandler, MediaInfo, OpenError, OpenId, OpenOptions, PlayerError, PlayerEvent, PlayerFailure,
-    PlayerListener, PlayerMode, PlayerState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
+    PlayerListener, PlayerMode, PlayerState, RecordKind, RecordingState, SeekMode, Shape, Source, StreamSource,
+    StreamUrl, Track,
 };
 use cv_core::error::UserMessage;
+use cv_core::time::{Clock as _, SystemClock, UnixMillis};
 use cv_player_rules::limits::{CONTROLS_HIDE, POSITION_STEPS, SKIP, SPEED_RANGE, VOLUME_MAX, VOLUME_STEP};
 use cv_player_rules::{classify_link, controls_hide, track_label};
 
 use crate::bar::{self, Area};
 use crate::dialogs::{self, Dialogs, OPEN_HINT};
 use crate::lists::{self, BUTTONS, List, Pick};
+use crate::record;
 use cv_ui::Theme;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
@@ -50,6 +54,8 @@ actions!(
         ToggleMute,
         /// Full screen or not.
         ToggleFullscreen,
+        /// Starts or stops recording.
+        ToggleRecord,
         /// Esc: closes the player's dialog or the list open over the bar, or lets Esc go on to the window.
         CloseList
     ]
@@ -68,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", VolumeDown, context),
         KeyBinding::new("m", ToggleMute, context),
         KeyBinding::new("f", ToggleFullscreen, context),
+        KeyBinding::new("r", ToggleRecord, context),
         KeyBinding::new("escape", CloseList, Some("Player")),
     ]);
 }
@@ -91,6 +98,8 @@ pub enum Control {
     Fullscreen,
     /// Remaining time in place of elapsed, or back.
     ToggleRemaining,
+    /// Start or stop recording.
+    Record,
 }
 
 /// The controls' state, for the test hooks.
@@ -111,6 +120,8 @@ pub struct Ui {
     pub dialog_error: Option<String>,
     /// The link field's text.
     pub link: String,
+    /// Recordings still being finished.
+    pub finishing: usize,
 }
 
 /// How often the track lists are read again.
@@ -210,6 +221,29 @@ pub struct PlayerCore {
     subtitle_failed: Option<u32>,
     /// The Open and error dialogs.
     dialogs: Dialogs,
+    /// The recording running. Owner: this core; its writer is gpui-video's thread, finished off the UI thread.
+    recording: Option<Recording>,
+    /// A recording starting (its folder and name, worked out off the UI thread) for this open; replaced or dropped
+    /// (cancelled) by a stop or a new open.
+    record_start: Option<(OpenId, Task<()>)>,
+    /// Recordings being finished off the UI thread, by key; each removes itself when done.
+    finishing: HashMap<u64, Task<()>>,
+    next_finish: u64,
+    /// Redraws the REC badge's time every second while recording.
+    record_tick: Option<Task<()>>,
+    /// `<home>/recordings`, once the feature started.
+    recordings: Option<PathBuf>,
+    /// Removing the `.part` files a crash left (at start).
+    cleanup: Option<Task<()>>,
+}
+
+/// A recording running.
+struct Recording {
+    since: UnixMillis,
+    /// Where playback was when it started.
+    from: Duration,
+    title: String,
+    source: RecordKind,
 }
 
 impl PlayerCore {
@@ -252,7 +286,185 @@ impl PlayerCore {
             subtitle_prompt: None,
             subtitle_failed: None,
             dialogs: Dialogs::new(cx),
+            recording: None,
+            record_start: None,
+            finishing: HashMap::new(),
+            next_finish: 0,
+            record_tick: None,
+            recordings: None,
+            cleanup: None,
         }
+    }
+
+    /// Where recordings go; removes the `.part` files a crash left there, off the UI thread.
+    pub(crate) fn set_recordings_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let parts = dir.clone();
+        self.recordings = Some(dir);
+        let removing = cx
+            .background_executor()
+            .spawn(async move { record::remove_parts(&parts) });
+        self.cleanup = Some(cx.spawn(async move |_, _| {
+            for part in removing.await {
+                log::info!("player: removed an unfinished recording: {}", part.display());
+            }
+        }));
+    }
+
+    /// Starts recording what plays (`PLAN.md` §3.5): the folder and a free name are worked out off the UI thread,
+    /// then gpui-video records into it. Refused with nothing playing (`MpvPlayer.cpp:904-905`).
+    pub(crate) fn start_recording(&mut self, cx: &mut Context<Self>) -> Result<(), UserMessage> {
+        let (Some(id), true) = (self.state.open, self.showing() && !self.state.opening) else {
+            return Err(UserMessage::just("Nothing is playing."));
+        };
+        if self.recording.is_some() || self.record_start.is_some() {
+            return Ok(());
+        }
+        let Some(dir) = self.recordings.clone() else {
+            return Err(UserMessage::just("Recording isn't ready yet. Try again in a moment."));
+        };
+        let title = self.state.media.as_ref().map_or_else(String::new, |m| m.title.clone());
+        let source = self.options.as_ref().map_or(RecordKind::File, |o| o.record_as);
+        let stamp = record::local_stamp();
+        let name_for = title.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let path = cx
+                .background_executor()
+                .spawn(async move {
+                    record::make_dir(&dir)?;
+                    record::free_path(&dir, &name_for, &stamp)
+                })
+                .await;
+            // The player may be gone (quit).
+            let _ = this.update(cx, |core, cx| core.recording_ready(id, path, title, source, cx));
+        });
+        self.record_start = Some((id, task));
+        Ok(())
+    }
+
+    /// The recording's file name is ready: recording starts, if what it was asked for still plays.
+    fn recording_ready(
+        &mut self,
+        id: OpenId,
+        path: std::io::Result<PathBuf>,
+        title: String,
+        source: RecordKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.record_start.as_ref().is_none_or(|(asked, _)| *asked != id) || self.state.open != Some(id) {
+            return;
+        }
+        self.record_start = None;
+        let started = path.map_err(|e| e.to_string()).and_then(|path| {
+            self.with_player(cx, |p| p.start_recording(&path))
+                .ok_or_else(|| "nothing open".to_owned())?
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = started {
+            log::warn!("player: recording didn't start: {e}");
+            cv_app_api::notify_user("Couldn't start recording. Check that there's space on the disk.", cx);
+            return;
+        }
+        let since = now();
+        self.recording = Some(Recording {
+            since,
+            from: self.state.position,
+            title,
+            source,
+        });
+        self.state.recording = Some(RecordingState { since });
+        self.record_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.changed(cx);
+        self.send_later(cx);
+    }
+
+    /// Stops recording: the writer stops now; the file is finished, checked and noted off the UI thread, then
+    /// `RecordingSaved` and a toast say how it went. Does nothing when not recording.
+    pub(crate) fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        self.record_start = None;
+        let Some(recording) = self.recording.take() else {
+            return;
+        };
+        self.state.recording = None;
+        self.record_tick = None;
+        let finish = self.with_player(cx, gpui_video::Player::take_recording).flatten();
+        let note = record::Note {
+            duration: self.state.position.saturating_sub(recording.from).as_secs_f64(),
+            title: recording.title,
+            source: recording.source,
+            started: recording.since,
+        };
+        let key = self.next_finish;
+        self.next_finish += 1;
+        let task = cx.spawn(async move |this, cx| {
+            let settled = cx
+                .background_executor()
+                .spawn(async move {
+                    let finished = finish
+                        .ok_or_else(|| "the recording was gone".to_owned())
+                        .and_then(|f| f.wait().map_err(|e| e.to_string()));
+                    record::settle(finished, &note)
+                })
+                .await;
+            let _ = this.update(cx, |core, cx| core.recording_settled(key, settled, cx));
+        });
+        self.finishing.insert(key, task);
+        self.changed(cx);
+    }
+
+    /// A recording was finished: says how it went.
+    fn recording_settled(&mut self, key: u64, settled: record::Settled, cx: &mut Context<Self>) {
+        self.finishing.remove(&key);
+        let (file, message) = match settled {
+            record::Settled::Saved(path) => (Some(path), "Recording saved in the recordings folder."),
+            record::Settled::Nothing => (None, "Nothing could be recorded from this stream."),
+            record::Settled::Failed(why) => {
+                log::warn!("player: the recording couldn't be saved: {why}");
+                (
+                    None,
+                    "Couldn't save the recording. Check that there's space on the disk.",
+                )
+            }
+        };
+        self.events.push(PlayerEvent::RecordingSaved { file });
+        cv_app_api::notify_user(message, cx);
+        self.send_later(cx);
+    }
+
+    /// At quit: a recording running is finished here and now (written and noted), not left to a task the quit
+    /// would drop.
+    pub(crate) fn finish_recording_now(&mut self, cx: &mut Context<Self>) {
+        self.record_start = None;
+        let Some(recording) = self.recording.take() else {
+            return;
+        };
+        self.state.recording = None;
+        let finish = self.with_player(cx, gpui_video::Player::take_recording).flatten();
+        let note = record::Note {
+            duration: self.state.position.saturating_sub(recording.from).as_secs_f64(),
+            title: recording.title,
+            source: recording.source,
+            started: recording.since,
+        };
+        let finished = finish
+            .ok_or_else(|| "the recording was gone".to_owned())
+            .and_then(|f| f.wait().map_err(|e| e.to_string()));
+        match record::settle(finished, &note) {
+            record::Settled::Saved(path) => log::info!("player: recording saved at quit: {}", path.display()),
+            record::Settled::Nothing => log::info!("player: nothing was recorded"),
+            record::Settled::Failed(why) => log::warn!("player: the recording couldn't be saved at quit: {why}"),
+        }
+    }
+
+    /// The REC badge's time: how long it's been recording.
+    fn recording_for(&self) -> Option<Duration> {
+        self.recording.as_ref().map(|r| now().since(r.since))
     }
 
     /// The state now.
@@ -275,6 +487,8 @@ impl PlayerCore {
 
     /// Ends what's open: its recording, its decoder (the view is dropped), and says so.
     pub(crate) fn close(&mut self, cx: &mut Context<Self>) {
+        // Before the view goes: dropped with it, the recording would be finished on the UI thread.
+        self.stop_recording(cx);
         self.queued = None;
         self.list = None;
         self.subtitle_prompt = None;
@@ -397,6 +611,8 @@ impl PlayerCore {
         options.play_when_open = !self.state.paused;
         self.url = url.map(|u| (u, options.live));
         let opening = self.state.opening;
+        // A recording ends on a source swap (a quality switch, `MpvPlayer.cpp:791`).
+        self.stop_recording(cx);
         self.video = None;
         // Not a new open: keep the id, and don't announce an opening.
         self.start_or_queue(id, source, options, cx);
@@ -848,6 +1064,7 @@ impl PlayerCore {
             list: self.list,
             dialog: self.dialogs.showing(),
             dialog_error: self.dialogs.open.error().map(ToString::to_string),
+            finishing: self.finishing.len(),
             link: self.dialogs.link.read(cx).text().to_owned(),
         }
     }
@@ -913,6 +1130,10 @@ impl PlayerCore {
             }
             Pick::Crop(shape) => {
                 self.set_crop(shape, cx);
+                Ok(())
+            }
+            Pick::Record => {
+                self.run(Control::Record, window, cx);
                 Ok(())
             }
             Pick::Open(list) => {
@@ -1007,6 +1228,13 @@ impl PlayerCore {
             Control::ToggleRemaining => {
                 self.remaining = !self.remaining;
                 cx.notify();
+            }
+            Control::Record => {
+                if self.recording.is_some() {
+                    self.stop_recording(cx);
+                } else if let Err(e) = self.start_recording(cx) {
+                    cv_app_api::notify_user(e.what, cx);
+                }
             }
         }
         self.wake(cx);
@@ -1154,6 +1382,8 @@ impl PlayerCore {
         if state == State::Ended && !self.ended {
             self.ended = true;
             self.events.push(PlayerEvent::Ended { id });
+            // At the end of the file, the recording ends (`MpvPlayer.cpp:1335-1336`).
+            self.stop_recording(cx);
         }
         // The position counts as a change only every tenth of a second of video.
         let step = Duration::from_secs(1) / POSITION_STEPS;
@@ -1276,6 +1506,11 @@ fn read_subtitles(p: &gpui_video::Player) -> Vec<Track> {
         .collect()
 }
 
+/// Now, by the wall clock.
+fn now() -> UnixMillis {
+    SystemClock.now()
+}
+
 /// The fade from the top edge, behind the header floating over the picture.
 fn top_fade(cx: &App) -> gpui::Div {
     let t = Theme::get(cx);
@@ -1354,6 +1589,7 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &VolumeDown, w, cx| core.run(Control::VolumeDown, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleMute, w, cx| core.run(Control::ToggleMute, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
+            .on_action(cx.listener(|core, _: &ToggleRecord, w, cx| core.run(Control::Record, w, cx)))
             .on_action(cx.listener(|core, _: &CloseList, _, cx| {
                 if core.dialogs.error.is_open() {
                     core.dismiss_error(cx);
@@ -1384,6 +1620,10 @@ impl Render for PlayerCore {
             // Behind the floating header, so it reads over a bright picture.
             .children((self.controls && self.showing() && !self.fullscreen).then(|| top_fade(cx)))
             .children(controls)
+            .children(
+                self.recording_for()
+                    .map(|t| bar::rec_badge(t, self.controls && self.showing(), cx)),
+            )
             .children(list)
             .children(dialog)
             .into_any_element()

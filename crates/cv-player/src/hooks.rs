@@ -34,6 +34,8 @@ pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
         "fullscreen": ui.fullscreen,
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
+        "recording": s.recording.is_some(),
+        "finishing": ui.finishing,
         "dialog": ui.dialog,
         "dialog_error": ui.dialog_error,
         "link": ui.link,
@@ -185,6 +187,23 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
             handle.dismiss_dialog(cx);
             Ok(Value::Null)
         }
+        // Recording: on, off or toggle (as R).
+        "record" => match arg() {
+            "on" => player.start_recording(cx).map(|()| Value::Null).map_err(|e| e.what),
+            "off" => {
+                player.stop_recording(cx);
+                Ok(Value::Null)
+            }
+            "" | "toggle" => {
+                if player.state(cx).recording.is_some() {
+                    player.stop_recording(cx);
+                    Ok(Value::Null)
+                } else {
+                    player.start_recording(cx).map(|()| Value::Null).map_err(|e| e.what)
+                }
+            }
+            other => Err(format!("record takes on, off or toggle, not {other:?}")),
+        },
         // The picture's shape: 16:9, 2.35:1... or default.
         "aspect" | "crop" => match arg() {
             "default" => Ok(None),

@@ -1302,7 +1302,10 @@ dependencies = [
  "cv-ui",
  "gpui",
  "gpui-video",
+ "jiff",
  "log",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2179,7 +2182,7 @@ dependencies = [
 [[package]]
 name = "gpui-video"
 version = "0.1.0"
-source = "git+https://github.com/cinevale/gpui-video?rev=5ba1ee474c0299ba4514e712eeeeceafbba770f6#5ba1ee474c0299ba4514e712eeeeceafbba770f6"
+source = "git+https://github.com/cinevale/gpui-video?rev=f40c52b43f258d5eca80ad0c02067cd6639b638a#f40c52b43f258d5eca80ad0c02067cd6639b638a"
 dependencies = [
  "ffmpeg-next",
  "gpui",

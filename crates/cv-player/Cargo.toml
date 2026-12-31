@@ -15,7 +15,9 @@ cv-player-rules = { path = "../cv-player-rules" }
 cv-ui = { path = "../cv-ui" }
 gpui.workspace = true
 gpui-video.workspace = true
+jiff.workspace = true
 log.workspace = true
+serde_json.workspace = true
 
 [features]
 # The player's hook commands and state (never in a build for users).
@@ -23,3 +25,6 @@ test-hooks = ["cv-app-api/test-hooks", "cv-ui/test-hooks"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
