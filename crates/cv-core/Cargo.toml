@@ -1,0 +1,27 @@
+[package]
+name = "cv-core"
+description = "Cinevale's shared basics: the home folder, atomic files, errors, owned tasks, generations, ids and time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Typed errors (AGENTS.md section 4). Already in the tree through GPUI.
+thiserror.workspace = true
+# Random names for files written beside their target. Already in the tree through GPUI.
+getrandom.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The current user id, to refuse a home folder someone else owns, without `unsafe` here. Already in the tree through
+# GPUI; its `process` feature (the user id) and `fs` feature (a rename that never overwrites) are added.
+rustix = { workspace = true, features = ["process", "fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
