@@ -2186,7 +2186,7 @@ dependencies = [
 [[package]]
 name = "gpui-video"
 version = "0.1.0"
-source = "git+https://github.com/cinevale/gpui-video?rev=01ec73e92fc6bb0c65d617fd05d9029ea837e655#01ec73e92fc6bb0c65d617fd05d9029ea837e655"
+source = "git+https://github.com/cinevale/gpui-video?rev=f2770ed9fd781671b91d294c5de2a44862242a25#f2770ed9fd781671b91d294c5de2a44862242a25"
 dependencies = [
  "ffmpeg-next",
  "gpui",
@@ -3377,7 +3377,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "lumina-video-core"
 version = "0.2.2"
-source = "git+https://github.com/cinevale/lumina-video?rev=038d18bd836d4da58abae51f234be62fb8b18f0e#038d18bd836d4da58abae51f234be62fb8b18f0e"
+source = "git+https://github.com/cinevale/lumina-video?rev=d908c6f1577815370b1e7a581709ba39cda940ac#d908c6f1577815370b1e7a581709ba39cda940ac"
 dependencies = [
  "android-activity",
  "ash",
