@@ -41,6 +41,18 @@ pub struct PlayerSettings {
     pub audio_device: Option<String>,
     /// Text subtitles' size, in percent of their styled size (Subtitles ▸ Text Size): one of [`SUBTITLE_SIZES`].
     pub subtitle_size: u16,
+    /// Audio ▸ Equalizer: one of VLC's presets, by name; not written: off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equalizer: Option<String>,
+}
+
+/// The equalizer preset named `name`, if VLC has one by that name.
+#[must_use]
+pub fn equalizer_preset(name: &str) -> Option<gpui_video::Equalizer> {
+    gpui_video::EQ_PRESETS
+        .iter()
+        .find(|(preset, _)| *preset == name)
+        .map(|(_, eq)| *eq)
 }
 
 /// Subtitles ▸ Text Size: VLC's five, in percent, with their names.
@@ -61,6 +73,7 @@ impl Default for PlayerSettings {
             hardware_decoding: HardwareDecoding::Auto,
             audio_device: None,
             subtitle_size: 100,
+            equalizer: None,
         }
     }
 }
@@ -70,7 +83,7 @@ pub const PAUSE_SCREEN_DELAYS: [u8; 4] = [5, 7, 10, 20];
 
 impl SettingsSection for PlayerSettings {
     const NAME: &'static str = "player";
-    const OPTIONAL_KEYS: &'static [&'static str] = &["audio_device"];
+    const OPTIONAL_KEYS: &'static [&'static str] = &["audio_device", "equalizer"];
 
     fn validate(&mut self) -> Vec<Fix> {
         let mut fixes = Vec::new();
@@ -90,6 +103,14 @@ impl SettingsSection for PlayerSettings {
         {
             self.audio_device = None;
             fixes.push(Fix::default_used(Self::NAME, "audio_device"));
+        }
+        if self
+            .equalizer
+            .as_deref()
+            .is_some_and(|name| equalizer_preset(name).is_none())
+        {
+            self.equalizer = None;
+            fixes.push(Fix::default_used(Self::NAME, "equalizer"));
         }
         fixes
     }
@@ -243,6 +264,16 @@ mod tests {
         let mut s: PlayerSettings = toml::from_str("subtitle_size = 333\n").expect("parses");
         assert_eq!(s.validate().len(), 1);
         assert_eq!(s.subtitle_size, 100, "a size not offered");
+    }
+
+    #[test]
+    fn an_equalizer_preset_vlc_doesnt_have_is_dropped() {
+        let mut s: PlayerSettings = toml::from_str("equalizer = \"Rock\"\n").expect("parses");
+        assert_eq!(s.validate().len(), 0);
+        assert!(equalizer_preset(s.equalizer.as_deref().unwrap_or_default()).is_some());
+        let mut s: PlayerSettings = toml::from_str("equalizer = \"Loud\"\n").expect("parses");
+        assert_eq!(s.validate().len(), 1);
+        assert_eq!(s.equalizer, None);
     }
 
     #[test]

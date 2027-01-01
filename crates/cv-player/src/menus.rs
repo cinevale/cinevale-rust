@@ -162,6 +162,14 @@ pub struct GoToBookmark {
     pub index: usize,
 }
 
+/// Audio ▸ Equalizer ▸ a preset by name, or Off (`None`).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetEqualizer {
+    /// The preset's name.
+    pub preset: Option<String>,
+}
+
 /// Audio ▸ Audio Track ▸ one.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -221,6 +229,7 @@ pub struct MenuView {
     device: Option<String>,
     subtitle_size: u16,
     bookmarks: Vec<String>,
+    equalizer: Option<String>,
 }
 
 impl MenuView {
@@ -256,6 +265,7 @@ impl MenuView {
             device: None,
             subtitle_size: 100,
             bookmarks: Vec::new(),
+            equalizer: None,
         }
     }
 
@@ -294,6 +304,13 @@ impl MenuView {
 }
 
 impl MenuView {
+    /// With the equalizer preset chosen (`None`: off).
+    #[must_use]
+    pub fn with_equalizer(mut self, preset: Option<&str>) -> Self {
+        self.equalizer = preset.map(str::to_owned);
+        self
+    }
+
     /// With this open's bookmarks.
     #[must_use]
     pub fn with_bookmarks(mut self, bookmarks: &[Duration]) -> Self {
@@ -350,6 +367,24 @@ fn device_menu(view: &MenuView) -> MenuItem {
                         .checked(chosen == Some(id.as_str()))
                 })),
         ),
+    )
+}
+
+/// Audio ▸ Equalizer: Off or one of VLC's presets, the one chosen checked.
+fn equalizer_menu(view: &MenuView) -> MenuItem {
+    let off = MenuItem::action("Off", SetEqualizer { preset: None }).checked(view.equalizer.is_none());
+    MenuItem::submenu(
+        Menu::new("Equalizer").items([off, MenuItem::separator()].into_iter().chain(
+            gpui_video::EQ_PRESETS.iter().map(|(name, _)| {
+                MenuItem::action(
+                    *name,
+                    SetEqualizer {
+                        preset: Some((*name).to_owned()),
+                    },
+                )
+                .checked(view.equalizer.as_deref() == Some(*name))
+            }),
+        )),
     )
 }
 
@@ -561,6 +596,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             audio_tracks,
             device_menu(view),
             audio_delay_menu(open),
+            equalizer_menu(view),
         ]),
         video_menu(view),
         subtitles_menu(view),
@@ -723,6 +759,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(SubtitleDelay, |h, a, cx| {
         let by = a.by_ms;
         h.with_core(cx, move |core, cx| core.nudge_subtitle_delay(by, cx));
+    });
+    on!(SetEqualizer, |h, a, cx| {
+        let preset = a.preset.clone();
+        h.with_core(cx, move |core, cx| core.set_equalizer(preset, cx));
     });
     on!(AudioDelay, |h, a, cx| {
         let by = a.by_ms;

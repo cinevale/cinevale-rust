@@ -30,7 +30,8 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   playlist's Previous, Next, Random, Repeat One/All and Quit after Playback.
 - Audio: volume, mute, the track, Audio Device (System Default or a device; what's playing opens again on it where
   it was, with its delays; a device that's unplugged falls back to the default), and Audio Delay (the sound earlier or
-  later in 50 ms steps, up to 10 s, for this open: later holds the sound back while the picture keeps time).
+  later in 50 ms steps, up to 10 s, for this open: later holds the sound back while the picture keeps time), and
+  Equalizer (Off or one of VLC's 18 presets, VLC's own filter; kept in the settings as `equalizer`).
 - Video: Half/Normal/Double Size and Fit to Screen (the window to the video's pixels), full screen, Snapshot (⌥⌘S),
   aspect ratio and crop.
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).

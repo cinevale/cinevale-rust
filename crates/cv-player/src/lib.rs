@@ -493,6 +493,7 @@ impl Feature for PlayerFeature {
         state["audio_device"] = device.into();
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
         state["audio_delay_ms"] = core.audio_delay().into();
+        state["equalizer"] = core.settings().equalizer.clone().into();
         state["pause_screen"] = core.pause_showing().into();
         state["subtitle_size"] = core.settings().subtitle_size.into();
         Some(state)

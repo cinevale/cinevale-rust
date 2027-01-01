@@ -707,6 +707,7 @@ impl PlayerCore {
         MenuView::of(&self.state, &self.playlist, self.view)
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
+            .with_equalizer(self.settings.equalizer.as_deref())
             .with_extras(&self.chapters, self.state.position, self.ab)
             .with_bookmarks(self.bookmarks.list())
     }
@@ -767,6 +768,19 @@ impl PlayerCore {
         self.settings.subtitle_size = percent;
         self.with_player(cx, |p| p.set_subtitle_scale(f64::from(percent) / 100.0));
         self.save_player_settings("the subtitle size", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Audio ▸ Equalizer ▸ a preset (`None`: off): at once, and kept in the settings.
+    pub(crate) fn set_equalizer(&mut self, preset: Option<String>, cx: &mut Context<Self>) {
+        let eq = preset.as_deref().and_then(crate::settings::equalizer_preset);
+        if self.settings.equalizer == preset || (preset.is_some() && eq.is_none()) {
+            return;
+        }
+        self.settings.equalizer = preset;
+        self.with_player(cx, |p| p.set_equalizer(eq));
+        self.save_player_settings("the equalizer", cx);
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
     }
@@ -1287,6 +1301,12 @@ impl PlayerCore {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
                 player.set_subtitle_scale(f64::from(self.settings.subtitle_size) / 100.0);
+                player.set_equalizer(
+                    self.settings
+                        .equalizer
+                        .as_deref()
+                        .and_then(crate::settings::equalizer_preset),
+                );
                 // Zero for a new open; what the last one had when it opens again (another audio device).
                 player.set_subtitle_delay(self.subtitle_delay);
                 player.set_audio_delay(self.audio_delay);

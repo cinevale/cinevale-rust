@@ -2171,6 +2171,42 @@ fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
 }
 
 #[test]
+fn an_equalizer_preset_applies_is_kept_and_off_removes_it() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.toml");
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    menu_when_ready(&mut client, "Audio/Equalizer/Rock", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| p["equalizer"] == "Rock");
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(&settings).is_ok_and(|s| s.contains("equalizer = \"Rock\""))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    // The next start has it, and Off takes it out of the file.
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["equalizer"] == "Rock");
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    menu_when_ready(&mut client, "Audio/Equalizer/Off", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(&settings).is_ok_and(|s| !s.contains("equalizer"))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
 fn in_free_play_the_bar_says_so_and_sync_to_host_asks_the_room() {
     if !has_display() {
         return;
