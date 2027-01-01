@@ -3031,3 +3031,135 @@ fn closing_the_player_window_quits_with_tool_windows_open() {
         "the app ran on with its tool windows after the player's window closed"
     );
 }
+
+/// Rooms end to end (watch-party PLAN.md 7.2): two app instances on a DHT on 127.0.0.1, driven through the hooks.
+#[cfg(feature = "watch-party")]
+mod rooms {
+    use super::*;
+
+    /// Keeps the test's DHT node and its runtime going; stops the runtime without waiting on it.
+    struct Keep(
+        Option<tokio::runtime::Runtime>,
+        #[allow(dead_code, reason = "held for its lifetime")]
+        (peeroxide_dht::hyperdht::HyperDhtHandle, libudx::UdxRuntime),
+    );
+
+    impl Drop for Keep {
+        fn drop(&mut self) {
+            if let Some(rt) = self.0.take() {
+                rt.shutdown_background();
+            }
+        }
+    }
+
+    /// A DHT node on 127.0.0.1: its address (for `CINEVALE_ROOM_DHT`), and what keeps it running.
+    fn local_dht() -> (String, impl Drop) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (at, node, udx) = rt.block_on(async {
+            let udx = libudx::UdxRuntime::new().unwrap();
+            let mut config = peeroxide_dht::hyperdht::HyperDhtConfig::default();
+            config.dht.bootstrap = vec![];
+            config.dht.port = 0;
+            "127.0.0.1".clone_into(&mut config.dht.host);
+            config.dht.firewalled = false;
+            config.dht.ephemeral = Some(false);
+            let (_, node, _) = peeroxide_dht::hyperdht::spawn(&udx, config).await.unwrap();
+            let port = node.local_port().await.unwrap();
+            (format!("127.0.0.1:{port}"), node, udx)
+        });
+        (at, Keep(Some(rt), (node, udx)))
+    }
+
+    /// `features.watch-party`, once `check` holds for it.
+    fn party_until(client: &mut Client, limit: Duration, check: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + limit;
+        loop {
+            let p = client.ok("state", &[]).unwrap()["features"]["watch-party"].clone();
+            if check(&p) {
+                return p;
+            }
+            assert!(Instant::now() < deadline, "the room didn't get there in {limit:?}: {p}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A guest joins with the code the host shows, once the host allows it; chat reaches it; when the host plays the
+    /// reference clip and the guest opens its own copy, the guest's player follows the host's (within a second).
+    #[test]
+    fn a_guest_joins_chats_and_follows_the_hosts_playback() {
+        if !has_display() {
+            return;
+        }
+        let Some(dir) = std::env::var_os("CINEVALE_MEDIA") else {
+            assert!(
+                std::env::var_os("CV_REQUIRE_MEDIA").is_none(),
+                "CV_REQUIRE_MEDIA is set but CINEVALE_MEDIA isn't"
+            );
+            eprintln!("skipped: set CINEVALE_MEDIA to gpui-video's reference media to run it");
+            return;
+        };
+        let clip = Path::new(&dir).join("bbb-1080p-h264-30s.mp4").display().to_string();
+        let (at, _dht) = local_dht();
+        let env = [("CINEVALE_ROOM_DHT", at.as_str())];
+        let (host_home, guest_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut host = App::launch_with(host_home.path(), Screen::shared(), &env);
+        let mut guest = App::launch_with(guest_home.path(), Screen::shared(), &env);
+        let mut h = Client::connect(host_home.path(), START).unwrap();
+        let mut g = Client::connect(guest_home.path(), START).unwrap();
+
+        h.ok("watch-party.create", &["Hana"]).unwrap();
+        let p = party_until(&mut h, Duration::from_secs(60), |p| p["code"].is_string());
+        let code = p["code"].as_str().unwrap().to_owned();
+        assert_eq!(p["host"], true);
+        g.ok("watch-party.join", &["Guest", &code]).unwrap();
+        let p = party_until(&mut h, Duration::from_secs(60), |p| {
+            p["requests"].as_array().is_some_and(|r| !r.is_empty())
+        });
+        assert_eq!(p["requests"][0]["name"], "Guest");
+        let guest_key = p["requests"][0]["key"].as_str().unwrap().to_owned();
+        h.ok("watch-party.approve", &[&guest_key]).unwrap();
+        party_until(&mut g, Duration::from_secs(60), |p| {
+            p["in_room"] == true && p["code"].is_string() && p["peers"].as_array().is_some_and(|x| !x.is_empty())
+        });
+        h.ok("watch-party.chat", &["hello room"]).unwrap();
+        party_until(&mut g, Duration::from_secs(10), |p| {
+            p["chat"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|t| t == "hello room"))
+        });
+
+        // The host opens the clip and plays it (space over the player: the room's Play).
+        h.ok("player.file", &[&clip]).unwrap();
+        player_until(&mut h, Duration::from_secs(20), |p| {
+            p["opening"] == false && p["open"].is_u64()
+        });
+        h.ok("hover", &["player"]).unwrap();
+        h.ok("key", &["space"]).unwrap();
+        player_until(&mut h, Duration::from_secs(10), |p| {
+            p["paused"] == false && ms(p, "position_ms") > 2_000
+        });
+        // The guest opens its own copy: it jumps to where the room is and plays.
+        g.ok("player.file", &[&clip]).unwrap();
+        player_until(&mut g, Duration::from_secs(20), |p| {
+            p["opening"] == false && p["paused"] == false && ms(p, "position_ms") > 2_000
+        });
+        // Settled (a jump lands, then the nudge closes the rest): within a second of the host.
+        std::thread::sleep(Duration::from_secs(3));
+        let (hp, gp) = (ms(&player(&mut h), "position_ms"), ms(&player(&mut g), "position_ms"));
+        assert!(hp.abs_diff(gp) < 1_000, "host at {hp} ms, guest at {gp} ms");
+        // The host pauses: the guest pauses too.
+        h.ok("hover", &["player"]).unwrap();
+        h.ok("key", &["space"]).unwrap();
+        player_until(&mut g, Duration::from_secs(10), |p| p["paused"] == true);
+
+        for c in [&mut h, &mut g] {
+            let _ = c.call("quit", &[]);
+        }
+        assert!(host.wait_exit(Duration::from_secs(20)).success());
+        assert!(guest.wait_exit(Duration::from_secs(20)).success());
+    }
+}

@@ -7,7 +7,9 @@
 //! kicks with their re-keys, catching up a member that missed one, moving back when a followed kick loses, new invite
 //! codes, closing invitations and ending the room; and succession (section 3.9): the host's rosters, elections when
 //! the host is gone, the fallback when too few are left, handing over, and takeovers judged against who is linked
-//! right now. Playback (slice 10) plugs in where the code says so.
+//! right now; and playback's network side (section 3.10): clock pings and each link's offset, the host's playback
+//! states (placed on our clock), members' control requests and ready states. The sync controller ([`crate::sync`])
+//! acts on them.
 //!
 //! Owner: [`Room`] owns the actor's task and aborts it when dropped; the actor owns the transport and, in two
 //! [`JoinSet`]s, every link's reader and writer task, so dropping the actor stops all of them. Time is tokio's
@@ -24,10 +26,11 @@ use cv_room_protocol::code::InviteCode;
 use cv_room_protocol::codec::{from_bytes, to_bytes};
 use cv_room_protocol::keys::{ProofKind, Secret32, check_link_proof, link_proof, room_signing_key, room_topic};
 use cv_room_protocol::ledger::{
-    Chain, Choice, Entry, InvitePolicy, Invites, LedgerError, MemberKey, Op, RoomId, RoomOptions, RoomState,
-    TakeoverProof, choose,
+    Chain, Choice, Entry, InvitePolicy, Invites, LedgerError, MediaPolicy, MemberKey, Op, RoomId, RoomOptions,
+    RoomState, TakeoverProof, choose,
 };
 use cv_room_protocol::limits::{MAX_BROUGHT, MAX_CHAT, MAX_MEMBERS, MAX_NAME, MAX_NAME_SHOWN};
+use cv_room_protocol::media::{Control, MediaState, ReadyState};
 use cv_room_protocol::roster::{Ballot, Rekey, Roster, Ticket, Vote};
 use cv_room_protocol::takeover::{PresenceView, TakeoverVerdict, election_due, judge_takeover, may_vote, takes_roster};
 use cv_room_protocol::text;
@@ -39,7 +42,8 @@ use tokio::time::{Instant, sleep_until, timeout};
 use zeroize::Zeroize;
 
 use crate::link::{
-    CHAT_BURST, CODE_BURST, ELECT_BURST, LinkState, REKEY_BURST, ROSTER_BURST, Rated, State, VOTE_BURST,
+    CHAT_BURST, CODE_BURST, CONTROL_BURST, ELECT_BURST, LinkState, MEDIA_BURST, PING_BURST, REKEY_BURST, ROSTER_BURST,
+    Rated, State, VOTE_BURST,
 };
 use crate::transport::{KeyFirewall, Link, LinkInfo, LinkReceiver, LinkSender, Transport, TransportError};
 
@@ -133,6 +137,22 @@ pub const CLAIMED_HOST: &str = "claimed to be host while the host was there";
 pub const KEPT_CLAIMING: &str = "kept claiming to be host while the host was there";
 /// Votes remembered; a flood of requests for votes can't grow the record past this.
 const VOTES_KEPT: usize = 64;
+/// Clock pings to every member link this often (`index.js:84`).
+pub const PING_INTERVAL: Duration = Duration::from_secs(2);
+/// The offset comes from the lowest round trip of the last few pings (`index.js:85`).
+const PING_SAMPLES: usize = 8;
+/// A round trip longer than this isn't a clock sample.
+const MAX_RTT_MS: i64 = 10_000;
+/// A playback state whose time is further off than this is nonsense: dropped (`index.js:67`).
+const CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
+/// A new link holds the host's first state this long for a clock sample (`index.js:68`).
+pub const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(3);
+/// Sending a playback state while not the host (`index.js:1153`).
+pub const ONLY_HOST_MEDIA: &str = "only the host sends the playback state";
+/// Asking the host to change playback in a room where only the host does (`index.js:1164`).
+pub const ONLY_HOST_PLAYBACK: &str = "only the host controls playback in this room";
+/// Asking the host while it isn't linked (`index.js:1167`).
+pub const HOST_AWAY: &str = "The host isn't connected right now";
 
 /// What the app asks of a room.
 #[derive(Debug)]
@@ -156,6 +176,17 @@ pub enum RoomCommand {
     End,
     /// Host: hand the host role to this member.
     Handover(MemberKey),
+    /// Host: our playback state, to every member linked to us; kept for members who arrive between states.
+    Media(MediaState),
+    /// A member of a media-Anyone room: ask the host to change playback; its next state brings it back.
+    Control(Control),
+    /// Whether our player can play, and whether it plays on a TV; sent to every member.
+    Ready {
+        /// Ready, buffering or no file.
+        state: ReadyState,
+        /// On a TV.
+        casting: bool,
+    },
     /// Leave: say goodbye, flush, close. [`Room::leave`] sends it and waits.
     Leave,
 }
@@ -232,6 +263,29 @@ pub enum RoomEvent {
     Closed(String),
     /// Something to show while we go on (a guest: one member declined).
     Notice(String),
+    /// The host's playback state, at `at_ms`: Unix ms on our own clock (the host's time, moved by the link's offset).
+    Media {
+        /// The state.
+        state: MediaState,
+        /// When it was the host's state, on our clock.
+        at_ms: i64,
+    },
+    /// Host of a media-Anyone room: a member asks to change playback.
+    Control {
+        /// Who asks.
+        from: MemberKey,
+        /// What.
+        control: Control,
+    },
+    /// A member's player is ready, buffering or has no file.
+    Ready {
+        /// Whose.
+        key: MemberKey,
+        /// Its state.
+        state: ReadyState,
+        /// On a TV.
+        casting: bool,
+    },
     /// A command was refused, or a peer misbehaved; the room goes on.
     Error(String),
     /// Creating or joining failed and the room is gone; show the reason.
@@ -354,6 +408,12 @@ impl Room {
         })
     }
 
+    /// A handle that queues commands for this room from elsewhere (the app keeps it while a task reads the events).
+    #[must_use]
+    pub fn handle(&self) -> RoomHandle {
+        RoomHandle(self.commands.clone())
+    }
+
     /// The next event; `None` once the room has ended and every event was read.
     pub async fn next_event(&mut self) -> Option<RoomEvent> {
         self.events.recv().await
@@ -368,6 +428,23 @@ impl Room {
         if tokio::time::timeout_at(bound, &mut self.task).await.is_err() {
             self.task.abort();
         }
+    }
+}
+
+/// Queues commands for a [`Room`] that something else owns.
+#[derive(Clone)]
+pub struct RoomHandle(mpsc::Sender<RoomCommand>);
+
+impl RoomHandle {
+    /// Queues `command`.
+    ///
+    /// # Errors
+    /// As [`Room::send`].
+    pub fn send(&self, command: RoomCommand) -> Result<(), RoomError> {
+        self.0.try_send(command).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => RoomError::Busy,
+            mpsc::error::TrySendError::Closed(_) => RoomError::Gone,
+        })
     }
 }
 
@@ -486,6 +563,7 @@ struct Offer {
 }
 
 /// One link, as the actor sees it.
+#[allow(clippy::struct_excessive_bools, reason = "independent flags")]
 struct Peer {
     key: MemberKey,
     info: LinkInfo,
@@ -512,6 +590,17 @@ struct Peer {
     /// It has our chain (sent at admission, or taken on it): what its key signs from now on, it signed while it
     /// could see us (`index.js:349`, `:430`).
     synced: bool,
+    /// Clock: our pings not answered yet (Unix ms), the last samples as (round trip, offset), and the offset from the
+    /// lowest round trip: its clock minus ours, in ms.
+    pings: VecDeque<i64>,
+    samples: VecDeque<(i64, i64)>,
+    offset: Option<i64>,
+    /// The host's state that came before the first clock sample, with the host's time (`index.js:408`).
+    held: Option<(MediaState, i64)>,
+    /// When it became a member's link.
+    admitted_at: Option<Instant>,
+    /// Host: it has had our last state (sent on its first ready, `index.js:417-426`).
+    sent_media: bool,
 }
 
 /// Our own candidacy: asking for votes to take over from a host that is gone (`index.js:870`).
@@ -603,6 +692,11 @@ struct Actor<T: Transport> {
     host_before: Option<MemberKey>,
     next_tick: Instant,
     next_roster: Instant,
+    next_ping: Instant,
+    /// Host: the last playback state we sent and when (Unix ms), for members who arrive between states.
+    last_media: Option<(MediaState, i64)>,
+    /// What we last told members about our player.
+    my_ready: (ReadyState, bool),
 }
 
 impl<T: Transport> Actor<T> {
@@ -657,6 +751,9 @@ impl<T: Transport> Actor<T> {
             host_before: None,
             next_tick: Instant::now() + ELECTION_TICK,
             next_roster: Instant::now() + ROSTER_INTERVAL,
+            next_ping: Instant::now() + PING_INTERVAL,
+            last_media: None,
+            my_ready: (ReadyState::NoFile, false),
         }
     }
 
@@ -787,10 +884,14 @@ impl<T: Transport> Actor<T> {
             let find = (!self.any_in(State::Asking)).then_some(l.deadline);
             [l.settle, find].into_iter().flatten().min()
         });
-        let clocks = self
-            .room
-            .as_ref()
-            .map(|_| [Some(self.next_tick), Some(self.next_roster), self.here_due]);
+        let clocks = self.room.as_ref().map(|_| {
+            [
+                Some(self.next_tick),
+                Some(self.next_roster),
+                Some(self.next_ping),
+                self.here_due,
+            ]
+        });
         self.links
             .values()
             .filter_map(|p| p.link.deadline())
@@ -851,6 +952,12 @@ impl<T: Transport> Actor<T> {
             requested: 0,
             catch_up: CatchUp::None,
             synced: false,
+            pings: VecDeque::new(),
+            samples: VecDeque::new(),
+            offset: None,
+            held: None,
+            admitted_at: None,
+            sent_media: false,
         };
         let first = if self.room.is_some() {
             self.hello(&peer, false)
@@ -967,6 +1074,13 @@ impl<T: Transport> Actor<T> {
         if self.next_roster <= now {
             self.next_roster = now + ROSTER_INTERVAL;
             self.send_roster();
+        }
+        if self.next_ping <= now {
+            self.next_ping = now + PING_INTERVAL;
+            let ids: Vec<u64> = self.peers.values().copied().collect();
+            for id in ids {
+                self.ping(id);
+            }
         }
         if self.here_due.is_some_and(|d| d <= now) {
             self.here_due = None;
@@ -1234,14 +1348,19 @@ impl<T: Transport> Actor<T> {
         }
         if let Some(p) = self.links.get_mut(&id) {
             p.synced = true;
+            p.admitted_at = Some(Instant::now());
         }
+        // A clock sample at once, so the host's first state is placed right; every member keeps our ready state, so a
+        // new host already knows who is ready (`index.js:347`, `:351`).
+        self.ping(id);
+        let (state, casting) = self.my_ready;
+        self.send(id, &Wire::Ready { state, casting });
         // A member who joined after the host left needs the host's last roster (`index.js:352`).
         if self.state().is_some_and(|s| s.host != self.me)
             && let Some(r) = self.roster.clone()
         {
             self.send(id, &Wire::Roster(r));
         }
-        // slice 10 sends our ready state and a clock ping here.
         self.reconcile();
         self.send_roster();
     }
@@ -1333,10 +1452,16 @@ impl<T: Transport> Actor<T> {
     /// that can never be listed, follow the secret and the invite topic, and (host) list who members let in.
     fn changed(&mut self) {
         self.emit_room();
-        let Some(s) = self.state() else { return };
+        let Some(host) = self.state().map(|s| s.host) else {
+            return;
+        };
         // A new host: a new election state, and its own rosters from now (`index.js:798-805`).
-        let new_host = self.host_before.is_some_and(|h| h != s.host);
-        self.host_before = Some(s.host);
+        let new_host = self.host_before.is_some_and(|h| h != host);
+        self.host_before = Some(host);
+        if host != self.me {
+            // Not ours to send any more; a later term as host starts with its own (`index.js:788`).
+            self.last_media = None;
+        }
         if new_host {
             self.roster = None;
             self.candidacy = None;
@@ -1626,6 +1751,27 @@ impl<T: Transport> Actor<T> {
                     self.on_vote(id, d, attempt, sig);
                 }
             }
+            Wire::Ping { t } => {
+                if p.link.allow(Rated::Ping, PING_BURST, now) {
+                    self.send(id, &Wire::Pong { ping: t, t: unix_ms() });
+                }
+            }
+            Wire::Pong { ping, t } => self.on_pong(id, ping, t),
+            Wire::Media { state, at } => {
+                if p.link.allow(Rated::Media, MEDIA_BURST, now) {
+                    self.on_media(id, state, at);
+                }
+            }
+            Wire::Control(control) => {
+                if p.link.allow(Rated::Control, CONTROL_BURST, now) {
+                    self.on_control(id, control);
+                }
+            }
+            Wire::Ready { state, casting } => {
+                if p.link.allow(Rated::Ready, CONTROL_BURST, now) {
+                    self.on_ready(id, state, casting);
+                }
+            }
             Wire::Rekey(r) => {
                 if p.link.allow(Rated::Rekey, REKEY_BURST, now) {
                     self.on_rekey(Some(id), r);
@@ -1640,6 +1786,122 @@ impl<T: Transport> Actor<T> {
             // Late first messages (an answer or a proof that lost a race) are ignored; slices 8-10 handle the rest.
             _ => {}
         }
+    }
+
+    // ── Playback, network side (PLAN.md section 3.10, `index.js:401-426`, `:609-635`, `:1152-1185`) ────────────
+
+    /// A clock ping on link `id`; only answers to pings we sent count, each once, so a made-up pong can't pick its own
+    /// round trip (`index.js:627-634`).
+    fn ping(&mut self, id: u64) {
+        let t = unix_ms();
+        let Some(p) = self.links.get_mut(&id) else { return };
+        // Two in the same millisecond: one answer would count for both.
+        if p.pings.contains(&t) {
+            return;
+        }
+        p.pings.push_back(t);
+        // Unanswered ones expire.
+        if p.pings.len() > PING_SAMPLES {
+            p.pings.pop_front();
+        }
+        self.send(id, &Wire::Ping { t });
+    }
+
+    /// The answer to one of our pings: a sample of its clock; the offset is the one with the lowest round trip
+    /// (`index.js:611-625`). A held state from the host is placed now.
+    fn on_pong(&mut self, id: u64, ping: i64, t: i64) {
+        let now = unix_ms();
+        let Some(p) = self.links.get_mut(&id) else { return };
+        let Some(i) = p.pings.iter().position(|&x| x == ping) else {
+            return;
+        };
+        p.pings.remove(i);
+        let rtt = now.saturating_sub(ping);
+        if !(0..=MAX_RTT_MS).contains(&rtt) {
+            return;
+        }
+        p.samples
+            .push_back((rtt, t.saturating_sub(ping.saturating_add(rtt / 2))));
+        if p.samples.len() > PING_SAMPLES {
+            p.samples.pop_front();
+        }
+        p.offset = p.samples.iter().min_by_key(|(rtt, _)| *rtt).map(|(_, o)| *o);
+        if let (Some((state, at)), Some(offset)) = (p.held.take(), p.offset) {
+            self.out.emit(RoomEvent::Media {
+                state,
+                at_ms: at.saturating_sub(offset),
+            });
+        }
+    }
+
+    /// The host's playback state: counted only from the host's own link (nobody else can speak on it), its time placed
+    /// on our clock; before the link's first clock sample it's held briefly for one (`index.js:403-411`).
+    fn on_media(&mut self, id: u64, state: MediaState, at: i64) {
+        let Some(s) = self.state() else { return };
+        let host = s.host;
+        let Some(p) = self.links.get_mut(&id) else { return };
+        if p.key != host || host == self.me {
+            return;
+        }
+        let here = at.saturating_sub(p.offset.unwrap_or(0));
+        if here.saturating_sub(unix_ms()).abs() >= CLOCK_SKEW_MS {
+            return;
+        }
+        let fresh = p.admitted_at.is_some_and(|a| a.elapsed() < FIRST_SAMPLE_WAIT);
+        if p.offset.is_none() && fresh {
+            p.held = Some((state, at));
+            return;
+        }
+        self.out.emit(RoomEvent::Media { state, at_ms: here });
+    }
+
+    /// Host of a media-Anyone room: a member's request (`index.js:413-416`).
+    fn on_control(&mut self, id: u64, control: Control) {
+        let Some(s) = self.state() else { return };
+        if s.host != self.me || s.opts.media != MediaPolicy::Anyone {
+            return;
+        }
+        let Some(p) = self.links.get(&id) else { return };
+        let from = p.key;
+        self.out.emit(RoomEvent::Control { from, control });
+    }
+
+    /// A member's ready state; its first one means it has taken this link as a member, so the host sends its last
+    /// state at once: a late joiner starts following now, not at the next state up to 2 s later (`index.js:417-426`).
+    fn on_ready(&mut self, id: u64, state: ReadyState, casting: bool) {
+        let Some(p) = self.links.get_mut(&id) else { return };
+        let key = p.key;
+        let first = !std::mem::replace(&mut p.sent_media, true);
+        self.out.emit(RoomEvent::Ready { key, state, casting });
+        if first
+            && self.state().is_some_and(|s| s.host == self.me)
+            && let Some((m, at)) = self.last_media.clone()
+        {
+            self.send(id, &Wire::Media { state: m, at });
+        }
+    }
+
+    /// Host: our state, to every member linked to us, stamped with our clock and kept (`index.js:1152-1160`).
+    fn send_media(&mut self, state: MediaState) -> Result<(), &'static str> {
+        if self.state().is_none_or(|s| s.host != self.me) {
+            return Err(ONLY_HOST_MEDIA);
+        }
+        // shortcut: reaches only members linked to the host (mesh, no relay); sign and relay it if that proves too few.
+        let at = unix_ms();
+        self.last_media = Some((state.clone(), at));
+        self.pass_on(None, |_| Some(Wire::Media { state, at }));
+        Ok(())
+    }
+
+    /// A member of a media-Anyone room asks the host (`index.js:1162-1169`).
+    fn ask_host(&mut self, control: Control) -> Result<(), &'static str> {
+        let s = self.state().ok_or(ONLY_HOST_PLAYBACK)?;
+        if s.opts.media != MediaPolicy::Anyone {
+            return Err(ONLY_HOST_PLAYBACK);
+        }
+        let id = *self.peers.get(&s.host).ok_or(HOST_AWAY)?;
+        self.send(id, &Wire::Control(control));
+        Ok(())
     }
 
     // ── Succession (PLAN.md section 3.9, `index.js:864-949`) ─────────────────────────────────────────────────
@@ -2005,8 +2267,8 @@ impl<T: Transport> Actor<T> {
                 // A moment for the other members' proofs, so a fake room can't win just by answering first.
                 l.settle.get_or_insert(Instant::now() + SECRET_SETTLE);
             }
-            // The host's roster, sent as soon as we were let in: the next one comes once we're in.
-            Wire::Roster(_) => {}
+            // Sent as soon as we were let in, before our join settles: dropped, the next ones come once we're in.
+            Wire::Roster(_) | Wire::Ping { .. } | Wire::Ready { .. } | Wire::Media { .. } => {}
             Wire::Denied => {
                 // One member's answer, not the room's: others can still let us in.
                 let first = self
@@ -2152,6 +2414,22 @@ impl<T: Transport> Actor<T> {
                     self.out.emit(RoomEvent::Error(why.to_owned()));
                 }
             }
+            RoomCommand::Media(state) => {
+                if let Err(why) = self.send_media(state) {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
+            RoomCommand::Control(control) => {
+                if let Err(why) = self.ask_host(control) {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
+            RoomCommand::Ready { state, casting } => {
+                self.my_ready = (state, casting);
+                if self.room.is_some() {
+                    self.pass_on(None, |_| Some(Wire::Ready { state, casting }));
+                }
+            }
             RoomCommand::Leave => self.ended = true,
         }
     }
@@ -2275,6 +2553,13 @@ async fn write<S: LinkSender>(mut sender: S, mut queue: mpsc::Receiver<Arc<[u8]>
         }
     }
     sender.close().await;
+}
+
+/// Now, in Unix ms (the clock playback states and pings carry).
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn dup(s: &Secret32) -> Secret32 {

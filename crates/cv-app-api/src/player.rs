@@ -571,8 +571,11 @@ pub trait PlayerApi {
 }
 
 /// What the bar shows in a room.
+#[allow(clippy::struct_excessive_bools, reason = "independent facts about the room")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncView {
+    /// Whether we're in a room; outside one the player acts on its own, as it does without rooms.
+    pub in_room: bool,
     /// Whether the room is playing.
     pub playing: bool,
     /// The room's speed.

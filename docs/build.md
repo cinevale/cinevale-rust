@@ -55,7 +55,9 @@ cargo install --locked cargo-deny cargo-hack cargo-audit
 The end-to-end tests start the real app and drive it through its test hooks, so they need a display. The player's
 use the small clips in `crates/cv-app/tests/media`; one plays a 1080p reference clip with hardware decoding when
 `CINEVALE_MEDIA` points at gpui-video's reference media (its `scripts/fetch-media.sh`), and says it skipped otherwise
-(`CV_REQUIRE_MEDIA=1` makes that a failure). The 1,000-open test runs on purpose:
+(`CV_REQUIRE_MEDIA=1` makes that a failure). With `--features watch-party`, two apps meet in a room on a DHT node the
+test starts on 127.0.0.1 (`CINEVALE_ROOM_DHT`, read only by test builds), and the guest follows the host's playback of
+that clip. The 1,000-open test runs on purpose:
 `cargo test -p cv-app --features test-hooks --test hooks -- --ignored opens_and_stops`. On Linux without
 one, `check.sh` runs them under `xvfb-run` (Debian: `sudo apt install xvfb`).
 

@@ -25,7 +25,10 @@ crates/
                    engine runs on, peeroxide over our fork, an in-memory test network), the install identity, each
                    link's state machine (`link`) and the room engine (`engine`: create, join, approve, chat, leave;
                    the host's kicks with their re-keys, catch-up, new invite codes, closing invitations, ending,
-                   handing over; succession: rosters, elections, the fallback, takeovers judged against who is linked)
+                   handing over; succession: rosters, elections, the fallback, takeovers judged against who is linked;
+                   playback: the host's state placed on each member's clock, control requests, ready states), the
+                   playback controller (`sync`, pure) and the app side (`app`: the feature, its room service and the
+                   player's `PlaybackSync`; hook commands `watch-party.create|join|approve|chat|leave` in test builds)
   cv-app           the `cinevale` binary: starts the shared parts and the features, the window, the quit order
 fuzz/              fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
 scripts/           check.sh (every check a change passes), fuzz.sh

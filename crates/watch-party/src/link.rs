@@ -43,6 +43,12 @@ pub const ROSTER_BURST: u32 = 10;
 pub const ELECT_BURST: u32 = 5;
 /// Votes one member may send per window (`index.js:438`).
 pub const VOTE_BURST: u32 = 5;
+/// Playback states the host may send per window: one per change, plus one every ~2 s (`index.js:81`).
+pub const MEDIA_BURST: u32 = 20;
+/// Control requests, and ready changes, one member may send per window (`index.js:82`).
+pub const CONTROL_BURST: u32 = 10;
+/// Clock pings one member may send per window: one per `PING_INTERVAL`, with room for jitter (`index.js:401`).
+pub const PING_BURST: u32 = 7;
 
 /// Where a link stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +80,14 @@ pub enum Rated {
     Elect,
     /// A vote.
     Vote,
+    /// The host's playback state.
+    Media,
+    /// A control request.
+    Control,
+    /// A ready state.
+    Ready,
+    /// A clock ping.
+    Ping,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,7 +102,7 @@ pub struct LinkState {
     state: State,
     deadline: Option<Instant>,
     bytes: usize,
-    rates: [Rate; 7],
+    rates: [Rate; 11],
 }
 
 impl LinkState {
@@ -97,7 +111,7 @@ impl LinkState {
             state,
             deadline,
             bytes: 0,
-            rates: [Rate { since: None, count: 0 }; 7],
+            rates: [Rate { since: None, count: 0 }; 11],
         }
     }
 
@@ -164,10 +178,17 @@ impl LinkState {
             // A listed member on another secret answers our proof with its chain (`index.js:483-496`).
             State::Unproven => first || matches!(msg, Wire::CatchUp { .. }),
             State::Requesting => matches!(msg, Wire::Hello(_)),
-            // The member that let us in sends the host's roster at once; it's ignored until we're in.
+            // The member that let us in sends the host's roster, a clock ping, its ready state and (the host) its
+            // playback state at once; they're dropped until our join settles, as the C++ guest did (`index.js:418`).
             State::Asking => matches!(
                 msg,
-                Wire::Hello(_) | Wire::Admit { .. } | Wire::Denied | Wire::Roster(_)
+                Wire::Hello(_)
+                    | Wire::Admit { .. }
+                    | Wire::Denied
+                    | Wire::Roster(_)
+                    | Wire::Ping { .. }
+                    | Wire::Ready { .. }
+                    | Wire::Media { .. }
             ),
             State::Member => true,
         }
@@ -240,6 +261,18 @@ mod tests {
             name: String::new(),
         };
         let chat = Wire::Chat("hi".to_owned());
+        // The host's playback state reaches a guest it just let in, before the guest's join settles.
+        let media = Wire::Media {
+            state: cv_room_protocol::media::MediaState {
+                playing: true,
+                position_us: 0,
+                rate_permille: 1000,
+                file: None,
+                waiting: vec![],
+                casting: vec![],
+            },
+            at: 0,
+        };
         let catch_up = Wire::CatchUp {
             chain: vec![],
             rekey: None,
@@ -273,6 +306,7 @@ mod tests {
             (&invite, false),
             (&admit(), true),
             (&Wire::Denied, true),
+            (&media, true),
             (&chat, false),
         ] {
             assert_eq!(asking.accepts(m), ok, "asking {m:?}");

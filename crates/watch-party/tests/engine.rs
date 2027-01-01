@@ -3,7 +3,13 @@
 //! directly, then a main flow and a kick on the real transport over a DHT on 127.0.0.1, proving the same engine runs
 //! there.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "tests")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::result_large_err,
+    reason = "tests"
+)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -16,12 +22,13 @@ use cv_room_protocol::ledger::{
 };
 use cv_room_protocol::limits::MAX_BROUGHT;
 use cv_room_protocol::limits::{HOSTLESS, HOSTLESS_ACCEPT, VOTE_AFTER};
+use cv_room_protocol::media::{Control, MediaState, ReadyState};
 use cv_room_protocol::roster::{Ballot, Rekey, Ticket, Vote};
 use cv_room_protocol::wire::{Hello, Wire};
 use cv_watch_party::engine::{
-    CLAIMED_HOST, DECLINED, ENDED, GETTING_CODE, HERE_INTERVAL, KEPT_CLAIMING, KICKED, NO_ROOM, NOBODY_ANSWERED,
-    NOT_A_CODE, NOT_A_MEMBER, NOT_HOST, ONE_DECLINED, ONLY_HOST, ONLY_HOST_CODE, ONLY_HOST_INVITES, Room, RoomCommand,
-    RoomError, RoomEvent, TWO_ROOMS,
+    CLAIMED_HOST, DECLINED, ENDED, GETTING_CODE, HERE_INTERVAL, HOST_AWAY, KEPT_CLAIMING, KICKED, NO_ROOM,
+    NOBODY_ANSWERED, NOT_A_CODE, NOT_A_MEMBER, NOT_HOST, ONE_DECLINED, ONLY_HOST, ONLY_HOST_CODE, ONLY_HOST_INVITES,
+    ONLY_HOST_MEDIA, ONLY_HOST_PLAYBACK, Room, RoomCommand, RoomError, RoomEvent, TWO_ROOMS,
 };
 use cv_watch_party::transport::memory::{MemoryNetwork, MemoryTransport};
 use cv_watch_party::transport::{KeyFirewall, Link, LinkReceiver, LinkSender, Transport, TransportError};
@@ -1815,4 +1822,163 @@ async fn a_member_that_followed_a_losing_takeover_moves_back() {
     h.send(RoomCommand::Chat("back on the room's secret".to_owned()));
     let (_, text) = a.chat().await;
     assert_eq!(text, "back on the room's secret");
+}
+
+// ── Playback, network side (PLAN.md 3.10, 7.1 "playback", test.js:692-795) ────────────────────────────────────────
+
+const ANYONE_MEDIA: RoomOptions = RoomOptions {
+    invite: InvitePolicy::HostOnly,
+    media: MediaPolicy::Anyone,
+};
+
+fn state(playing: bool, position_s: u64) -> MediaState {
+    MediaState {
+        playing,
+        position_us: position_s * 1_000_000,
+        rate_permille: 1000,
+        file: None,
+        waiting: vec![],
+        casting: vec![],
+    }
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+impl Member {
+    async fn media(&mut self) -> (MediaState, i64) {
+        self.next(|e| match e {
+            RoomEvent::Media { state, at_ms } => Ok((state, at_ms)),
+            e => Err(e),
+        })
+        .await
+    }
+
+    fn saw_media(&self) -> bool {
+        self.log.iter().any(|e| e.starts_with("Media"))
+    }
+}
+
+/// The host's state reaches a member placed on the member's clock (within the link's round trip here); a late joiner
+/// gets the host's last state on its first ready, not at the next state; ready states reach the host
+/// (`test.js:703-740`).
+#[tokio::test(start_paused = true)]
+async fn the_hosts_state_reaches_members_and_a_late_joiner_at_once() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    let ak = key(2, &code);
+    // A clock sample first (a ping goes out on admission).
+    sleep(Duration::from_secs(3)).await;
+    h.send(RoomCommand::Media(state(true, 42)));
+    let (got, at) = a.media().await;
+    assert_eq!(got, state(true, 42));
+    assert!((at - unix_now()).abs() < 1_000, "placed {} ms off", at - unix_now());
+    a.send(RoomCommand::Ready {
+        state: ReadyState::Buffering,
+        casting: false,
+    });
+    // Its "no file" from admission first, then this.
+    h.next(|e| match e {
+        RoomEvent::Ready {
+            key,
+            state: ReadyState::Buffering,
+            ..
+        } if key == ak => Ok(()),
+        e => Err(e),
+    })
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    let mut b = join(&net, 3, "B", code.as_str());
+    admit(&mut h, &mut b).await;
+    sleep(Duration::from_millis(500)).await;
+    b.send(RoomCommand::Ready {
+        state: ReadyState::Ready,
+        casting: false,
+    });
+    let (late, _) = b.media().await;
+    assert_eq!(late, state(true, 42), "the host's last state, on B's first ready");
+}
+
+/// In a host-only room a member can't send a state or ask the host to change playback; a state from anyone but the
+/// host is dropped, and so is a control request to the host of a host-only room (`test.js:692-702`).
+#[tokio::test(start_paused = true)]
+async fn only_the_host_sends_the_state() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    let ak = key(2, &code);
+    a.send(RoomCommand::Media(state(true, 1)));
+    assert_eq!(a.error().await, ONLY_HOST_MEDIA);
+    a.send(RoomCommand::Control(Control::Pause));
+    assert_eq!(a.error().await, ONLY_HOST_PLAYBACK);
+    sleep(Duration::from_secs(1)).await;
+    let (_r, mut links, _, _) = raw_member(&net, 100, &code, &mut h, &mut [(&mut a, ak)]).await;
+    sleep(Duration::from_secs(3)).await;
+    let now = unix_now();
+    // From a member that isn't the host: dropped.
+    send(
+        &mut links[1],
+        &Wire::Media {
+            state: state(true, 7),
+            at: now,
+        },
+    )
+    .await;
+    // A control request in a host-only room: dropped by the host.
+    send(&mut links[0], &Wire::Control(Control::Play)).await;
+    sleep(Duration::from_secs(2)).await;
+    a.drain().await;
+    h.drain().await;
+    assert!(!a.saw_media(), "a member took a state from another member");
+    assert!(
+        !h.log.iter().any(|e| e.starts_with("Control")),
+        "the host took a control in a host-only room"
+    );
+    // The host's own state still arrives.
+    h.send(RoomCommand::Media(state(false, 3)));
+    let (got, _) = a.media().await;
+    assert_eq!(got, state(false, 3));
+}
+
+/// A media-Anyone room: a member's requests reach the host; with the host gone they're refused with a message
+/// (`test.js:752-795`).
+#[tokio::test(start_paused = true)]
+async fn members_of_a_media_anyone_room_ask_the_host() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", ANYONE_MEDIA).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    let (hk, ak) = (key(1, &code), key(2, &code));
+    a.send(RoomCommand::Control(Control::Seek {
+        position_us: 90_000_000,
+    }));
+    let (from, control) = h
+        .next(|e| match e {
+            RoomEvent::Control { from, control } => Ok((from, control)),
+            e => Err(e),
+        })
+        .await;
+    assert_eq!(
+        (from, control),
+        (
+            ak,
+            Control::Seek {
+                position_us: 90_000_000
+            }
+        )
+    );
+    net.partition(hk.as_bytes(), ak.as_bytes());
+    assert_eq!(a.left().await, hk);
+    a.send(RoomCommand::Control(Control::Play));
+    assert_eq!(a.error().await, HOST_AWAY);
 }

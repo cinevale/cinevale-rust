@@ -9,8 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The feature contract, the player's API, the look: the app's own crates.
+cv-app-api = { path = "../cv-app-api" }
 cv-core = { path = "../cv-core" }
 cv-room-protocol = { path = "../room-protocol" }
+cv-ui = { path = "../cv-ui" }
+gpui.workspace = true
+log.workspace = true
 thiserror.workspace = true
 # `sync` for the in-memory network's channels, `io-util` for peeroxide's split link halves.
 tokio = { workspace = true, features = ["sync", "io-util"] }
@@ -37,6 +42,10 @@ rustix = { workspace = true, features = ["fs"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+
+[features]
+# The room's hook commands and state (never in a build for users).
+test-hooks = ["cv-app-api/test-hooks", "cv-ui/test-hooks"]
 
 [lints]
 workspace = true

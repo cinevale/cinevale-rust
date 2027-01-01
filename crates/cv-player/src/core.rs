@@ -2180,10 +2180,9 @@ impl PlayerCore {
     /// For a user's action on playback: the room to send it to (`Some`), the player itself (`None`), or refused
     /// (`Err`, with the room's notice shown) when this viewer can't control playback.
     fn route(&self, cx: &mut Context<Self>) -> Result<Option<Rc<dyn PlaybackSync>>, ()> {
-        let Some(sync) = self.sync.clone() else {
+        let Some((sync, view)) = self.room(cx) else {
             return Ok(None);
         };
-        let view = sync.view(cx);
         if view.can_control {
             return Ok(Some(sync));
         }
@@ -2193,6 +2192,13 @@ impl PlayerCore {
             cx,
         );
         Err(())
+    }
+
+    /// The room we're in, and what it shows: none without rooms or outside one.
+    fn room(&self, cx: &App) -> Option<(Rc<dyn PlaybackSync>, cv_app_api::player::SyncView)> {
+        let sync = self.sync.clone()?;
+        let view = sync.view(cx);
+        view.in_room.then_some((sync, view))
     }
 
     /// The bar's Sync to host (free play in a room): the room moves this viewer to where the host is.
@@ -2243,10 +2249,11 @@ impl PlayerCore {
     /// Whether a room refuses a local-only extra (Next Frame, A→B Loop): it would put this viewer out of step. Says
     /// so when it does.
     fn room_refuses(&self, cx: &mut Context<Self>) -> bool {
-        if self.sync.is_some() {
+        let in_room = self.room(cx).is_some();
+        if in_room {
             cv_app_api::notify_user("Not in a room: it would put you out of step with the others.", cx);
         }
-        self.sync.is_some()
+        in_room
     }
 
     /// The features' pause screen card sources.
@@ -3163,7 +3170,7 @@ impl PlayerCore {
         let (Some(at), Some(length)) = (self.seek_drag, self.state.duration) else {
             return;
         };
-        if self.sync.is_some() || self.live.is_some() {
+        if self.live.is_some() || self.room(cx).is_some() {
             return;
         }
         let now = std::time::Instant::now();
@@ -3541,7 +3548,7 @@ impl Render for PlayerCore {
             window.focus(&self.focus, cx);
         }
         let dialog = self.dialog(window, cx);
-        let room = self.sync.as_ref().map(|sync| sync.view(cx));
+        let room = self.room(cx).map(|(_, view)| view);
         let controls = (self.controls && self.showing()).then(|| {
             let look = bar::Look {
                 state: &self.state,

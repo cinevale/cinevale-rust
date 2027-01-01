@@ -149,6 +149,7 @@ impl cv_app_api::player::PlaybackSync for DemoRoom {
 
     fn view(&self, _cx: &App) -> cv_app_api::player::SyncView {
         cv_app_api::player::SyncView {
+            in_room: true,
             playing: false,
             rate: 1.0,
             can_control: self.control,

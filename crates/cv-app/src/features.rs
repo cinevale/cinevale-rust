@@ -18,6 +18,8 @@ pub fn built() -> Vec<Rc<dyn Feature>> {
         Rc::new(cv_player::PlayerFeature::default()),
         #[cfg(feature = "demo")]
         Rc::new(crate::demo::Demo::from_env()),
+        #[cfg(feature = "watch-party")]
+        Rc::new(cv_watch_party::app::WatchParty::default()),
     ]
 }
 

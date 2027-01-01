@@ -48,15 +48,24 @@ gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 
 # Build features (AGENTS.md section 3). `cargo build` is the base player; each feature is an optional dependency
 # here, named as in communications/plans/app/README.md, and one line in src/features.rs.
+[dependencies.cv-watch-party]
+path = "../watch-party"
+optional = true
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 serde_json.workspace = true
 # A local HTTPS server with a self-signed certificate, for "Open anyway" (already in the tree through gpui-video).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# A DHT node on 127.0.0.1 for the rooms' end-to-end tests (already in the tree through cv-watch-party's peeroxide).
+peeroxide-dht.workspace = true
+libudx.workspace = true
 
 [features]
 default = []
+# Rooms: watch together, the host's player the room's clock (communications/plans/app/watch-party).
+watch-party = ["dep:cv-watch-party"]
 # Development only, never in a build for users: a feature that uses every part of the feature contract.
 demo = ["dep:serde"]
 # Development only, never in a build for users: a local socket that drives the app for tests (`hooks.json` in the
@@ -68,6 +77,7 @@ test-hooks = [
     "dep:futures-lite",
     "cv-app-api/test-hooks",
     "cv-player/test-hooks",
+    "cv-watch-party?/test-hooks",
     "cv-ui/test-hooks",
     "gpui_platform/test-support",
 ]
