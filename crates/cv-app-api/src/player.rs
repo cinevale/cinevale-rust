@@ -196,6 +196,19 @@ pub struct LiveState {
     pub at_live: bool,
 }
 
+/// One quality of an adaptive stream (an HLS variant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quality {
+    /// The player's id for it.
+    pub id: u32,
+    /// Its picture's height, if the stream says.
+    pub height: Option<u32>,
+    /// Its bitrate, in bits per second.
+    pub bitrate: u64,
+    /// Whether it's the one playing.
+    pub playing: bool,
+}
+
 /// An audio or subtitle track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
@@ -297,6 +310,10 @@ pub struct PlayerState {
     pub video_size: Option<(u32, u32)>,
     /// How it's decoded (`hardware: VideoToolbox`), for the hooks' state and the log.
     pub decode_path: Option<String>,
+    /// An adaptive stream's qualities, best first (empty for anything else).
+    pub qualities: Vec<Quality>,
+    /// The quality chosen by hand, by [`Quality::id`]; `None` while it's chosen from the connection (Auto).
+    pub quality: Option<u32>,
 }
 
 impl Default for PlayerState {
@@ -324,6 +341,8 @@ impl Default for PlayerState {
             mode: PlayerMode::Hidden,
             video_size: None,
             decode_path: None,
+            qualities: Vec::new(),
+            quality: None,
         }
     }
 }

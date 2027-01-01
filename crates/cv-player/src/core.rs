@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use cv_app_api::player::{
     CachePolicy, FailureKind, LinkHandler, LiveState, MediaInfo, OpenError, OpenId, OpenOptions, PauseCard,
     PauseScreenSource, PlaybackSync, PlayerError, PlayerEvent, PlayerFailure, PlayerListener, PlayerMode, PlayerState,
-    RecordKind, RecordingState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
+    Quality, RecordKind, RecordingState, SeekMode, Shape, Source, StreamSource, StreamUrl, Track,
 };
 use cv_app_api::{StageCover, StagePage};
 use cv_core::error::UserMessage;
@@ -1886,16 +1886,13 @@ impl PlayerCore {
     }
 
     /// Keeps the tracks and chapters just read, and loops A→B once playback reaches B.
-    fn take_tracks(
-        &mut self,
-        tracks: Option<(Vec<Track>, Vec<Track>, Vec<Chapter>)>,
-        at: Duration,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((audio, subtitles, chapters)) = tracks {
+    fn take_tracks(&mut self, tracks: Option<TrackLists>, at: Duration, cx: &mut Context<Self>) {
+        if let Some((audio, subtitles, chapters, (qualities, quality))) = tracks {
             self.state.audio_tracks = audio;
             self.state.subtitle_tracks = subtitles;
             self.chapters = chapters;
+            self.state.qualities = qualities;
+            self.state.quality = quality;
         }
         if let Some(a) = self.ab.loop_back(at).filter(|_| !self.state.paused) {
             self.with_player(cx, |p| p.seek(a));
@@ -2720,6 +2717,22 @@ impl PlayerCore {
         }
     }
 
+    /// The quality list's choice: a quality by its id, or Auto (`None`: chosen from the connection). This viewer's
+    /// own, as the C++ app's (never sent to a room).
+    pub(crate) fn select_quality(&mut self, id: Option<u32>, cx: &mut Context<Self>) -> Result<(), PlayerError> {
+        match self.with_player(cx, |p| p.select_variant(id)) {
+            Some(Ok(())) => {
+                self.state.quality = id;
+                // Read again at once: the one playing changes as the stream switches.
+                self.tracks_read = None;
+                cx.notify();
+                Ok(())
+            }
+            Some(Err(_)) => Err(PlayerError::OutOfRange),
+            None => Err(PlayerError::NothingOpen),
+        }
+    }
+
     /// The caret: shows the row of buttons above the bar, or hides it (and a list opened from it).
     pub(crate) fn toggle_more(&mut self, cx: &mut Context<Self>) {
         self.more_open = !self.more_open;
@@ -2752,6 +2765,7 @@ impl PlayerCore {
             Pick::Audio(id) => self.select_audio(id, cx),
             Pick::Subtitle(id) => self.select_subtitle(id, cx),
             Pick::Speed(speed) => self.user_speed(speed, cx),
+            Pick::Quality(id) => self.select_quality(id, cx),
             Pick::Aspect(shape) => {
                 self.set_aspect(shape, cx);
                 Ok(())
@@ -2976,7 +2990,7 @@ impl PlayerCore {
         let (state, position, duration, size, path, tracks, subtitle_error, failure) = {
             let view = video.read(cx);
             let p = view.player();
-            let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p), p.chapters()));
+            let tracks = read_tracks.then(|| (read_audio(p), read_subtitles(p), p.chapters(), read_qualities(p)));
             (
                 p.state(),
                 p.position(),
@@ -3156,6 +3170,26 @@ fn apply_speed(player: &mut gpui_video::Player, rate: f64) {
     if let Err(e) = player.set_speed(rate) {
         log::warn!("player: speed {rate}: {e}");
     }
+}
+
+/// What's read from the player every [`TRACKS_EVERY`]: the audio and subtitle tracks, the chapters, and the
+/// qualities with the one chosen by hand.
+type TrackLists = (Vec<Track>, Vec<Track>, Vec<Chapter>, (Vec<Quality>, Option<u32>));
+
+/// An adaptive stream's qualities, best first, the one playing marked; and the one chosen by hand (`None`: Auto).
+fn read_qualities(p: &gpui_video::Player) -> (Vec<Quality>, Option<u32>) {
+    let playing = p.active_variant();
+    let qualities = p
+        .variants()
+        .into_iter()
+        .map(|v| Quality {
+            id: v.index,
+            height: v.height,
+            bitrate: v.bitrate,
+            playing: playing == Some(v.index),
+        })
+        .collect();
+    (qualities, p.selected_variant())
 }
 
 fn read_audio(p: &gpui_video::Player) -> Vec<Track> {

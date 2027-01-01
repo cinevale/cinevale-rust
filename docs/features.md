@@ -42,6 +42,10 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   the session), aspect ratio and crop. Adjustments and Effects is a window of its own beside the player's, as VLC's
   (one window, a tab each; Close, Esc or its title bar's button closes it; it closes with the player).
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
+- A stream with more than one quality (HLS) shows a quality button on the bar with the quality playing ("720p"); its
+  list has Auto (chosen from the connection) and each quality, best first ("2160p (4K)", "1440p (2K)", "1080p"…). The
+  choice is this viewer's own (never sent to a room) and lasts for this open. Sizes the stream's playlist declares are
+  used for qualities not yet played.
 - The bar's caret (More controls) opens a row of buttons above it: Record, Aspect ratio and Crop (each with VLC's
   list) and Open video; the caret again (Fewer controls) or the controls hiding closes it, and so does starting a
   recording (the REC badge takes its place).

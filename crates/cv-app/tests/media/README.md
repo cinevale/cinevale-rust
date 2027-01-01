@@ -51,6 +51,16 @@ Made here, for the end-to-end tests; no third-party material (CC0, like the test
     -vf "tinterlace=mode=interleave_top,setfield=tff" -c:v libx264 -preset veryslow -crf 30 -flags +ildct+ilme \
     -x264-params tff=1 -pix_fmt yuv420p -c:a aac -b:a 32k -ac 1 -shortest -map_metadata -1 interlaced-4s.mkv
   ```
+- `hls-two.m3u8` with `hls-two-0.m3u8`, `hls-two-1.m3u8` and their `hls-two-*-*.ts` segments: an adaptive stream with
+  two qualities (the pattern at 320×180 and 160×90, each with the tone, 2 s segments), for the quality list:
+
+  ```sh
+  ffmpeg -f lavfi -i "testsrc2=size=320x180:rate=25:duration=4" -f lavfi -i "sine=frequency=440:duration=4:sample_rate=48000" \
+    -filter_complex "[0:v]split=2[a][b];[b]scale=160:90[small]" -map "[a]" -map "[small]" -map 1:a -map 1:a \
+    -c:v libx264 -preset veryslow -crf 30 -pix_fmt yuv420p -g 25 -sc_threshold 0 -b:v:0 300k -b:v:1 100k \
+    -c:a aac -b:a 32k -ac 1 -map_metadata -1 -f hls -hls_time 2 -hls_playlist_type vod -master_pl_name hls-two.m3u8 \
+    -var_stream_map "v:0,a:0 v:1,a:1" -hls_segment_filename "hls-two-%v-%d.ts" "hls-two-%v.m3u8"
+  ```
 - `a-line.srt`: one line, "A line from a file", for loading subtitles from a file.
 - `not-subtitles.srt`: text and a few binary bytes with a subtitle file's name, for the "couldn't read" path.
 

@@ -35,6 +35,9 @@ pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
         "more": ui.more,
+        "qualities": s.qualities.iter().map(crate::lists::quality_text).collect::<Vec<_>>(),
+        "quality_playing": s.qualities.iter().find(|q| q.playing).map(crate::lists::quality_text),
+        "quality": s.quality,
         "recording": s.recording.is_some(),
         "live": s.live.as_ref().map(|l| json!({
             "behind_ms": ms(l.behind),

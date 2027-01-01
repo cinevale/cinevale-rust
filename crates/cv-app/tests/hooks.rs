@@ -481,6 +481,42 @@ fn esc_leaves_settings_however_it_was_opened() {
     client.ok("wait", &["page==home", "5s"]).unwrap();
 }
 
+/// A stream with more than one quality shows the quality button (`PlayerView.qml` qualityButton) with the quality
+/// playing; its list has Auto, then each quality, best first. One chosen plays from then on; Auto chooses again.
+#[test]
+fn a_streams_quality_can_be_chosen_and_set_back_to_auto() {
+    if !has_display() {
+        return;
+    }
+    let server = MediaServer::start();
+    let home = tempfile::tempdir().unwrap();
+    let _app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.open", &[&server.url("hls-two.m3u8")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["qualities"] == serde_json::json!(["180p", "90p"]) && p["quality_playing"].is_string()
+    });
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("click", &["player-quality-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "quality");
+    let s = client.ok("state", &[]).unwrap();
+    for row in ["player-quality-0", "player-quality-1", "player-quality-2"] {
+        assert!(s["elements"].as_array().unwrap().iter().any(|e| e == row), "{row}: {s}");
+    }
+    assert_eq!(s["features"]["player"]["quality"], Value::Null, "Auto to start");
+    // 90p: the third row (after Auto and 180p).
+    client.ok("click", &["player-quality-2"]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(10), |p| {
+        p["quality"] == 1 && p["quality_playing"] == "90p"
+    });
+    assert!(p["list"].is_null(), "choosing closes the list: {p}");
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("click", &["player-quality-button"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "quality");
+    client.ok("click", &["player-quality-0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["quality"].is_null());
+}
+
 /// Where element `id` is drawn: (left, top, right, bottom).
 fn edges(client: &mut Client, id: &str) -> (f64, f64, f64, f64) {
     let b = client.ok("bounds", &[id]).unwrap();

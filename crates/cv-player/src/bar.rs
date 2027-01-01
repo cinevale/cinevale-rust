@@ -350,6 +350,7 @@ fn list_button(look: &Look<'_>, list: List, face: Face, cx: &mut Context<PlayerC
         List::Speed => "Playback speed".into(),
         List::Aspect => format!("Aspect ratio · {}", shape_text(look.state.aspect, &ASPECTS)).into(),
         List::Crop => format!("Crop · {}", shape_text(look.state.crop, &CROPS)).into(),
+        List::Quality => "Video quality".into(),
     };
     let id = ElementId::from(gpui::SharedString::from(format!("player-{}-button", list.name())));
     let button = match face {
@@ -377,11 +378,17 @@ fn list_buttons(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Vec<AnyElement
         speed_text(look.state.speed)
     };
     // No speed on live (`PlayerView.qml:636`).
-    let mut buttons = if look.state.live.is_some() {
-        Vec::new()
-    } else {
-        vec![list_button(look, List::Speed, Face::Text(speed), cx)]
-    };
+    let mut buttons = Vec::new();
+    // An adaptive stream with a choice (`PlayerView.qml` qualityButton): the quality playing, or Auto before it's
+    // known.
+    if look.state.qualities.len() > 1 {
+        let playing = look.state.qualities.iter().find(|q| q.playing);
+        let text = playing.map_or_else(|| "Auto".to_owned(), crate::lists::quality_text);
+        buttons.push(list_button(look, List::Quality, Face::Text(text), cx));
+    }
+    if look.state.live.is_none() {
+        buttons.push(list_button(look, List::Speed, Face::Text(speed), cx));
+    }
     if look.state.audio_tracks.len() >= 2 {
         buttons.push(list_button(look, List::Audio, Face::Icon(Icon::Translate), cx));
     }

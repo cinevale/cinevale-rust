@@ -2,7 +2,7 @@
 //! names as the files give them. Which rows a list has comes from the player's state ([`rows`]); what a row does is
 //! the core's ([`PlayerCore::pick`]).
 
-use cv_app_api::player::{PlayerState, Shape};
+use cv_app_api::player::{PlayerState, Quality, Shape};
 use cv_player_rules::limits::SPEEDS;
 use cv_player_rules::shape::{ASPECTS, CROPS};
 use cv_ui::{FONT_FAMILY, Icon, Theme, faded, icon};
@@ -26,14 +26,23 @@ pub enum List {
     Aspect,
     /// The crops, VLC's list (from its button in the caret's row).
     Crop,
+    /// An adaptive stream's qualities, and Auto (`PlayerView.qml` qualityList).
+    Quality,
 }
 
 /// How many list buttons there are (where the lists open).
-pub const BUTTONS: usize = 5;
+pub const BUTTONS: usize = 6;
 
 impl List {
     /// Every list.
-    pub const ALL: [Self; 5] = [Self::Audio, Self::Subtitles, Self::Speed, Self::Aspect, Self::Crop];
+    pub const ALL: [Self; 6] = [
+        Self::Audio,
+        Self::Subtitles,
+        Self::Speed,
+        Self::Aspect,
+        Self::Crop,
+        Self::Quality,
+    ];
 
     /// The button it opens above, below [`BUTTONS`] (where that button's bounds are kept).
     #[must_use]
@@ -44,6 +53,7 @@ impl List {
             Self::Speed => 2,
             Self::Aspect => 3,
             Self::Crop => 4,
+            Self::Quality => 5,
         }
     }
 
@@ -56,6 +66,7 @@ impl List {
             Self::Speed => "speed",
             Self::Aspect => "aspect",
             Self::Crop => "crop",
+            Self::Quality => "quality",
         }
     }
 
@@ -81,6 +92,8 @@ pub enum Pick {
     Aspect(Option<Shape>),
     /// Crops the picture to this shape (`None`: no crop).
     Crop(Option<Shape>),
+    /// Plays this quality (by its id), or chooses it from the connection (`None`: Auto).
+    Quality(Option<u32>),
 }
 
 /// One row of a list.
@@ -126,6 +139,17 @@ pub fn rows(list: List, state: &PlayerState) -> Vec<Row> {
             }))
             .collect()
         }
+        List::Quality => std::iter::once(Row {
+            text: "Auto".into(),
+            checked: state.quality.is_none(),
+            pick: Pick::Quality(None),
+        })
+        .chain(state.qualities.iter().map(|q| Row {
+            text: quality_text(q).into(),
+            checked: state.quality == Some(q.id),
+            pick: Pick::Quality(Some(q.id)),
+        }))
+        .collect(),
         List::Aspect => shape_rows(&ASPECTS, state.aspect, Pick::Aspect),
         List::Crop => shape_rows(&CROPS, state.crop, Pick::Crop),
         List::Speed => SPEEDS
@@ -179,6 +203,19 @@ fn same_shape(a: Option<Shape>, b: Option<Shape>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => (a.ratio() - b.ratio()).abs() < 1e-4,
         _ => false,
+    }
+}
+
+/// A quality as the list and the bar name it, as the C++ app's: "1080p", "1440p (2K)", "2160p (4K)"; by its bitrate
+/// when the stream doesn't give a height ("2.5 Mb/s").
+#[must_use]
+pub fn quality_text(quality: &Quality) -> String {
+    match quality.height {
+        Some(h) if h >= 2160 => format!("{h}p (4K)"),
+        Some(h) if h >= 1440 => format!("{h}p (2K)"),
+        Some(h) => format!("{h}p"),
+        #[allow(clippy::cast_precision_loss, reason = "a bitrate shown to one decimal")]
+        None => format!("{:.1} Mb/s", quality.bitrate as f64 / 1_000_000.0),
     }
 }
 
@@ -304,6 +341,38 @@ mod tests {
         let checked: Vec<_> = r.iter().filter(|r| r.checked).map(|r| r.text.to_string()).collect();
         assert_eq!(checked, ["1.5×"]);
         assert!(r.iter().any(|r| r.text == "Normal"));
+    }
+
+    #[test]
+    fn qualities_read_as_the_c_apps_with_auto_first() {
+        let q = |id, height, playing| Quality {
+            id,
+            height,
+            bitrate: 2_500_000,
+            playing,
+        };
+        assert_eq!(quality_text(&q(0, Some(2160), false)), "2160p (4K)");
+        assert_eq!(quality_text(&q(0, Some(1440), false)), "1440p (2K)");
+        assert_eq!(quality_text(&q(0, Some(1080), false)), "1080p");
+        assert_eq!(quality_text(&q(0, None, false)), "2.5 Mb/s", "no height: the bitrate");
+        let mut state = PlayerState {
+            qualities: vec![q(0, Some(1080), false), q(1, Some(240), true)],
+            ..PlayerState::default()
+        };
+        let texts = |state: &PlayerState| -> Vec<(String, bool)> {
+            rows(List::Quality, state)
+                .into_iter()
+                .map(|r| (r.text.to_string(), r.checked))
+                .collect()
+        };
+        assert_eq!(
+            texts(&state),
+            [("Auto".into(), true), ("1080p".into(), false), ("240p".into(), false)],
+            "Auto checked while nothing's chosen"
+        );
+        state.quality = Some(0);
+        assert_eq!(texts(&state)[1], ("1080p".into(), true));
+        assert_eq!(rows(List::Quality, &state)[0].pick, Pick::Quality(None));
     }
 
     #[test]
