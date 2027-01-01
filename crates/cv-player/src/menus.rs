@@ -93,6 +93,10 @@ actions!(
         FitToScreen,
         /// Video ▸ Float on Top.
         FloatOnTop,
+        /// Audio ▸ Equalizer ▸ Equalizer…: the panel.
+        ShowEqualizer,
+        /// Video ▸ Adjust Image…: the panel.
+        ShowAdjustImage,
         /// Window ▸ Media Information….
         MediaInformation,
         /// Help ▸ Keyboard Shortcuts.
@@ -172,6 +176,22 @@ pub struct SetEqualizer {
     pub preset: Option<String>,
 }
 
+/// Video ▸ Video Track ▸ one, by its stream index.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SelectVideo {
+    /// The stream's index in the container.
+    pub index: usize,
+}
+
+/// Video ▸ Deinterlace ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetDeinterlace {
+    /// Off, Auto or On.
+    pub mode: crate::settings::DeinterlaceMode,
+}
+
 /// Audio ▸ Audio Track ▸ one.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -233,6 +253,9 @@ pub struct MenuView {
     bookmarks: Vec<String>,
     equalizer: Option<String>,
     float_on_top: bool,
+    video_tracks: Vec<(usize, String)>,
+    video_track: Option<usize>,
+    deinterlace: crate::settings::DeinterlaceMode,
 }
 
 impl MenuView {
@@ -270,6 +293,9 @@ impl MenuView {
             bookmarks: Vec::new(),
             equalizer: None,
             float_on_top: false,
+            video_tracks: Vec::new(),
+            video_track: None,
+            deinterlace: crate::settings::DeinterlaceMode::Auto,
         }
     }
 
@@ -308,6 +334,30 @@ impl MenuView {
 }
 
 impl MenuView {
+    /// With the video streams (their names), the one playing, and the deinterlacing chosen.
+    #[must_use]
+    pub fn with_video(
+        mut self,
+        tracks: Vec<gpui_video::VideoTrack>,
+        playing: Option<usize>,
+        deinterlace: crate::settings::DeinterlaceMode,
+    ) -> Self {
+        self.video_tracks = (1..)
+            .zip(tracks)
+            .map(|(n, t)| {
+                let name = t
+                    .title
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("Track {n}"));
+                (t.index, format!("{name} · {} × {} · {}", t.width, t.height, t.codec))
+            })
+            .collect();
+        self.video_track = playing;
+        self.deinterlace = deinterlace;
+        self
+    }
+
     /// With Float on Top on or off.
     #[must_use]
     pub fn with_float_on_top(mut self, on: bool) -> Self {
@@ -383,19 +433,57 @@ fn device_menu(view: &MenuView) -> MenuItem {
 
 /// Audio ▸ Equalizer: Off or one of VLC's presets, the one chosen checked.
 fn equalizer_menu(view: &MenuView) -> MenuItem {
-    let off = MenuItem::action("Off", SetEqualizer { preset: None }).checked(view.equalizer.is_none());
+    let custom = crate::settings::CUSTOM_EQUALIZER;
+    let head = [
+        MenuItem::action("Equalizer…", ShowEqualizer),
+        MenuItem::separator(),
+        MenuItem::action("Off", SetEqualizer { preset: None }).checked(view.equalizer.is_none()),
+        MenuItem::action(
+            custom,
+            SetEqualizer {
+                preset: Some(custom.to_owned()),
+            },
+        )
+        .checked(view.equalizer.as_deref() == Some(custom)),
+        MenuItem::separator(),
+    ];
     MenuItem::submenu(
-        Menu::new("Equalizer").items([off, MenuItem::separator()].into_iter().chain(
-            gpui_video::EQ_PRESETS.iter().map(|(name, _)| {
-                MenuItem::action(
-                    *name,
-                    SetEqualizer {
-                        preset: Some((*name).to_owned()),
-                    },
-                )
-                .checked(view.equalizer.as_deref() == Some(*name))
-            }),
-        )),
+        Menu::new("Equalizer").items(head.into_iter().chain(gpui_video::EQ_PRESETS.iter().map(|(name, _)| {
+            MenuItem::action(
+                *name,
+                SetEqualizer {
+                    preset: Some((*name).to_owned()),
+                },
+            )
+            .checked(view.equalizer.as_deref() == Some(*name))
+        }))),
+    )
+}
+
+/// Video ▸ Video Track: the streams, the one playing checked (greyed with one or none).
+fn video_track_menu(view: &MenuView) -> MenuItem {
+    if view.video_tracks.len() < 2 {
+        return MenuItem::action("Video Track", SelectVideo { index: 0 }).disabled(true);
+    }
+    MenuItem::submenu(
+        Menu::new("Video Track").items(view.video_tracks.iter().map(|(index, name)| {
+            MenuItem::action(name.clone(), SelectVideo { index: *index }).checked(view.video_track == Some(*index))
+        })),
+    )
+}
+
+/// Video ▸ Deinterlace: VLC's Off, Automatic and On.
+fn deinterlace_menu(view: &MenuView) -> MenuItem {
+    use crate::settings::DeinterlaceMode;
+    MenuItem::submenu(
+        Menu::new("Deinterlace").items(
+            [
+                (DeinterlaceMode::Off, "Off"),
+                (DeinterlaceMode::Auto, "Automatic"),
+                (DeinterlaceMode::On, "On"),
+            ]
+            .map(|(mode, name)| MenuItem::action(name, SetDeinterlace { mode }).checked(view.deinterlace == mode)),
+        ),
     )
 }
 
@@ -474,6 +562,10 @@ fn video_menu(view: &MenuView) -> Menu {
         MenuItem::action("Float on Top", FloatOnTop).checked(view.float_on_top),
         MenuItem::separator(),
         MenuItem::action("Snapshot", Snapshot).disabled(!view.sized),
+        MenuItem::separator(),
+        video_track_menu(view),
+        deinterlace_menu(view),
+        MenuItem::action("Adjust Image…", ShowAdjustImage),
         MenuItem::separator(),
         shape_menu("Aspect Ratio", &ASPECTS, view.aspect, open, |name| {
             Box::new(SetAspect { name })
@@ -788,6 +880,18 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     });
     on!(FitToScreen, |h, a, cx| h.size_window(None, cx));
     on!(FloatOnTop, |h, a, cx| h.with_core(cx, PlayerCore::toggle_float_on_top));
+    on!(ShowEqualizer, |h, a, cx| h.with_core(cx, |core, cx| core
+        .toggle_tuner(crate::tuner::TunerKind::Equalizer, cx)));
+    on!(ShowAdjustImage, |h, a, cx| h.with_core(cx, |core, cx| core
+        .toggle_tuner(crate::tuner::TunerKind::Picture, cx)));
+    on!(SelectVideo, |h, a, cx| {
+        let index = a.index;
+        h.with_core(cx, move |core, cx| core.set_video_track(index, cx));
+    });
+    on!(SetDeinterlace, |h, a, cx| {
+        let mode = a.mode;
+        h.with_core(cx, move |core, cx| core.set_deinterlace(mode, cx));
+    });
     on!(VideoSize, |h, a, cx| h.size_window(Some(a.percent), cx));
     on!(JumpToTime, |h, a, cx| h.with_core(cx, PlayerCore::ask_jump));
     on!(AbLoopPress, |h, a, cx| h.with_core(cx, PlayerCore::press_ab));

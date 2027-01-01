@@ -19,6 +19,7 @@ mod pause;
 pub mod playlist;
 mod record;
 mod settings;
+mod tuner;
 
 pub use crate::settings::{HardwareDecoding, PlayerSettings};
 
@@ -131,7 +132,7 @@ impl PlayerHandle {
     /// What the menu bar shows of the player now.
     #[must_use]
     pub fn menu_view(&self, cx: &App) -> menus::MenuView {
-        self.core.read(cx).menu_view()
+        self.core.read(cx).menu_view(cx)
     }
 
     /// File ▸ Open Folder….
@@ -494,6 +495,16 @@ impl Feature for PlayerFeature {
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
         state["audio_delay_ms"] = core.audio_delay().into();
         state["equalizer"] = core.settings().equalizer.clone().into();
+        let (tuner, values) = core.tuner_state();
+        state["tuner"] = tuner.map(|k| format!("{k:?}").to_lowercase()).into();
+        state["tuner_values"] = values.into();
+        let a = core.adjust();
+        state["adjust"] = vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma].into();
+        state["deinterlace"] = format!("{:?}", core.settings().deinterlace).to_lowercase().into();
+        let player = core.video_player_info(cx);
+        state["video_tracks"] = player.0.into();
+        state["video_track"] = player.1.into();
+        state["decode_software"] = player.2.into();
         state["pause_screen"] = core.pause_showing().into();
         state["subtitle_size"] = core.settings().subtitle_size.into();
         Some(state)

@@ -34,6 +34,23 @@ Made here, for the end-to-end tests; no third-party material (CC0, like the test
   printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=First\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Second\n' > chapters.txt
   ffmpeg -i testsrc-4s.mp4 -i chapters.txt -map 0 -map_metadata 1 -map_chapters 1 -c copy chapters-4s.mkv
   ```
+- `two-video-4s.mkv`: two video streams (the pattern at 320×180, SMPTE bars at 160×90) and the tone, for Video ▸ Video
+  Track:
+
+  ```sh
+  ffmpeg -f lavfi -i "testsrc2=size=320x180:rate=25:duration=4" -f lavfi -i "smptebars=size=160x90:rate=25:duration=4" \
+    -f lavfi -i "sine=frequency=440:duration=4:sample_rate=48000" -map 0 -map 1 -map 2 \
+    -c:v libx264 -preset veryslow -crf 30 -pix_fmt yuv420p -g 25 -c:a aac -b:a 32k -ac 1 -shortest -map_metadata -1 \
+    two-video-4s.mkv
+  ```
+- `interlaced-4s.mkv`: the pattern at 50 fps woven into 25 interlaced frames (top field first), with the tone, for
+  Video ▸ Deinterlace:
+
+  ```sh
+  ffmpeg -f lavfi -i "testsrc2=size=320x240:rate=50:duration=4" -f lavfi -i "sine=frequency=440:duration=4:sample_rate=48000" \
+    -vf "tinterlace=mode=interleave_top,setfield=tff" -c:v libx264 -preset veryslow -crf 30 -flags +ildct+ilme \
+    -x264-params tff=1 -pix_fmt yuv420p -c:a aac -b:a 32k -ac 1 -shortest -map_metadata -1 interlaced-4s.mkv
+  ```
 - `a-line.srt`: one line, "A line from a file", for loading subtitles from a file.
 - `not-subtitles.srt`: text and a few binary bytes with a subtitle file's name, for the "couldn't read" path.
 

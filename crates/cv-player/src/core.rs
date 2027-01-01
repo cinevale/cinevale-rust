@@ -293,6 +293,16 @@ pub struct PlayerCore {
     ab: AbLoop,
     /// Playback ▸ Bookmarks, for this open.
     bookmarks: crate::extras::Bookmarks,
+    /// Video ▸ Video Track: the video stream this open plays (`None`: the best), kept when it opens again.
+    video_stream: Option<usize>,
+    /// The stream an open that's the same video opening again keeps, through its close (taken there).
+    next_stream: Option<usize>,
+    /// Video ▸ Adjust Image: for every open this session, as VLC's adjustments.
+    adjust: gpui_video::PictureAdjust,
+    /// The Equalizer or Adjust Image panel showing, its sliders' bounds, and the one being dragged.
+    tuner: Option<crate::tuner::TunerKind>,
+    tuner_areas: [bar::Area; 11],
+    tuner_drag: Option<usize>,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
     /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
@@ -350,6 +360,11 @@ pub fn subtitle_delay_text(delay_ms: i64) -> String {
         d if d > 0 => format!("Subtitles {d} ms later"),
         d => format!("Subtitles {} ms earlier", d.unsigned_abs()),
     }
+}
+
+/// An equalizer as the panel's rows: the preamp, then the bands.
+fn equalizer_row_values(eq: &gpui_video::Equalizer) -> Vec<f32> {
+    std::iter::once(eq.preamp_db).chain(eq.bands_db).collect()
 }
 
 /// One step of Audio ▸ Audio Delay: 50 ms, as VLC's.
@@ -463,6 +478,12 @@ impl PlayerCore {
             chapters: Vec::new(),
             ab: AbLoop::default(),
             bookmarks: crate::extras::Bookmarks::default(),
+            video_stream: None,
+            next_stream: None,
+            adjust: gpui_video::PictureAdjust::NONE,
+            tuner: None,
+            tuner_areas: Default::default(),
+            tuner_drag: None,
             snapshot_task: None,
             subtitle_delay: 0,
             audio_delay: 0,
@@ -706,19 +727,26 @@ impl PlayerCore {
     }
 
     /// What the menu bar shows of the player now: the one place it's built, for the check below and the menus.
-    pub(crate) fn menu_view(&self) -> MenuView {
+    pub(crate) fn menu_view(&self, cx: &App) -> MenuView {
         MenuView::of(&self.state, &self.playlist, self.view)
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
             .with_equalizer(self.settings.equalizer.as_deref())
             .with_float_on_top(self.settings.float_on_top)
+            .with_video(
+                self.video
+                    .as_ref()
+                    .map_or_else(Vec::new, |v| v.read(cx).player().video_tracks().to_vec()),
+                self.video.as_ref().and_then(|v| v.read(cx).player().video_track()),
+                self.settings.deinterlace,
+            )
             .with_extras(&self.chapters, self.state.position, self.ab)
             .with_bookmarks(self.bookmarks.list())
     }
 
     /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
     fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
-        let menus = self.menu_view();
+        let menus = self.menu_view(cx);
         if self.menu_view.as_ref() != Some(&menus) {
             self.menu_view = Some(menus);
             cv_app_api::refresh_menus(cx);
@@ -776,6 +804,22 @@ impl PlayerCore {
         self.refresh_menus_if_changed(cx);
     }
 
+    /// The Equalizer or Adjust Image panel and the playlist, down the picture's right edge: between the shell's header
+    /// and the bar while they show (their heights with padding).
+    fn side_panels(&self, shown: bool, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+        let top = if shown && !self.fullscreen { 72. } else { 0. };
+        let bottom = if shown { 72. } else { 0. };
+        let tuner = self.tuner.map(|kind| {
+            let values = self.tuner_values(kind);
+            crate::tuner::render(kind, &values, &self.tuner_areas, (top, bottom), cx)
+        });
+        let playlist = self
+            .view
+            .playlist
+            .then(|| crate::panel::render(&self.playlist, top, bottom, cx));
+        (tuner, playlist)
+    }
+
     /// Notes the window the player draws in, and gives it Float on Top when that changed.
     fn track_window(&mut self, window: &mut Window) {
         self.window = Some(window.window_handle());
@@ -794,17 +838,181 @@ impl PlayerCore {
         cx.notify();
     }
 
-    /// Audio ▸ Equalizer ▸ a preset (`None`: off): at once, and kept in the settings.
+    /// Audio ▸ Equalizer ▸ a preset, Custom (the panel's values; Flat's the first time) or Off (`None`): at once,
+    /// and kept in the settings.
     pub(crate) fn set_equalizer(&mut self, preset: Option<String>, cx: &mut Context<Self>) {
-        let eq = preset.as_deref().and_then(crate::settings::equalizer_preset);
-        if self.settings.equalizer == preset || (preset.is_some() && eq.is_none()) {
+        if preset.as_deref() == Some(crate::settings::CUSTOM_EQUALIZER) && self.settings.equalizer_custom.is_none() {
+            self.settings.equalizer_custom = Some(equalizer_row_values(&gpui_video::Equalizer::FLAT));
+        }
+        let mut next = self.settings.clone();
+        next.equalizer.clone_from(&preset);
+        if self.settings.equalizer == preset || (preset.is_some() && next.equalizer_values().is_none()) {
             return;
         }
         self.settings.equalizer = preset;
+        self.apply_equalizer(true, cx);
+    }
+
+    /// Gives the player the equalizer's values now and updates the menus; `save` keeps them in the settings.
+    fn apply_equalizer(&mut self, save: bool, cx: &mut Context<Self>) {
+        let eq = self.settings.equalizer_values();
         self.with_player(cx, |p| p.set_equalizer(eq));
-        self.save_player_settings("the equalizer", cx);
+        if save {
+            self.save_player_settings("the equalizer", cx);
+        }
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
+        cx.notify();
+    }
+
+    /// Video ▸ Video Track ▸ one (its stream index): what's playing opens again on it, where it was.
+    pub(crate) fn set_video_track(&mut self, index: usize, cx: &mut Context<Self>) {
+        let playing = self.with_player(cx, |p| p.video_track()).flatten();
+        if playing == Some(index) {
+            return;
+        }
+        self.video_stream = Some(index);
+        self.reopen_here(cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Video ▸ Deinterlace ▸ one: kept in the settings; what's playing opens again with it, where it was.
+    pub(crate) fn set_deinterlace(&mut self, mode: crate::settings::DeinterlaceMode, cx: &mut Context<Self>) {
+        if self.settings.deinterlace == mode {
+            return;
+        }
+        self.settings.deinterlace = mode;
+        self.save_player_settings("the deinterlacing", cx);
+        self.reopen_here(cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Audio ▸ Equalizer… or Video ▸ Adjust Image…: its panel, or closed when it's the one showing.
+    pub(crate) fn toggle_tuner(&mut self, kind: crate::tuner::TunerKind, cx: &mut Context<Self>) {
+        self.tuner = if self.tuner == Some(kind) { None } else { Some(kind) };
+        self.tuner_drag = None;
+        cx.notify();
+    }
+
+    /// The panel's ×, or Esc.
+    pub(crate) fn close_tuner(&mut self, cx: &mut Context<Self>) {
+        self.tuner = None;
+        self.tuner_drag = None;
+        cx.notify();
+    }
+
+    /// The panel's values now: the equalizer's (Flat when off) or the picture's.
+    fn tuner_values(&self, kind: crate::tuner::TunerKind) -> Vec<f32> {
+        match kind {
+            crate::tuner::TunerKind::Equalizer => {
+                equalizer_row_values(&self.settings.equalizer_values().unwrap_or(gpui_video::Equalizer::FLAT))
+            }
+            crate::tuner::TunerKind::Picture => {
+                let a = self.adjust;
+                vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma]
+            }
+        }
+    }
+
+    /// Sets row `n` of the panel showing to `value`: the equalizer becomes Custom (saved when the drag ends); the
+    /// picture changes for this session.
+    fn set_tuner_value(&mut self, n: usize, value: f32, save: bool, cx: &mut Context<Self>) {
+        let Some(kind) = self.tuner else { return };
+        let mut values = self.tuner_values(kind);
+        let Some(slot) = values.get_mut(n) else { return };
+        *slot = value;
+        match kind {
+            crate::tuner::TunerKind::Equalizer => {
+                self.settings.equalizer = Some(crate::settings::CUSTOM_EQUALIZER.to_owned());
+                self.settings.equalizer_custom = Some(values);
+                self.apply_equalizer(save, cx);
+            }
+            crate::tuner::TunerKind::Picture => {
+                if let [brightness, contrast, saturation, hue, gamma] = values[..] {
+                    self.set_adjust(
+                        gpui_video::PictureAdjust {
+                            brightness,
+                            contrast,
+                            saturation,
+                            hue,
+                            gamma,
+                        },
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The picture's adjustment, for this open and every one after this session.
+    fn set_adjust(&mut self, adjust: gpui_video::PictureAdjust, cx: &mut Context<Self>) {
+        self.adjust = adjust.clamped();
+        let adjust = self.adjust;
+        if let Some(video) = &self.video {
+            video.update(cx, |view, cx| {
+                view.set_picture_adjust(adjust);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// The panel's − or +.
+    pub(crate) fn step_tuner(&mut self, n: usize, up: bool, cx: &mut Context<Self>) {
+        let Some(kind) = self.tuner else { return };
+        let (Some(row), Some(&value)) = (crate::tuner::rows(kind).get(n), self.tuner_values(kind).get(n)) else {
+            return;
+        };
+        self.set_tuner_value(n, crate::tuner::stepped(row, value, up), true, cx);
+    }
+
+    /// A press on the panel's slider `n`, at `at` along it: the value goes there, and follows the pointer.
+    pub(crate) fn drag_tuner(&mut self, n: usize, at: f32, cx: &mut Context<Self>) {
+        let Some(row) = self.tuner.and_then(|kind| crate::tuner::rows(kind).get(n)) else {
+            return;
+        };
+        self.tuner_drag = Some(n);
+        self.set_tuner_value(n, crate::tuner::value_at(row, at), false, cx);
+    }
+
+    /// The panel's Reset: Flat for the equalizer (kept as Custom), nothing changed for the picture.
+    pub(crate) fn reset_tuner(&mut self, cx: &mut Context<Self>) {
+        match self.tuner {
+            Some(crate::tuner::TunerKind::Equalizer) => {
+                self.settings.equalizer = Some(crate::settings::CUSTOM_EQUALIZER.to_owned());
+                self.settings.equalizer_custom = Some(equalizer_row_values(&gpui_video::Equalizer::FLAT));
+                self.apply_equalizer(true, cx);
+            }
+            Some(crate::tuner::TunerKind::Picture) => self.set_adjust(gpui_video::PictureAdjust::NONE, cx),
+            None => {}
+        }
+    }
+
+    /// The panel showing and its values, for the test hooks.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn tuner_state(&self) -> (Option<crate::tuner::TunerKind>, Vec<f32>) {
+        (self.tuner, self.tuner.map_or_else(Vec::new, |k| self.tuner_values(k)))
+    }
+
+    /// The video streams (indexes), the one playing and whether it decodes in software, for the test hooks.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn video_player_info(&self, cx: &App) -> (Vec<usize>, Option<usize>, bool) {
+        self.video.as_ref().map_or((Vec::new(), None, false), |v| {
+            let player = v.read(cx).player();
+            (
+                player.video_tracks().iter().map(|t| t.index).collect(),
+                player.video_track(),
+                player.decode_path().is_some_and(|d| d.path == DecodePath::Software),
+            )
+        })
+    }
+
+    /// The picture's adjustment, for the test hooks.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn adjust(&self) -> gpui_video::PictureAdjust {
+        self.adjust
     }
 
     /// Saves `[player]` in the background; a failure says `what` wasn't saved.
@@ -856,6 +1064,8 @@ impl PlayerCore {
         // opening again keeps them.
         let delays = (self.subtitle_delay, self.audio_delay);
         let (ab, bookmarks) = (self.ab, self.bookmarks.clone());
+        // Through the close inside the open, to the start that reads it.
+        self.next_stream = self.video_stream;
         match self.open(&source, options, cx) {
             Ok(new) => {
                 if queued {
@@ -868,7 +1078,11 @@ impl PlayerCore {
                     p.set_audio_delay(delays.1);
                 });
             }
-            Err(e) => cv_app_api::notify_user(e.to_string(), cx),
+            Err(e) => {
+                // Not carried to some later, different open.
+                self.next_stream = None;
+                cv_app_api::notify_user(e.to_string(), cx);
+            }
         }
     }
 
@@ -1124,6 +1338,7 @@ impl PlayerCore {
         self.chapters.clear();
         self.ab = AbLoop::default();
         self.bookmarks.clear();
+        self.video_stream = self.next_stream.take();
         self.subtitle_delay = 0;
         self.audio_delay = 0;
         self.pause_card = None;
@@ -1318,17 +1533,16 @@ impl PlayerCore {
             CachePolicy::Torrent => TORRENT_READY,
             CachePolicy::Live | CachePolicy::Default | CachePolicy::Backdrop => Duration::ZERO,
         };
-        match gpui_video::Player::open_with_network(source, options.start, None, decoding, network, cushion) {
+        let video = gpui_video::VideoOptions {
+            stream: self.video_stream,
+            deinterlace: self.settings.deinterlace.for_player(),
+        };
+        match gpui_video::Player::open_with_video(source, options.start, None, decoding, network, cushion, video) {
             Ok(mut player) => {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
                 player.set_subtitle_scale(f64::from(self.settings.subtitle_size) / 100.0);
-                player.set_equalizer(
-                    self.settings
-                        .equalizer
-                        .as_deref()
-                        .and_then(crate::settings::equalizer_preset),
-                );
+                player.set_equalizer(self.settings.equalizer_values());
                 // Zero for a new open; what the last one had when it opens again (another audio device).
                 player.set_subtitle_delay(self.subtitle_delay);
                 player.set_audio_delay(self.audio_delay);
@@ -1341,7 +1555,12 @@ impl PlayerCore {
                 }
                 self.options = Some(options);
                 self.tracks_read = None;
-                self.video = Some(cx.new(|_| VideoView::new(player)));
+                let adjust = self.adjust;
+                self.video = Some(cx.new(|_| {
+                    let mut view = VideoView::new(player);
+                    view.set_picture_adjust(adjust);
+                    view
+                }));
             }
             Err(e) => {
                 self.options = Some(options);
@@ -2584,6 +2803,12 @@ impl PlayerCore {
     }
 
     fn pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let (Some(n), Some(kind)) = (self.tuner_drag, self.tuner)
+            && let (Some(row), Some(area)) = (crate::tuner::rows(kind).get(n), self.tuner_areas.get(n))
+        {
+            let value = crate::tuner::value_at(row, bar::fraction(area, e.position.x));
+            self.set_tuner_value(n, value, false, cx);
+        }
         if self.seek_drag.is_some() {
             self.seek_drag = Some(bar::fraction(&self.seek_area, e.position.x));
             cx.notify();
@@ -2596,6 +2821,10 @@ impl PlayerCore {
 
     fn released(&mut self, cx: &mut Context<Self>) {
         self.volume_drag = false;
+        // The equalizer's values are saved once, when its drag ends.
+        if self.tuner_drag.take().is_some() && self.tuner == Some(crate::tuner::TunerKind::Equalizer) {
+            self.save_player_settings("the equalizer", cx);
+        }
         if let Some(at) = self.seek_drag.take()
             && let Some(length) = self.state.duration
         {
@@ -2904,6 +3133,8 @@ impl PlayerCore {
             self.dismiss_open_dialog(cx);
         } else if self.list.is_some() {
             self.close_list(cx);
+        } else if self.tuner.is_some() {
+            self.close_tuner(cx);
         } else if window.is_fullscreen() {
             // Esc leaves full screen first (`Main.qml:103-113`).
             window.toggle_fullscreen();
@@ -2965,12 +3196,7 @@ impl Render for PlayerCore {
                 cx,
             )
         });
-        // Between the shell's header and the bar while they show (their heights with padding).
-        let playlist = self.view.playlist.then(|| {
-            let shown = controls.is_some();
-            let top = if shown && !self.fullscreen { 72. } else { 0. };
-            crate::panel::render(&self.playlist, top, if shown { 72. } else { 0. }, cx)
-        });
+        let (tuner, playlist) = self.side_panels(controls.is_some(), cx);
         self.send_later(cx);
         cv_ui::tracked_div("player")
             .key_context("Player")
@@ -3008,6 +3234,7 @@ impl Render for PlayerCore {
                     .map(|(_, card)| crate::pause::render(card, cx)),
             )
             .children(playlist)
+            .children(tuner)
             .children(controls)
             .children(
                 self.recording_for()

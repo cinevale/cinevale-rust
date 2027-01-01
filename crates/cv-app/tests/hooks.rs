@@ -2206,6 +2206,181 @@ fn an_equalizer_preset_applies_is_kept_and_off_removes_it() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+#[test]
+fn the_equalizer_panel_steps_drags_is_kept_and_esc_closes_it() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("settings.toml");
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"] == "equalizer");
+    // Drawn at the next frame.
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"].as_array().unwrap().iter().any(|e| e == "player-tuner")
+    });
+    // Off shows Flat: preamp 12 dB, bands 0. Two steps up on 60 Hz make it Custom.
+    assert_eq!(player(&mut client)["tuner_values"][0], 12.0);
+    client.ok("click", &["player-tuner-60-up"]).unwrap();
+    client.ok("click", &["player-tuner-60-up"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["equalizer"] == "Custom" && p["tuner_values"][1] == 1.0
+    });
+    // Dragged far right, 16 kHz goes to the top; the drag's end saves.
+    client.ok("drag", &["player-tuner-16k", "600", "0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner_values"][10] == 20.0);
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(&settings).is_ok_and(|s| {
+            s.contains("equalizer = \"Custom\"")
+                && s.contains("equalizer_custom = [12.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0]")
+        })
+    });
+    client.ok("key", &["escape"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    // The next start has the same values.
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["equalizer"] == "Custom" && p["tuner_values"][10] == 20.0 && p["tuner_values"][1] == 1.0
+    });
+    // Reset (with a video open: the empty player's Open dialog is over the panel): Flat, still Custom.
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("click", &["player-tuner-reset"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner_values"][10] == 0.0);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// Whether the player's picture adjustment is `want` (its values are `f32`s: to a thousandth).
+fn adjust_is(p: &Value, want: [f64; 5]) -> bool {
+    p["adjust"].as_array().is_some_and(|got| {
+        got.len() == 5
+            && got
+                .iter()
+                .zip(want)
+                .all(|(g, w)| g.as_f64().is_some_and(|g| (g - w).abs() < 1e-3))
+    })
+}
+
+#[test]
+fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    menu_when_ready(&mut client, "Video/Adjust Image…", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"] == "picture");
+    client.ok("drag", &["player-tuner-saturation", "-600", "0"]).unwrap();
+    client.ok("click", &["player-tuner-brightness-up"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        adjust_is(p, [1.05, 1.0, 0.0, 0.0, 1.0])
+    });
+    // A new open keeps it (VLC's adjustments last the session).
+    client.ok("player.file", &[&media("chapters-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["title"] == "chapters-4s.mkv" && p["adjust"][2] == 0.0
+    });
+    client.ok("click", &["player-tuner-reset"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        adjust_is(p, [1.0, 1.0, 1.0, 0.0, 1.0])
+    });
+    client.ok("click", &["player-tuner-close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn a_video_track_is_chosen_where_playback_was_and_a_new_open_plays_the_best() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("two-video-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["video_tracks"] == serde_json::json!([0, 1]) && p["video_size"] == "320x180"
+    });
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["2"]).unwrap();
+    let before = player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
+    menu_when_ready(
+        &mut client,
+        "Video/Video Track/Track 2 · 160 × 90 · h264",
+        Duration::from_secs(5),
+    );
+    let after = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["open"] != before["open"] && p["opening"] == false && p["video_size"] == "160x90" && p["video_track"] == 1
+    });
+    assert!(ms(&after, "position_ms").abs_diff(2000) <= 100, "{after}");
+    assert_eq!(after["paused"], true);
+    // Another video opens on its best stream.
+    client.ok("player.file", &[&media("two-video-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["video_track"] == 0 && p["video_size"] == "320x180"
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
+fn deinterlace_is_kept_and_reaches_the_decoder() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    // Automatic by default: a progressive video keeps hardware decoding; an interlaced one is deinterlaced in
+    // software.
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["deinterlace"] == "auto" && p["decode_path"].is_string()
+    });
+    assert_eq!(player(&mut client)["decode_software"], false);
+    client.ok("player.file", &[&media("interlaced-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["title"] == "interlaced-4s.mkv" && p["decode_software"] == true
+    });
+    // On: every frame, so the progressive video decodes in software too; reopened where it was, and kept.
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    let before = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["title"] == "testsrc-4s.mp4" && p["decode_software"] == false
+    });
+    menu_when_ready(&mut client, "Video/Deinterlace/On", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["open"] != before["open"] && p["opening"] == false && p["decode_software"] == true
+    });
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("deinterlace = \"on\""))
+    });
+    menu_when_ready(&mut client, "Video/Deinterlace/Off", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["deinterlace"] == "off" && p["opening"] == false && p["decode_software"] == false
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 /// macOS only for now: the platform that can keep a window on top.
 #[cfg(target_os = "macos")]
 #[test]

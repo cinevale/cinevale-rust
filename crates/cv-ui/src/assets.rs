@@ -75,6 +75,7 @@ icons! {
     ListBullets => "list-bullets",
     ListPlus => "list-plus",
     MagnifyingGlass => "magnifying-glass",
+    Minus => "minus",
     MonitorPlay => "monitor-play",
     Pause => "pause",
     Play => "play",

@@ -24,8 +24,33 @@ pub enum HardwareDecoding {
     Software,
 }
 
+/// Video ▸ Deinterlace: VLC's Off, Automatic (frames flagged interlaced) or On.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeinterlaceMode {
+    Off,
+    #[default]
+    Auto,
+    On,
+}
+
+impl DeinterlaceMode {
+    /// As gpui-video takes it.
+    #[must_use]
+    pub fn for_player(self) -> gpui_video::Deinterlace {
+        match self {
+            Self::Off => gpui_video::Deinterlace::Off,
+            Self::Auto => gpui_video::Deinterlace::Auto,
+            Self::On => gpui_video::Deinterlace::On,
+        }
+    }
+}
+
+/// The name Audio ▸ Equalizer gives the user's own values (the preamp and bands of the Equalizer panel).
+pub const CUSTOM_EQUALIZER: &str = "Custom";
+
 /// `[player]` in `settings.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerSettings {
     /// Play live TV about 10 s behind its edge, with those seconds read ahead (`Main.qml:279`).
@@ -43,9 +68,36 @@ pub struct PlayerSettings {
     pub subtitle_size: u16,
     /// Video ▸ Float on Top: the window stays above other apps' windows (where the platform can).
     pub float_on_top: bool,
-    /// Audio ▸ Equalizer: one of VLC's presets, by name; not written: off.
+    /// Audio ▸ Equalizer: one of VLC's presets by name, or [`CUSTOM_EQUALIZER`]; not written: off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub equalizer: Option<String>,
+    /// The Equalizer panel's own values: the preamp, then the ten bands, in dB; not written: none yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equalizer_custom: Option<Vec<f32>>,
+    /// Video ▸ Deinterlace.
+    pub deinterlace: DeinterlaceMode,
+}
+
+impl PlayerSettings {
+    /// The equalizer's values now: the preset chosen, the custom values, or `None` when it's off.
+    #[must_use]
+    pub fn equalizer_values(&self) -> Option<gpui_video::Equalizer> {
+        match self.equalizer.as_deref()? {
+            CUSTOM_EQUALIZER => self.equalizer_custom.as_deref().and_then(custom_equalizer),
+            name => equalizer_preset(name),
+        }
+    }
+}
+
+/// Eleven values (the preamp, then the bands) as an equalizer; `None` for another count or a value out of range.
+#[must_use]
+pub fn custom_equalizer(values: &[f32]) -> Option<gpui_video::Equalizer> {
+    let (&preamp_db, bands) = values.split_first()?;
+    let bands_db: [f32; gpui_video::EQ_BANDS] = bands.try_into().ok()?;
+    values
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= gpui_video::EQ_MAX_DB)
+        .then_some(gpui_video::Equalizer { preamp_db, bands_db })
 }
 
 /// The equalizer preset named `name`, if VLC has one by that name.
@@ -76,6 +128,8 @@ impl Default for PlayerSettings {
             audio_device: None,
             subtitle_size: 100,
             equalizer: None,
+            equalizer_custom: None,
+            deinterlace: DeinterlaceMode::Auto,
             float_on_top: false,
         }
     }
@@ -86,7 +140,7 @@ pub const PAUSE_SCREEN_DELAYS: [u8; 4] = [5, 7, 10, 20];
 
 impl SettingsSection for PlayerSettings {
     const NAME: &'static str = "player";
-    const OPTIONAL_KEYS: &'static [&'static str] = &["audio_device", "equalizer"];
+    const OPTIONAL_KEYS: &'static [&'static str] = &["audio_device", "equalizer", "equalizer_custom"];
 
     fn validate(&mut self) -> Vec<Fix> {
         let mut fixes = Vec::new();
@@ -108,10 +162,14 @@ impl SettingsSection for PlayerSettings {
             fixes.push(Fix::default_used(Self::NAME, "audio_device"));
         }
         if self
-            .equalizer
+            .equalizer_custom
             .as_deref()
-            .is_some_and(|name| equalizer_preset(name).is_none())
+            .is_some_and(|v| custom_equalizer(v).is_none())
         {
+            self.equalizer_custom = None;
+            fixes.push(Fix::default_used(Self::NAME, "equalizer_custom"));
+        }
+        if self.equalizer.is_some() && self.equalizer_values().is_none() {
             self.equalizer = None;
             fixes.push(Fix::default_used(Self::NAME, "equalizer"));
         }
@@ -277,6 +335,15 @@ mod tests {
         let mut s: PlayerSettings = toml::from_str("equalizer = \"Loud\"\n").expect("parses");
         assert_eq!(s.validate().len(), 1);
         assert_eq!(s.equalizer, None);
+        // Custom needs eleven values in range; without them it's off.
+        let good = "equalizer = \"Custom\"\nequalizer_custom = [12.0, 6.0, 0, 0, 0, 0, 0, 0, 0, 0, -6.5]\n";
+        let mut s: PlayerSettings = toml::from_str(good).expect("parses");
+        assert_eq!(s.validate().len(), 0);
+        assert_eq!(s.equalizer_values().map(|e| e.bands_db[9]), Some(-6.5));
+        let short = "equalizer = \"Custom\"\nequalizer_custom = [12.0, 99.0]\n";
+        let mut s: PlayerSettings = toml::from_str(short).expect("parses");
+        assert_eq!(s.validate().len(), 2);
+        assert_eq!((s.equalizer, s.equalizer_custom), (None, None));
     }
 
     #[test]
