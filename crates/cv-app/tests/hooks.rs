@@ -2426,9 +2426,11 @@ fn deinterlace_is_kept_and_reaches_the_decoder() {
         p["opening"] == false && p["title"] == "testsrc-4s.mp4" && p["decode_software"] == false
     });
     menu_when_ready(&mut client, "Video/Deinterlace/On", Duration::from_secs(5));
-    player_until(&mut client, Duration::from_secs(20), |p| {
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
         p["open"] != before["open"] && p["opening"] == false && p["decode_software"] == true
     });
+    // Media Information says why (lumina's reason, `media_decoder.rs` "deinterlacing decodes in software").
+    assert_eq!(p["decode_path"], "software: deinterlacing", "{p}");
     state_until(&mut client, Duration::from_secs(5), |_| {
         std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("deinterlace = \"on\""))
     });

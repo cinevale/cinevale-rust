@@ -2958,7 +2958,7 @@ impl PlayerCore {
         self.state.video_size = size;
         self.state.decode_path = path.map(|p| match p.path {
             DecodePath::Hardware { backend } => format!("hardware: {backend}"),
-            DecodePath::Software => "software".to_owned(),
+            DecodePath::Software => format!("software: {}", software_reason(&p.reason)),
         });
         self.take_tracks(tracks, position, cx);
         if state == State::Ended && !self.ended {
@@ -3256,6 +3256,20 @@ impl Render for PlayerCore {
             .children(list)
             .children(dialog)
             .into_any_element()
+    }
+}
+
+/// Why lumina decodes in software, as a key Media Information words for the user (`info::decoding`).
+fn software_reason(reason: &gpui_video::player::DecodePathReason) -> &'static str {
+    use gpui_video::player::DecodePathReason as Why;
+    match reason {
+        // Only Settings ▸ Playback asks for software: the window always picks a hardware decoding.
+        Why::HardwareDisabledByHost | Why::Requested => "off",
+        // lumina's words for it (`media_decoder.rs`, where deinterlacing skips hardware decoding).
+        Why::CapabilityQuery(why) if why.starts_with("deinterlacing") => "deinterlacing",
+        Why::CapabilityQuery(_) => "unsupported",
+        Why::HardwareOpenFailed(_) => "open-failed",
+        Why::HardwareFailedDuringPlayback(_) => "failed",
     }
 }
 

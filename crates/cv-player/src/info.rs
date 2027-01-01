@@ -46,10 +46,18 @@ pub fn media_rows(state: &PlayerState, source: Option<&Source>, chapters: usize)
 
 /// "Hardware (hwmedia:apple)" or "Software".
 fn decoding(path: &str) -> String {
-    match path.strip_prefix("hardware: ") {
-        Some(backend) => format!("Hardware ({backend})"),
-        None => "Software".to_owned(),
+    if let Some(backend) = path.strip_prefix("hardware: ") {
+        return format!("Hardware ({backend})");
     }
+    let why = match path.strip_prefix("software: ") {
+        Some("deinterlacing") => "deinterlacing is on",
+        Some("off") => "hardware decoding is off in Settings",
+        Some("unsupported") => "no hardware decoder for this video",
+        Some("open-failed") => "the hardware decoder couldn't open it",
+        Some("failed") => "the hardware decoder failed while playing",
+        _ => return "Software".to_owned(),
+    };
+    format!("Software: {why}")
 }
 
 /// The tracks' names and codecs, the one playing marked; "None" for none.
@@ -166,6 +174,31 @@ mod tests {
         assert_eq!(get("Subtitles"), Some("None"));
         assert_eq!(get("Chapters"), Some("3"));
         assert_eq!(media_rows(&PlayerState::default(), None, 0).len(), 0);
+    }
+
+    /// Software decoding said only "Software", so a user with hardware decoding on couldn't tell why (it was
+    /// Deinterlace set to On). It now says why.
+    #[test]
+    fn software_decoding_says_why() {
+        assert_eq!(decoding("hardware: hwmedia:apple"), "Hardware (hwmedia:apple)");
+        assert_eq!(decoding("software: deinterlacing"), "Software: deinterlacing is on");
+        assert_eq!(
+            decoding("software: off"),
+            "Software: hardware decoding is off in Settings"
+        );
+        assert_eq!(
+            decoding("software: unsupported"),
+            "Software: no hardware decoder for this video"
+        );
+        assert_eq!(
+            decoding("software: open-failed"),
+            "Software: the hardware decoder couldn't open it"
+        );
+        assert_eq!(
+            decoding("software: failed"),
+            "Software: the hardware decoder failed while playing"
+        );
+        assert_eq!(decoding("software"), "Software");
     }
 
     #[test]

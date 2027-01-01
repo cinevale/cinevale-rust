@@ -41,7 +41,7 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   brightness, contrast, saturation, hue and gamma in VLC's ranges, drawn on the GPU; for the session),
   aspect ratio and crop.
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
-- View: Previous/Next and Shuffle/Repeat on the bar, the playlist panel. Window: Media Information… (⌘I), Playlist….
+- View: Previous/Next and Shuffle/Repeat on the bar, the playlist panel. Window: Media Information… (⌘I: the file, size, length, picture, tracks, and how it's decoded: hardware and the backend, or software and why: deinterlacing on, hardware decoding off in Settings, no hardware decoder for the video, or the hardware decoder failing), Playlist….
 
 **In a room** (when a part gives one): play, pause, seek and speed go to the room; a viewer who may not control
 is told so. The bar shows the room's status line and, in free play, Sync to host.
