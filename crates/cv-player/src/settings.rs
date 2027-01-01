@@ -87,6 +87,26 @@ pub struct PlayerSettings {
     pub deinterlace: DeinterlaceMode,
     /// Audio ▸ Effects: the ones on, by name (of [`AUDIO_EFFECTS`]).
     pub audio_effects: Vec<String>,
+    /// Where the Equalizer window was last, `[x, y, width, height]` in screen points; not written: never moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub equalizer_window: Option<[f32; 4]>,
+    /// Where the Adjust Image window was last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adjust_image_window: Option<[f32; 4]>,
+    /// Where the Playlist window was last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_window: Option<[f32; 4]>,
+}
+
+/// Whether a kept window place could be one: finite, on a plausible desktop, a plausible size.
+#[must_use]
+pub fn place_is_sane(place: &[f32; 4]) -> bool {
+    let [x, y, width, height] = *place;
+    place.iter().all(|v| v.is_finite())
+        && x.abs() <= 100_000.0
+        && y.abs() <= 100_000.0
+        && (50.0..=20_000.0).contains(&width)
+        && (50.0..=20_000.0).contains(&height)
 }
 
 impl PlayerSettings {
@@ -147,6 +167,9 @@ impl Default for PlayerSettings {
             deinterlace: DeinterlaceMode::Auto,
             audio_effects: Vec::new(),
             float_on_top: false,
+            equalizer_window: None,
+            adjust_image_window: None,
+            playlist_window: None,
         }
     }
 }
@@ -222,7 +245,14 @@ pub const PAUSE_SCREEN_DELAYS: [u8; 4] = [5, 7, 10, 20];
 
 impl SettingsSection for PlayerSettings {
     const NAME: &'static str = "player";
-    const OPTIONAL_KEYS: &'static [&'static str] = &["audio_device", "equalizer", "equalizer_custom"];
+    const OPTIONAL_KEYS: &'static [&'static str] = &[
+        "audio_device",
+        "equalizer",
+        "equalizer_custom",
+        "equalizer_window",
+        "adjust_image_window",
+        "playlist_window",
+    ];
 
     fn validate(&mut self) -> Vec<Fix> {
         let mut fixes = Vec::new();
@@ -282,6 +312,16 @@ impl SettingsSection for PlayerSettings {
         if self.equalizer.is_some() && self.equalizer_values().is_none() {
             self.equalizer = None;
             fixes.push(Fix::default_used(Self::NAME, "equalizer"));
+        }
+        for (key, place) in [
+            ("equalizer_window", &mut self.equalizer_window),
+            ("adjust_image_window", &mut self.adjust_image_window),
+            ("playlist_window", &mut self.playlist_window),
+        ] {
+            if place.as_ref().is_some_and(|p| !place_is_sane(p)) {
+                *place = None;
+                fixes.push(Fix::default_used(Self::NAME, key));
+            }
         }
         fixes
     }

@@ -20,6 +20,7 @@ mod pause;
 pub mod playlist;
 mod record;
 mod settings;
+mod tools;
 mod tuner;
 
 pub use crate::settings::{HardwareDecoding, PlayerSettings};
@@ -496,9 +497,9 @@ impl Feature for PlayerFeature {
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
         state["audio_delay_ms"] = core.audio_delay().into();
         state["equalizer"] = core.settings().equalizer.clone().into();
-        let (tuner, values) = core.tuner_state();
-        state["tuner"] = tuner.map(|k| format!("{k:?}").to_lowercase()).into();
-        state["tuner_values"] = values.into();
+        let (tuners, values) = core.tuner_state();
+        state["tuners"] = tuners.iter().map(|k| k.key()).collect::<Vec<_>>().into();
+        state["equalizer_values"] = values.into();
         let a = core.adjust();
         state["adjust"] = vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma, a.sharpen].into();
         state["transform"] = format!("{:?}", a.transform).into();

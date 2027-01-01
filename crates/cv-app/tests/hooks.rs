@@ -1916,9 +1916,44 @@ fn a_folder_plays_as_a_playlist_and_moves_on_by_itself() {
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["playlist"]["current"] == 0 && p["playlist"]["repeat"] == "all"
     });
-    // The panel shows and hides from View.
+    // The playlist shows from View, in a window of its own (not over the picture), and hides from View again.
     menu_when_ready(&mut client, "View/Show Playlist", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["playlist"]["shown"] == true);
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-playlist-1")
+    });
+    let window = client.ok("bounds", &["player-playlist-window"]).unwrap();
+    assert_eq!(
+        window["main_window"], false,
+        "the playlist is over the picture: {window}"
+    );
+    // A click in it plays that item.
+    client.ok("click", &["player-playlist-1"]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| p["playlist"]["current"] == 1);
+    menu_when_ready(&mut client, "View/Show Playlist", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| p["playlist"]["shown"] == false);
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        !s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-playlist-window")
+    });
+    // Opened again, Esc in its window closes it.
+    menu_when_ready(&mut client, "View/Show Playlist", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-playlist-window")
+    });
+    client.ok("key", &["escape", "player-playlist-window"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["playlist"]["shown"] == false);
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
@@ -2410,29 +2445,39 @@ fn the_equalizer_panel_steps_drags_is_kept_and_esc_closes_it() {
         p["opening"] == false && p["open"].is_u64()
     });
     menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"] == "equalizer");
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!(["equalizer"])
+    });
     // Drawn at the next frame.
     state_until(&mut client, Duration::from_secs(5), |s| {
-        s["elements"].as_array().unwrap().iter().any(|e| e == "player-tuner")
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-equalizer")
     });
     // Off shows Flat: preamp 12 dB, bands 0. Two steps up on 60 Hz make it Custom.
-    assert_eq!(player(&mut client)["tuner_values"][0], 12.0);
+    assert_eq!(player(&mut client)["equalizer_values"][0], 12.0);
     client.ok("click", &["player-tuner-60-up"]).unwrap();
     client.ok("click", &["player-tuner-60-up"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| {
-        p["equalizer"] == "Custom" && p["tuner_values"][1] == 1.0
+        p["equalizer"] == "Custom" && p["equalizer_values"][1] == 1.0
     });
     // Dragged far right, 16 kHz goes to the top; the drag's end saves.
     client.ok("drag", &["player-tuner-16k", "600", "0"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner_values"][10] == 20.0);
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["equalizer_values"][10] == 20.0
+    });
     state_until(&mut client, Duration::from_secs(5), |_| {
         std::fs::read_to_string(&settings).is_ok_and(|s| {
             s.contains("equalizer = \"Custom\"")
                 && s.contains("equalizer_custom = [12.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 20.0]")
         })
     });
-    client.ok("key", &["escape"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
+    client.ok("key", &["escape", "player-equalizer"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!([])
+    });
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
     // The next start has the same values.
@@ -2440,15 +2485,17 @@ fn the_equalizer_panel_steps_drags_is_kept_and_esc_closes_it() {
     let mut client = Client::connect(home.path(), START).unwrap();
     menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| {
-        p["equalizer"] == "Custom" && p["tuner_values"][10] == 20.0 && p["tuner_values"][1] == 1.0
+        p["equalizer"] == "Custom" && p["equalizer_values"][10] == 20.0 && p["equalizer_values"][1] == 1.0
     });
     // Reset (with a video open: the empty player's Open dialog is over the panel): Flat, still Custom.
     client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["opening"] == false && p["open"].is_u64()
     });
-    client.ok("click", &["player-tuner-reset"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner_values"][10] == 0.0);
+    client.ok("click", &["player-equalizer-reset"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["equalizer_values"][10] == 0.0
+    });
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
@@ -2477,8 +2524,10 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
         p["opening"] == false && p["open"].is_u64()
     });
     menu_when_ready(&mut client, "Video/Adjust Image…", Duration::from_secs(5));
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"] == "picture");
-    // In a window of its own, as VLC's Adjustments and Effects, not over the picture.
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!(["picture"])
+    });
+    // In a window of its own, not over the picture.
     state_until(&mut client, Duration::from_secs(5), |s| {
         s["elements"]
             .as_array()
@@ -2486,8 +2535,26 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
             .iter()
             .any(|e| e == "player-tuner-saturation")
     });
-    let panel = client.ok("bounds", &["player-tuner"]).unwrap();
+    let panel = client.ok("bounds", &["player-picture"]).unwrap();
     assert_eq!(panel["main_window"], false, "the panel is over the picture: {panel}");
+    // The Equalizer opens beside it, in another window: both at once.
+    menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!(["equalizer", "picture"])
+    });
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-equalizer")
+    });
+    let equalizer = client.ok("bounds", &["player-equalizer"]).unwrap();
+    assert_eq!(equalizer["main_window"], false, "{equalizer}");
+    client.ok("click", &["player-equalizer-close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!(["picture"])
+    });
     client.ok("drag", &["player-tuner-saturation", "-600", "0"]).unwrap();
     client.ok("click", &["player-tuner-brightness-up"]).unwrap();
     client.ok("click", &["player-tuner-sharpen-up"]).unwrap();
@@ -2506,7 +2573,7 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["opening"] == false && p["title"] == "chapters-4s.mkv" && p["adjust"][2] == 0.0
     });
-    client.ok("click", &["player-tuner-reset"]).unwrap();
+    client.ok("click", &["player-picture-reset"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| {
         adjust_is(p, [1.0, 1.0, 1.0, 0.0, 1.0, 0.0])
     });
@@ -2514,18 +2581,22 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     assert_eq!(player(&mut client)["transform"], "Rotate90");
     menu_when_ready(&mut client, "Video/Transform/Off", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["transform"] == "None");
-    client.ok("click", &["player-tuner-close"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
+    client.ok("click", &["player-picture-close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!([])
+    });
     state_until(&mut client, Duration::from_secs(5), |s| {
-        !s["elements"].as_array().unwrap().iter().any(|e| e == "player-tuner")
+        !s["elements"].as_array().unwrap().iter().any(|e| e == "player-picture")
     });
     // Opened again, Esc in its own window closes it too.
     menu_when_ready(&mut client, "Video/Adjust Image…", Duration::from_secs(5));
     state_until(&mut client, Duration::from_secs(5), |s| {
-        s["elements"].as_array().unwrap().iter().any(|e| e == "player-tuner")
+        s["elements"].as_array().unwrap().iter().any(|e| e == "player-picture")
     });
-    client.ok("key", &["escape", "player-tuner"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
+    client.ok("key", &["escape", "player-picture"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["tuners"] == serde_json::json!([])
+    });
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
@@ -2882,6 +2953,54 @@ fn the_subtitle_text_size_applies_and_is_kept_for_the_next_start() {
     let mut app = App::start(home.path());
     let mut client = Client::connect(home.path(), START).unwrap();
     player_until(&mut client, Duration::from_secs(10), |p| p["subtitle_size"] == 125);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// A tool window opens where the settings keep it (its last place), and a place off every screen is ignored.
+#[test]
+fn a_tool_window_opens_where_it_was_left() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("settings.toml"),
+        "[player]\nplaylist_window = [180.0, 160.0, 420.0, 520.0]\nequalizer_window = [-90000.0, 0.0, 420.0, 840.0]\n",
+    )
+    .unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    menu_when_ready(&mut client, "View/Show Playlist", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-playlist-window")
+    });
+    let frame = client.ok("bounds", &["player-playlist-window"]).unwrap()["window"].clone();
+    let kept = [180.0, 160.0, 420.0, 520.0];
+    assert!(
+        frame
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(kept)
+            .all(|(got, want)| (got.as_f64().unwrap() - want).abs() <= 2.0),
+        "opened at {frame}, kept at {kept:?}"
+    );
+    // Kept off every screen (one unplugged since): it opens where it can be seen.
+    menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-equalizer")
+    });
+    let frame = client.ok("bounds", &["player-equalizer"]).unwrap()["window"].clone();
+    assert!(frame[0].as_f64().unwrap() > -1000.0, "opened off screen: {frame}");
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

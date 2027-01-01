@@ -124,7 +124,7 @@ pub enum Control {
     Random,
     /// Repeat off → All → One → off.
     Repeat,
-    /// The playlist panel shown or not.
+    /// The Playlist window shown or not.
     Playlist,
 }
 
@@ -307,15 +307,18 @@ pub struct PlayerCore {
     /// Video ▸ Adjust Image: for every open this session, as VLC's adjustments.
     adjust: gpui_video::PictureAdjust,
     /// The Equalizer or Adjust Image panel showing, its sliders' bounds, and the one being dragged.
-    tuner: Option<crate::tuner::TunerKind>,
-    tuner_areas: [bar::Area; 11],
-    tuner_drag: Option<usize>,
-    /// The Adjustments and Effects window while it's open (the core owns it: it closes with the panel), and whether
-    /// one is being opened (a second request then waits for it instead of opening another).
-    tuner_window: Option<gpui::WindowHandle<crate::tuner::TunerWindow>>,
-    tuner_opening: bool,
-    /// Waits for that window to open (cancelled with the core).
-    tuner_open: Option<Task<()>>,
+    /// Which tuner panels show (by `TunerKind::index`), each in its window.
+    tuners: [bool; 2],
+    tuner_areas: [[bar::Area; 11]; 2],
+    tuner_drag: Option<(crate::tuner::TunerKind, usize)>,
+    /// Each tool's window while it's open (by `Tool::index`; the core owns them: each closes with its tool), and
+    /// whether one is being opened (a second request then waits for it instead of opening another).
+    tool_windows: [Option<gpui::WindowHandle<crate::tools::ToolWindow>>; 3],
+    tool_opening: [bool; 3],
+    /// Waits for those windows to open (cancelled with the core).
+    tool_open: [Option<Task<()>>; 3],
+    /// Saves the tool windows' places a moment after the last move (a drag moves them many times).
+    place_save: Option<Task<()>>,
     /// Window ▸ Messages, while open; and the wait for it to open (cancelled with the core).
     messages_window: Option<gpui::WindowHandle<crate::messages::MessagesWindow>>,
     messages_open: Option<Task<()>>,
@@ -419,7 +422,7 @@ pub struct ViewFlags {
     pub previous_next: bool,
     /// Shuffle and Repeat on the bar.
     pub shuffle_repeat: bool,
-    /// The playlist panel.
+    /// The Playlist window.
     pub playlist: bool,
 }
 
@@ -502,12 +505,13 @@ impl PlayerCore {
             video_stream: None,
             next_stream: None,
             adjust: gpui_video::PictureAdjust::NONE,
-            tuner: None,
+            tuners: [false; 2],
             tuner_areas: Default::default(),
             tuner_drag: None,
-            tuner_window: None,
-            tuner_opening: false,
-            tuner_open: None,
+            tool_windows: Default::default(),
+            tool_opening: [false; 3],
+            tool_open: Default::default(),
+            place_save: None,
             messages_window: None,
             messages_open: None,
             snapshot_task: None,
@@ -890,17 +894,6 @@ impl PlayerCore {
         self.refresh_menus_if_changed(cx);
     }
 
-    /// The playlist, down the picture's right edge: between the shell's header and the bar while they show (their
-    /// heights with padding).
-    fn playlist_panel(&self, shown: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let top = if shown && !self.fullscreen { 72. } else { 0. };
-        let bottom = if shown { 72. } else { 0. };
-        self.view
-            .playlist
-            .then(|| crate::panel::render(&self.playlist, top, bottom, cx))
-    }
-
-    /// The Adjustments and Effects window's content, while a panel shows.
     /// Window ▸ Messages…: the Messages window, brought forward if it's open.
     pub(crate) fn show_messages(&mut self, cx: &mut Context<Self>) {
         // Closed by hand since: it's opened again.
@@ -950,10 +943,17 @@ impl PlayerCore {
         }));
     }
 
-    pub(crate) fn tuner_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.tuner.map(|kind| {
-            let values = self.tuner_values(kind);
-            crate::tuner::render(kind, &values, &self.tuner_areas, cx)
+    /// A tool window's content, while its tool shows.
+    pub(crate) fn tool_panel(&self, tool: crate::tools::Tool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.tool_wanted(tool) {
+            return None;
+        }
+        Some(match tool.tuner() {
+            Some(kind) => {
+                let values = self.tuner_values(kind);
+                crate::tuner::render(kind, &values, &self.tuner_areas[kind.index()], cx)
+            }
+            None => crate::panel::render(&self.playlist, cx),
         })
     }
 
@@ -1026,67 +1026,87 @@ impl PlayerCore {
         self.refresh_menus_if_changed(cx);
     }
 
-    /// Audio ▸ Equalizer… or Video ▸ Adjust Image…: its panel, or closed when it's the one showing.
+    /// Audio ▸ Equalizer… or Video ▸ Adjust Image…: its window, or closed when it's open.
     pub(crate) fn toggle_tuner(&mut self, kind: crate::tuner::TunerKind, cx: &mut Context<Self>) {
-        self.tuner = if self.tuner == Some(kind) { None } else { Some(kind) };
-        self.tuner_drag = None;
-        self.sync_tuner_window(cx);
-        cx.notify();
+        let tool = crate::tools::Tool::of_tuner(kind);
+        self.set_tool_wanted(tool, !self.tool_wanted(tool), cx);
     }
 
-    /// A tab of the window: its panel (the window stays).
-    pub(crate) fn show_tuner(&mut self, kind: crate::tuner::TunerKind, cx: &mut Context<Self>) {
-        if self.tuner != Some(kind) {
-            self.tuner = Some(kind);
-            self.tuner_drag = None;
-            cx.notify();
+    /// A tool window's Close, or Esc in it.
+    pub(crate) fn close_tool(&mut self, tool: crate::tools::Tool, cx: &mut Context<Self>) {
+        self.set_tool_wanted(tool, false, cx);
+    }
+
+    /// Whether `tool` shows: a tuner's panel, or the View menu's Show Playlist.
+    fn tool_wanted(&self, tool: crate::tools::Tool) -> bool {
+        match tool.tuner() {
+            Some(kind) => self.tuners[kind.index()],
+            None => self.view.playlist,
         }
     }
 
-    /// The window's Close, or Esc (in either window).
-    pub(crate) fn close_tuner(&mut self, cx: &mut Context<Self>) {
-        self.tuner = None;
-        self.tuner_drag = None;
-        self.sync_tuner_window(cx);
-        cx.notify();
+    /// Shows or hides `tool`, its window following.
+    fn set_tool_wanted(&mut self, tool: crate::tools::Tool, on: bool, cx: &mut Context<Self>) {
+        match tool.tuner() {
+            Some(kind) => {
+                self.tuners[kind.index()] = on;
+                if self.tuner_drag.is_some_and(|(k, _)| k == kind) {
+                    self.tuner_drag = None;
+                }
+                self.sync_tool_window(tool, cx);
+                cx.notify();
+            }
+            // Through the View switch, which the menus and the bar show.
+            None if self.view.playlist != on => self.edit_view(|v| v.playlist = on, cx),
+            None => {}
+        }
     }
 
-    /// Opens, brings forward or closes the Adjustments and Effects window to match the panel showing. Deferred: a
-    /// window can't open or close in the middle of another's update.
-    fn sync_tuner_window(&mut self, cx: &mut Context<Self>) {
-        match (self.tuner.is_some(), self.tuner_window) {
-            (true, None) if !self.tuner_opening => {
-                self.tuner_opening = true;
+    /// Opens, brings forward or closes `tool`'s window to match whether it shows. Deferred: a window can't open or
+    /// close in the middle of another's update.
+    fn sync_tool_window(&mut self, tool: crate::tools::Tool, cx: &mut Context<Self>) {
+        let i = tool.index();
+        match (self.tool_wanted(tool), self.tool_windows[i]) {
+            (true, None) if !self.tool_opening[i] => {
+                self.tool_opening[i] = true;
                 let core = cx.weak_entity();
-                cx.defer(move |cx| open_tuner_window(&core, cx));
+                let kept = *self.kept_place(tool);
+                cx.defer(move |cx| crate::tools::open(&core, tool, kept, cx));
             }
             (true, Some(handle)) => cx.defer(move |cx| {
                 // Gone already (closed by hand this moment): the close callback has cleared it.
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }),
             (false, Some(handle)) => {
-                self.tuner_window = None;
+                self.tool_windows[i] = None;
                 cx.defer(move |cx| close_window(handle.into(), cx));
             }
             _ => {}
         }
     }
 
-    /// The window opened (`Some`) or couldn't (`None`): kept, or the panel closes, said to the user.
-    fn tuner_window_opened(
+    /// Keeps the task waiting for `tool`'s window to open.
+    pub(crate) fn keep_tool_opening(&mut self, tool: crate::tools::Tool, task: Task<()>) {
+        self.tool_open[tool.index()] = Some(task);
+    }
+
+    /// `tool`'s window opened (`Some`) or couldn't (`None`): kept, or the tool hides, said to the user.
+    pub(crate) fn tool_window_opened(
         &mut self,
-        handle: Option<gpui::WindowHandle<crate::tuner::TunerWindow>>,
+        tool: crate::tools::Tool,
+        handle: Option<gpui::WindowHandle<crate::tools::ToolWindow>>,
         cx: &mut Context<Self>,
     ) {
-        self.tuner_opening = false;
+        let i = tool.index();
+        self.tool_opening[i] = false;
         match handle {
             // Closed again while it opened: it goes.
-            Some(handle) if self.tuner.is_none() => cx.defer(move |cx| close_window(handle.into(), cx)),
-            Some(handle) => self.tuner_window = Some(handle),
+            Some(handle) if !self.tool_wanted(tool) => cx.defer(move |cx| close_window(handle.into(), cx)),
+            Some(handle) => self.tool_windows[i] = Some(handle),
             None => {
-                self.tuner = None;
+                self.set_tool_wanted(tool, false, cx);
                 cv_app_api::notify_user(
-                    "Couldn't open the Adjustments and Effects window. Try again from the Audio or Video menu.",
+                    format!("Couldn't open the {} window. Try again from the menu.", tool.title()),
                     cx,
                 );
             }
@@ -1094,12 +1114,41 @@ impl PlayerCore {
         cx.notify();
     }
 
-    /// The user closed the window (its title bar's button).
-    fn tuner_window_closed(&mut self, cx: &mut Context<Self>) {
-        self.tuner = None;
-        self.tuner_drag = None;
-        self.tuner_window = None;
-        cx.notify();
+    /// The user closed `tool`'s window (its title bar's button).
+    pub(crate) fn tool_window_closed(&mut self, tool: crate::tools::Tool, cx: &mut Context<Self>) {
+        self.tool_windows[tool.index()] = None;
+        self.set_tool_wanted(tool, false, cx);
+    }
+
+    /// Where `tool`'s window was last, in the settings.
+    fn kept_place(&mut self, tool: crate::tools::Tool) -> &mut Option<[f32; 4]> {
+        match tool {
+            crate::tools::Tool::Equalizer => &mut self.settings.equalizer_window,
+            crate::tools::Tool::Picture => &mut self.settings.adjust_image_window,
+            crate::tools::Tool::Playlist => &mut self.settings.playlist_window,
+        }
+    }
+
+    /// `tool`'s window moved or changed size: its place is kept, and saved a moment after the last change.
+    pub(crate) fn tool_moved(
+        &mut self,
+        tool: crate::tools::Tool,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let place = crate::tools::place_of(bounds);
+        if !crate::settings::place_is_sane(&place) || *self.kept_place(tool) == Some(place) {
+            return;
+        }
+        *self.kept_place(tool) = Some(place);
+        // Replaces the one waiting: only the last place is written.
+        self.place_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            // The core is alive: this task is its own, dropped with it.
+            let _ = this.update(cx, |core, cx| core.save_player_settings("the window's place", cx));
+        }));
     }
 
     /// The panel's values now: the equalizer's (Flat when off) or the picture's.
@@ -1117,8 +1166,14 @@ impl PlayerCore {
 
     /// Sets row `n` of the panel showing to `value`: the equalizer becomes Custom (saved when the drag ends); the
     /// picture changes for this session.
-    fn set_tuner_value(&mut self, n: usize, value: f32, save: bool, cx: &mut Context<Self>) {
-        let Some(kind) = self.tuner else { return };
+    fn set_tuner_value(
+        &mut self,
+        kind: crate::tuner::TunerKind,
+        n: usize,
+        value: f32,
+        save: bool,
+        cx: &mut Context<Self>,
+    ) {
         let mut values = self.tuner_values(kind);
         let Some(slot) = values.get_mut(n) else { return };
         *slot = value;
@@ -1173,47 +1228,49 @@ impl PlayerCore {
     }
 
     /// The panel's − or +.
-    pub(crate) fn step_tuner(&mut self, n: usize, up: bool, cx: &mut Context<Self>) {
-        let Some(kind) = self.tuner else { return };
+    pub(crate) fn step_tuner(&mut self, kind: crate::tuner::TunerKind, n: usize, up: bool, cx: &mut Context<Self>) {
         let (Some(row), Some(&value)) = (crate::tuner::rows(kind).get(n), self.tuner_values(kind).get(n)) else {
             return;
         };
-        self.set_tuner_value(n, crate::tuner::stepped(row, value, up), true, cx);
+        self.set_tuner_value(kind, n, crate::tuner::stepped(row, value, up), true, cx);
     }
 
     /// A press on the panel's slider `n`, at `at` along it: the value goes there, and follows the pointer.
-    pub(crate) fn drag_tuner(&mut self, n: usize, at: f32, cx: &mut Context<Self>) {
-        let Some(row) = self.tuner.and_then(|kind| crate::tuner::rows(kind).get(n)) else {
+    pub(crate) fn drag_tuner(&mut self, kind: crate::tuner::TunerKind, n: usize, at: f32, cx: &mut Context<Self>) {
+        let Some(row) = crate::tuner::rows(kind).get(n) else {
             return;
         };
-        self.tuner_drag = Some(n);
-        self.set_tuner_value(n, crate::tuner::value_at(row, at), false, cx);
+        self.tuner_drag = Some((kind, n));
+        self.set_tuner_value(kind, n, crate::tuner::value_at(row, at), false, cx);
     }
 
     /// The panel's Reset: Flat for the equalizer (kept as Custom), nothing changed for the picture (its turn or flip,
     /// set from the menu, stays).
-    pub(crate) fn reset_tuner(&mut self, cx: &mut Context<Self>) {
-        match self.tuner {
-            Some(crate::tuner::TunerKind::Equalizer) => {
+    pub(crate) fn reset_tuner(&mut self, kind: crate::tuner::TunerKind, cx: &mut Context<Self>) {
+        match kind {
+            crate::tuner::TunerKind::Equalizer => {
                 self.settings.equalizer = Some(crate::settings::CUSTOM_EQUALIZER.to_owned());
                 self.settings.equalizer_custom = Some(equalizer_row_values(&gpui_video::Equalizer::FLAT));
                 self.apply_equalizer(true, cx);
             }
-            Some(crate::tuner::TunerKind::Picture) => self.set_adjust(
+            crate::tuner::TunerKind::Picture => self.set_adjust(
                 gpui_video::PictureAdjust {
                     transform: self.adjust.transform,
                     ..gpui_video::PictureAdjust::NONE
                 },
                 cx,
             ),
-            None => {}
         }
     }
 
-    /// The panel showing and its values, for the test hooks.
+    /// The tuner panels showing, and the equalizer's values, for the test hooks.
     #[cfg(feature = "test-hooks")]
-    pub(crate) fn tuner_state(&self) -> (Option<crate::tuner::TunerKind>, Vec<f32>) {
-        (self.tuner, self.tuner.map_or_else(Vec::new, |k| self.tuner_values(k)))
+    pub(crate) fn tuner_state(&self) -> (Vec<crate::tuner::TunerKind>, Vec<f32>) {
+        let open = [crate::tuner::TunerKind::Equalizer, crate::tuner::TunerKind::Picture]
+            .into_iter()
+            .filter(|k| self.tuners[k.index()])
+            .collect();
+        (open, self.tuner_values(crate::tuner::TunerKind::Equalizer))
     }
 
     /// The video streams (indexes), the one playing and whether it decodes in software, for the test hooks.
@@ -2022,6 +2079,7 @@ impl PlayerCore {
     /// View ▸ Show Previous & Next Buttons, Show Shuffle & Repeat Buttons, Show Playlist.
     pub(crate) fn edit_view(&mut self, edit: impl FnOnce(&mut ViewFlags), cx: &mut Context<Self>) {
         edit(&mut self.view);
+        self.sync_tool_window(crate::tools::Tool::Playlist, cx);
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
         cx.notify();
@@ -3067,18 +3125,22 @@ impl PlayerCore {
 
     /// The pointer moved in the Adjustments and Effects window: a slider being dragged follows it.
     pub(crate) fn tuner_pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if let (Some(n), Some(kind)) = (self.tuner_drag, self.tuner)
-            && let (Some(row), Some(area)) = (crate::tuner::rows(kind).get(n), self.tuner_areas.get(n))
+        if let Some((kind, n)) = self.tuner_drag
+            && let (Some(row), Some(area)) = (crate::tuner::rows(kind).get(n), self.tuner_areas[kind.index()].get(n))
         {
             let value = crate::tuner::value_at(row, bar::fraction(area, e.position.x));
-            self.set_tuner_value(n, value, false, cx);
+            self.set_tuner_value(kind, n, value, false, cx);
         }
     }
 
     /// The button came up in the Adjustments and Effects window: a slider's drag ends; the equalizer's values are
     /// saved once, then.
     pub(crate) fn tuner_released(&mut self, cx: &mut Context<Self>) {
-        if self.tuner_drag.take().is_some() && self.tuner == Some(crate::tuner::TunerKind::Equalizer) {
+        if self
+            .tuner_drag
+            .take()
+            .is_some_and(|(kind, _)| kind == crate::tuner::TunerKind::Equalizer)
+        {
             self.save_player_settings("the equalizer", cx);
         }
     }
@@ -3446,8 +3508,6 @@ impl PlayerCore {
             self.dismiss_open_dialog(cx);
         } else if self.list.is_some() {
             self.close_list(cx);
-        } else if self.tuner.is_some() {
-            self.close_tuner(cx);
         } else if window.is_fullscreen() {
             // Esc leaves full screen first (`Main.qml:103-113`).
             window.toggle_fullscreen();
@@ -3510,7 +3570,6 @@ impl Render for PlayerCore {
                 cx,
             )
         });
-        let playlist = self.playlist_panel(controls.is_some(), cx);
         self.send_later(cx);
         cv_ui::tracked_div("player")
             .key_context("Player")
@@ -3547,7 +3606,6 @@ impl Render for PlayerCore {
                     .filter(|_| self.pause_showing)
                     .map(|(_, card)| crate::pause::render(card, cx)),
             )
-            .children(playlist)
             .children(controls)
             .children(
                 self.recording_for()
@@ -3563,53 +3621,6 @@ impl Render for PlayerCore {
 
 /// Opens the Adjustments and Effects window for `core`; a task the core owns tells it how that went, and the window
 /// tells it when the user closes it.
-fn open_tuner_window(core: &gpui::WeakEntity<PlayerCore>, cx: &mut App) {
-    // Tall enough for the equalizer's eleven rows without scrolling; shorter screens scroll them.
-    let bounds = gpui::Bounds::centered(None, gpui::size(px(420.), px(840.)), cx);
-    let options = gpui::WindowOptions {
-        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-        titlebar: Some(gpui::TitlebarOptions {
-            title: Some(crate::tuner::WINDOW_TITLE.into()),
-            ..Default::default()
-        }),
-        window_min_size: Some(gpui::size(px(360.), px(400.))),
-        ..gpui::WindowOptions::default()
-    };
-    let view_core = core.clone();
-    let opening = cx.open_window(options, move |window, cx| {
-        cx.new(|cx| crate::tuner::TunerWindow::new(view_core, window, cx))
-    });
-    // The player may have gone meanwhile (quitting): the window, if it opens, goes with the app.
-    let _ = core.update(cx, |core, cx| {
-        core.tuner_open = Some(cx.spawn(async move |this, cx| {
-            let handle = match opening.await {
-                Ok(handle) => Some(handle),
-                Err(e) => {
-                    log::warn!("player: the Adjustments and Effects window didn't open: {e:#}");
-                    None
-                }
-            };
-            if let Some(handle) = handle {
-                let closed = this.clone();
-                // Just opened: it's there to update.
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.on_window_should_close(cx, move |window, cx| {
-                        #[cfg(feature = "test-hooks")]
-                        cv_ui::test_ids::forget_window(window.window_handle().window_id(), cx);
-                        #[cfg(not(feature = "test-hooks"))]
-                        let _ = window;
-                        // The player may have gone first (quitting): nothing to tell it then.
-                        let _ = closed.update(cx, PlayerCore::tuner_window_closed);
-                        true
-                    });
-                });
-            }
-            // The core is alive: this task is its own, dropped with it.
-            let _ = this.update(cx, |core, cx| core.tuner_window_opened(handle, cx));
-        }));
-    });
-}
-
 /// Closes a window the player opened.
 fn close_window(handle: gpui::AnyWindowHandle, cx: &mut App) {
     #[cfg(feature = "test-hooks")]

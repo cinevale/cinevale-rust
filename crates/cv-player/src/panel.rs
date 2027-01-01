@@ -1,17 +1,17 @@
-//! The playlist panel (View ▸ Show Playlist): the queue down the right of the picture, the playing item marked; a
-//! click plays an item, × takes it out.
+//! The Playlist window's content (View ▸ Show Playlist, a tool window of its own: [`crate::tools`]): the queue, the
+//! playing item marked; a click plays an item, × takes it out.
 
 use cv_ui::{FONT_FAMILY, Icon, Theme, faded, icon};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _,
+    Styled, div, px,
 };
 
 use crate::core::PlayerCore;
 use crate::playlist::Playlist;
 
-/// The panel, laid over the picture's right edge between the header (`top`) and the bar (`bottom`).
-pub fn render(playlist: &Playlist, top: f32, bottom: f32, cx: &mut Context<PlayerCore>) -> AnyElement {
+/// The window's content: a heading with the count, then the items (scrolling).
+pub fn render(playlist: &Playlist, cx: &mut Context<PlayerCore>) -> AnyElement {
     let t = *Theme::get(cx);
     let mut list = div()
         .id("player-playlist-items")
@@ -69,30 +69,20 @@ pub fn render(playlist: &Playlist, top: f32, bottom: f32, cx: &mut Context<Playe
                 .on_click(cx.listener(move |core, _, _, cx| core.play_entry(n, cx))),
         );
     }
-    div()
-        .id("player-playlist")
-        .absolute()
-        .top(px(top))
-        .right(px(0.))
-        .bottom(px(bottom))
-        .w(px(300.))
+    cv_ui::tracked_div("player-playlist-window")
+        .size_full()
         .flex()
         .flex_col()
-        // Nearly opaque: a list read over a bright picture.
-        .bg(gpui::Rgba {
-            a: 0.9,
-            ..t.player_scrim_bottom
-        })
-        .border_l_1()
-        .border_color(faded(t.player_text, 0.1))
+        .bg(t.page)
         .font_family(FONT_FAMILY)
         .text_size(t.font_small)
         .text_color(t.player_text)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .px(px(14.))
                 .py(px(10.))
+                .border_b_1()
+                .border_color(t.divider)
                 .text_size(t.font_body)
                 .child(format!("Playlist · {}", items_text(playlist.items().len()))),
         )

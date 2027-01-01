@@ -244,12 +244,20 @@ async fn bounds_command(command: &Command, window: WindowHandle<Shell>, cx: &mut
     fresh_frame(window, cx).await?;
     let (handle, b) = locate(&id, cx)?;
     let main = handle.window_id() == gpui::AnyWindowHandle::from(window).window_id();
+    // The window holding it, on the screen: where a tool window opened.
+    let frame = on_any(handle, cx, |window, _| window.window_bounds().get_bounds())?;
     Ok(json!({
         "x": f32::from(b.origin.x),
         "y": f32::from(b.origin.y),
         "width": f32::from(b.size.width),
         "height": f32::from(b.size.height),
         "main_window": main,
+        "window": [
+            f32::from(frame.origin.x),
+            f32::from(frame.origin.y),
+            f32::from(frame.size.width),
+            f32::from(frame.size.height),
+        ],
     }))
 }
 

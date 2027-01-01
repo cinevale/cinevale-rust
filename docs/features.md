@@ -31,18 +31,19 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
 - Audio: volume, mute, the track, Audio Device (System Default or a device; what's playing opens again on it where
   it was, with its delays; a device that's unplugged falls back to the default), and Audio Delay (the sound earlier or
   later in 50 ms steps, up to 10 s, for this open: later holds the sound back while the picture keeps time), and
-  Equalizer (Off, Custom or one of VLC's 18 presets, VLC's own filter; Equalizer… opens the Adjustments and Effects window
-  on its Equalizer tab: the preamp and ten bands, each a slider with − and +, and Reset; moving one makes it Custom;
+  Equalizer (Off, Custom or one of VLC's 18 presets, VLC's own filter; Equalizer… opens the Equalizer window: the preamp and ten bands, each a slider with − and +, and Reset; moving one makes it Custom;
   kept in the settings as `equalizer` and `equalizer_custom`).
 - Video: Half/Normal/Double Size and Fit to Screen (the window to the video's pixels), full screen, Float on Top
   (macOS for now: the window stays above other apps', kept in the settings), Snapshot (⌥⌘S), Video Track (a file's
   video streams; choosing one opens it again on it where it was, for this open), Deinterlace (Off, Automatic, On; kept
-  as `deinterlace`; done on the CPU, so a video it applies to decodes in software), Adjust Image… (the Adjustments and
-  Effects window's other tab: brightness, contrast, saturation, hue, gamma and sharpen in VLC's ranges, drawn on the
+  as `deinterlace`; done on the CPU, so a video it applies to decodes in software), Adjust Image… (its own window: brightness, contrast, saturation, hue, gamma and sharpen in VLC's ranges, drawn on the
   GPU; for the session; Reset leaves the transform), Transform (VLC's: rotate 90° either way or 180°, flip
   horizontally or vertically, transpose, anti-transpose; drawn on the GPU, a quarter turn fitting the picture standing
-  up; subtitles stay upright; for the session), aspect ratio and crop. Adjustments and Effects is a window of its own beside the player's, as VLC's
-  (one window, a tab each; Close, Esc or its title bar's button closes it; it closes with the player).
+  up; subtitles stay upright; for the session), aspect ratio and crop.
+- Tool windows: the Equalizer, Adjust Image and the Playlist each open in a window of their own beside the player's,
+  any of them at once (the picture stays in full view). Close, Esc or the title bar's button closes one; each opens
+  where it was last (kept in the settings as `equalizer_window`, `adjust_image_window` and `playlist_window`, screen
+  points; a place on a screen unplugged since, or nonsense, is ignored and the window opens in the middle).
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
 - A stream with more than one quality (HLS) shows a quality button on the bar with the quality playing ("720p"); its
   list has Auto (chosen from the connection) and each quality, best first ("2160p (4K)", "1440p (2K)", "1080p"…). The
@@ -53,7 +54,8 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
 - The bar's caret (More controls) opens a row of buttons above it: Record, Aspect ratio and Crop (each with VLC's
   list) and Open video; the caret again (Fewer controls) or the controls hiding closes it, and so does starting a
   recording (the REC badge takes its place).
-- View: Previous/Next and Shuffle/Repeat on the bar, the playlist panel. Window: Media Information… (⌘I: the file, size, length, picture, tracks, and how it's decoded: hardware and the backend, or software and why: deinterlacing on, hardware decoding off in Settings, no hardware decoder for the video, or the hardware decoder failing), Playlist….
+- View: Previous/Next and Shuffle/Repeat on the bar, Show Playlist (the Playlist window: the queue, the playing
+  item marked; a click plays one, × takes it out; the bar's playlist button does the same). Window: Media Information… (⌘I: the file, size, length, picture, tracks, and how it's decoded: hardware and the backend, or software and why: deinterlacing on, hardware decoding off in Settings, no hardware decoder for the video, or the hardware decoder failing), Playlist….
 
 **In a room** (when a part gives one): play, pause, seek and speed go to the room; a viewer who may not control
 is told so. The bar shows the room's status line and, in free play, Sync to host.
