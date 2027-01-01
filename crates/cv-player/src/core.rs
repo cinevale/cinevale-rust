@@ -2390,14 +2390,23 @@ impl PlayerCore {
 
     /// Plays.
     pub(crate) fn play(&mut self, cx: &mut Context<Self>) {
-        self.with_player(cx, gpui_video::Player::play);
+        // Queued until the window says how to decode: played once it opens.
+        if self.with_player(cx, gpui_video::Player::play).is_none()
+            && let Some(queued) = &mut self.queued
+        {
+            queued.options.play_when_open = true;
+        }
         self.state.paused = false;
         self.changed(cx);
     }
 
     /// Pauses.
     pub(crate) fn pause(&mut self, cx: &mut Context<Self>) {
-        self.with_player(cx, gpui_video::Player::pause);
+        if self.with_player(cx, gpui_video::Player::pause).is_none()
+            && let Some(queued) = &mut self.queued
+        {
+            queued.options.play_when_open = false;
+        }
         self.state.paused = true;
         self.changed(cx);
     }
@@ -2405,7 +2414,11 @@ impl PlayerCore {
     /// Seeks, clamped to the media. (Keyframe-only seeks need gpui-video G5; until then every seek is exact.)
     pub(crate) fn seek(&mut self, to: Duration, _mode: SeekMode, cx: &mut Context<Self>) {
         let to = self.state.duration.map_or(to, |d| to.min(d));
-        self.with_player(cx, |p| p.seek(to));
+        if self.with_player(cx, |p| p.seek(to)).is_none()
+            && let Some(queued) = &mut self.queued
+        {
+            queued.options.start = Some(to);
+        }
         self.state.position = to;
         self.reported = to;
         self.changed(cx);

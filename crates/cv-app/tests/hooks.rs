@@ -439,6 +439,25 @@ fn ms(p: &Value, key: &str) -> u64 {
     p[key].as_u64().unwrap_or(0)
 }
 
+/// Regression: play and a seek asked for while a file was still opening (before the window had said how to decode)
+/// were dropped: the file opened paused at the start, the bar showing it playing.
+#[test]
+fn play_and_seek_asked_while_opening_are_kept() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    client.ok("player.seek", &["1"]).unwrap();
+    client.ok("player.play", &[]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && ms(p, "position_ms") >= 2000
+    });
+    assert_eq!(p["paused"], false, "{p}");
+}
+
 #[test]
 fn a_file_opens_paused_plays_seeks_and_stops() {
     if !has_display() {
