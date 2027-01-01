@@ -2646,6 +2646,45 @@ fn in_free_play_the_bar_says_so_and_sync_to_host_asks_the_room() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Scrubbing: while the seek bar is dragged the picture follows (keyframe seeks); before, nothing moved until the
+/// release.
+#[test]
+fn dragging_the_seek_bar_moves_the_picture_before_the_release() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("chapters-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64() && p["duration_ms"].as_u64().is_some_and(|d| d > 3_000)
+    });
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["position_ms"].as_u64().is_some_and(|ms| ms < 500)
+    });
+    let bar = client.ok("bounds", &["player-seekbar"]).unwrap();
+    let width = bar["width"].as_f64().expect("the seek bar's width");
+    // From the middle to three quarters, the button held.
+    client
+        .ok("drag", &["player-seekbar", &format!("{}", width / 4.0), "0", "hold"])
+        .unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["position_ms"].as_u64().is_some_and(|ms| ms > 2_000)
+    });
+    client
+        .ok("release", &["player-seekbar", &format!("{}", width / 4.0)])
+        .unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        p["position_ms"].as_u64().is_some_and(|ms| ms > 2_000)
+    });
+    eprintln!("after the release: {}", p["position_ms"]);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 #[test]
 fn the_subtitle_look_applies_and_is_kept_for_the_next_start() {
     if !has_display() {

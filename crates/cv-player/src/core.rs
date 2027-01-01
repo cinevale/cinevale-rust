@@ -236,6 +236,9 @@ pub struct PlayerCore {
     remaining: bool,
     /// The seek bar being dragged: where to, 0 to 1 (sought on release).
     seek_drag: Option<f32>,
+    /// The last keyframe seek while dragging it (when, where): the picture follows the drag, at most every
+    /// [`SCRUB_EVERY`].
+    scrubbed: Option<(std::time::Instant, f32)>,
     /// The volume bar being dragged.
     volume_drag: bool,
     seek_area: Area,
@@ -354,6 +357,9 @@ struct MiniPress {
     moved: bool,
 }
 
+/// How often the picture follows a drag of the seek bar (a keyframe seek each time, mpv's scrubbing).
+const SCRUB_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How far a press must move to be a drag rather than a click (Qt's default start drag distance).
 const DRAG_DISTANCE: f32 = 10.0;
 /// How often a player that isn't drawn is polled.
@@ -452,6 +458,7 @@ impl PlayerCore {
             over_bar: false,
             remaining: false,
             seek_drag: None,
+            scrubbed: None,
             volume_drag: false,
             seek_area: Area::default(),
             volume_area: Area::default(),
@@ -865,7 +872,6 @@ impl PlayerCore {
             .then(|| crate::panel::render(&self.playlist, top, bottom, cx))
     }
 
-    /// The Adjustments and Effects window's content, while a panel shows.
     pub(crate) fn tuner_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.tuner.map(|kind| {
             let values = self.tuner_values(kind);
@@ -2528,9 +2534,13 @@ impl PlayerCore {
     }
 
     /// Seeks, clamped to the media. (Keyframe-only seeks need gpui-video G5; until then every seek is exact.)
-    pub(crate) fn seek(&mut self, to: Duration, _mode: SeekMode, cx: &mut Context<Self>) {
+    pub(crate) fn seek(&mut self, to: Duration, mode: SeekMode, cx: &mut Context<Self>) {
         let to = self.state.duration.map_or(to, |d| to.min(d));
-        if self.with_player(cx, |p| p.seek(to)).is_none()
+        let sought = self.with_player(cx, |p| match mode {
+            SeekMode::Exact => p.seek(to),
+            SeekMode::Keyframe => p.seek_keyframe(to),
+        });
+        if sought.is_none()
             && let Some(queued) = &mut self.queued
         {
             queued.options.start = Some(to);
@@ -2976,6 +2986,7 @@ impl PlayerCore {
     fn pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.seek_drag.is_some() {
             self.seek_drag = Some(bar::fraction(&self.seek_area, e.position.x));
+            self.scrub(cx);
             cx.notify();
         }
         if self.volume_drag {
@@ -2984,8 +2995,29 @@ impl PlayerCore {
         self.wake(cx);
     }
 
+    /// The seek bar is being dragged: the picture follows on keyframes (fast), the exact seek waits for the release.
+    /// Not in a room (it would put this viewer out of step) or on live TV.
+    fn scrub(&mut self, cx: &mut Context<Self>) {
+        let (Some(at), Some(length)) = (self.seek_drag, self.state.duration) else {
+            return;
+        };
+        if self.sync.is_some() || self.live.is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .scrubbed
+            .is_some_and(|(when, to)| now.duration_since(when) < SCRUB_EVERY || (to - at).abs() < 0.001)
+        {
+            return;
+        }
+        self.scrubbed = Some((now, at));
+        self.seek(length.mul_f32(at), SeekMode::Keyframe, cx);
+    }
+
     fn released(&mut self, cx: &mut Context<Self>) {
         self.volume_drag = false;
+        self.scrubbed = None;
         if let Some(at) = self.seek_drag.take()
             && let Some(length) = self.state.duration
         {

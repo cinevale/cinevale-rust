@@ -163,6 +163,7 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         "bounds" => bounds_command(command, window, cx).await,
         // Presses on an element's middle, moves by dx, dy with the button held (in steps, as a hand would), releases.
         "drag" => drag_command(command, window, cx).await,
+        "release" => release_command(command, window, cx).await,
         // Runs a menu bar item by its path ("Playback/Playback Speed/1.5×"), as a click on it would.
         "menu" => menu_command(command, window, cx),
 
@@ -211,7 +212,7 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         name => match name.split_once('.') {
             Some((feature, cmd)) => feature_command(feature, cmd, &command.args, cx),
             None => Err(format!(
-                "unknown command {name:?}: ping, state, key, type, click, hover, screenshot, wait, quit, or <feature>.<command>"
+                "unknown command {name:?}: ping, state, key, type, click, hover, drag, release, menu, bounds, screenshot, wait, quit, or <feature>.<command>"
             )),
         },
     }
@@ -358,12 +359,40 @@ async fn drag_command(command: &Command, window: WindowHandle<Shell>, cx: &mut A
             .ok_or_else(|| format!("drag takes {what} in pixels"))
     };
     let (dx, dy) = (by(1, "dx")?, by(2, "dy")?);
+    // `hold`: the button stays down at the end (a drag in progress), until `release`.
+    let hold = command.args.get(3).is_some_and(|a| a == "hold");
     fresh_frame(window, cx).await?;
     let (handle, bounds) = locate(&id, cx)?;
     let from = bounds.center();
     let to = Point::new(from.x + gpui::px(dx), from.y + gpui::px(dy));
-    on_any(handle, cx, |window, cx| drag(window, from, to, cx))?;
+    on_any(handle, cx, |window, cx| drag(window, from, to, hold, cx))?;
     Ok(json!({ "x": f32::from(to.x), "y": f32::from(to.y) }))
+}
+
+/// `release <id> [dx]`: the button comes up over the element (its centre, moved by `dx`), ending a held drag.
+async fn release_command(command: &Command, window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
+    let id = arg(command, 0, "an element id")?.to_owned();
+    let dx = command
+        .args
+        .get(1)
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    fresh_frame(window, cx).await?;
+    let (handle, bounds) = locate(&id, cx)?;
+    let at = Point::new(bounds.center().x + gpui::px(dx), bounds.center().y);
+    on_any(handle, cx, |window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    })?;
+    Ok(Value::Null)
 }
 
 /// `menu <path>`.
@@ -412,7 +441,7 @@ fn move_to(window: &mut gpui::Window, at: Point<gpui::Pixels>, cx: &mut App) {
     );
 }
 
-fn drag(window: &mut gpui::Window, from: Point<gpui::Pixels>, to: Point<gpui::Pixels>, cx: &mut App) {
+fn drag(window: &mut gpui::Window, from: Point<gpui::Pixels>, to: Point<gpui::Pixels>, hold: bool, cx: &mut App) {
     const STEPS: u8 = 10;
     let modifiers = Modifiers::default();
     move_to(window, from, cx);
@@ -437,6 +466,9 @@ fn drag(window: &mut gpui::Window, from: Point<gpui::Pixels>, to: Point<gpui::Pi
             }),
             cx,
         );
+    }
+    if hold {
+        return;
     }
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
