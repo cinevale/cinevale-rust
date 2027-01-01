@@ -2171,6 +2171,28 @@ fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
 }
 
 #[test]
+fn in_free_play_the_bar_says_so_and_sync_to_host_asks_the_room() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start_in_demo_room(home.path(), "free");
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("hover", &["player"]).unwrap();
+    assert!(on_screen(&mut client, "player-room-notice"), "the room's status line");
+    client.ok("click", &["player-sync-host"]).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["features"]["demo"]["room_calls"] == serde_json::json!(["sync"])
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
 fn the_subtitle_text_size_applies_and_is_kept_for_the_next_start() {
     if !has_display() {
         return;

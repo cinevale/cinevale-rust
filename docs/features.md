@@ -36,6 +36,9 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
 - View: Previous/Next and Shuffle/Repeat on the bar, the playlist panel. Window: Media Information… (⌘I), Playlist….
 
+**In a room** (when a part gives one): play, pause, seek and speed go to the room; a viewer who may not control
+is told so. The bar shows the room's status line and, in free play, Sync to host.
+
 **Live TV.** LIVE shows how far behind the edge playback is; a click goes back. What played stays cached (up to a
 minute) so ← goes back within it; the minute bar shows how much. Settings ▸ Playback ▸ Live TV cushion plays about
 10 s behind the edge with those seconds read ahead, for a slow connection.

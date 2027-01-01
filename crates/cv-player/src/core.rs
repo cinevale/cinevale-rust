@@ -1654,6 +1654,14 @@ impl PlayerCore {
         Err(())
     }
 
+    /// The bar's Sync to host (free play in a room): the room moves this viewer to where the host is.
+    pub(crate) fn sync_to_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(sync) = self.sync.clone() {
+            // After this update: the room calls the player back.
+            cx.defer(move |cx| sync.sync_to_host(cx));
+        }
+    }
+
     /// A user's play or pause (the bar, Space, the menu).
     pub(crate) fn user_play_pause(&mut self, cx: &mut Context<Self>) {
         if self.state.open.is_none() {
@@ -2887,6 +2895,7 @@ impl Render for PlayerCore {
             window.focus(&self.focus, cx);
         }
         let dialog = self.dialog(window, cx);
+        let room = self.sync.as_ref().map(|sync| sync.view(cx));
         let controls = (self.controls && self.showing()).then(|| {
             let look = bar::Look {
                 state: &self.state,
@@ -2898,6 +2907,7 @@ impl Render for PlayerCore {
                 view: self.view,
                 random: self.playlist.random(),
                 repeat: self.playlist.repeat(),
+                room: room.as_ref(),
             };
             if self.fullscreen {
                 bar::floating(&look, window, cx)

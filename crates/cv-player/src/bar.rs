@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cv_app_api::player::{LiveState, PlayerState};
+use cv_app_api::player::{LiveState, PlayerState, SyncView};
 use cv_player_rules::format_time;
 use cv_player_rules::limits::{VOLUME_FULL, VOLUME_MAX};
 use cv_ui::Tooltip;
@@ -235,6 +235,51 @@ pub struct Look<'a> {
     pub random: bool,
     /// The repeat mode.
     pub repeat: Repeat,
+    /// In a room: what the room shows on the bar.
+    pub room: Option<&'a SyncView>,
+}
+
+/// In a room: its status line ("Waiting for Ana") and, in free play, Sync to host. Nothing when there's neither.
+fn room_status(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> Option<AnyElement> {
+    let room = look.room?;
+    if room.notice.is_none() && !room.can_sync_to_host {
+        return None;
+    }
+    let t = *Theme::get(cx);
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .children(room.notice.clone().map(|notice| {
+                cv_ui::tracked_div("player-room-notice")
+                    .max_w(px(280.))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(t.font_small)
+                    .text_color(t.player_text_secondary)
+                    .child(notice)
+            }))
+            .children(room.can_sync_to_host.then(|| {
+                text_bar_button(
+                    "player-sync-host",
+                    "Sync to host",
+                    px(12.),
+                    "Go to where the host is",
+                    cx,
+                )
+                .rounded_full()
+                .border_1()
+                .border_color(faded(t.player_text, 0.3))
+                .text_size(t.font_small)
+                .text_color(t.player_text)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|core, _, _, cx| core.sync_to_host(cx)))
+            }))
+            .into_any_element(),
+    )
 }
 
 /// Previous and Next, when View shows them (VLC's toolbar buttons).
@@ -433,6 +478,7 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             cx,
         ))
         .children(shuffle_repeat(look, cx))
+        .children(room_status(look, cx))
         .children(look.state.live.as_ref().map(|live| live_mark(live, cx)))
         .children(look.state.live.as_ref().and_then(|live| minute_bar(look, live, cx)))
         .child(
@@ -591,6 +637,7 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                 .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(panel_title(title, cx))
+                .children(room_status(look, cx).map(|room| div().flex().justify_center().child(room)))
                 .children(panel_middle(look, cx))
                 .child(
                     div()

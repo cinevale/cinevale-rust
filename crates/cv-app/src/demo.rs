@@ -89,10 +89,11 @@ impl Demo {
 
 /// A stand-in for a room (`watch-party`), for testing that the player sends the user's playback to one
 /// (`CINEVALE_DEMO_SYNC=control`: it notes each call and applies it to the player, as a room does; `watch`: this
-/// viewer may not control).
+/// viewer may not control; `free`: free play, where this viewer may sync to the host).
 #[cfg(feature = "test-hooks")]
 pub struct DemoRoom {
     control: bool,
+    free: bool,
     calls: RefCell<Vec<String>>,
     player: RefCell<Option<Rc<dyn cv_app_api::player::PlayerApi>>>,
 }
@@ -103,6 +104,7 @@ impl DemoRoom {
         let mode = std::env::var("CINEVALE_DEMO_SYNC").ok()?;
         Some(Rc::new(Self {
             control: mode == "control",
+            free: mode == "free",
             calls: RefCell::new(Vec::new()),
             player: RefCell::new(None),
         }))
@@ -150,8 +152,12 @@ impl cv_app_api::player::PlaybackSync for DemoRoom {
             playing: false,
             rate: 1.0,
             can_control: self.control,
-            can_sync_to_host: false,
-            notice: (!self.control).then(|| "Only the host controls playback here.".to_owned()),
+            can_sync_to_host: self.free,
+            notice: if self.free {
+                Some("Free play: you're on your own".to_owned())
+            } else {
+                (!self.control).then(|| "Only the host controls playback here.".to_owned())
+            },
             open_hint: None,
         }
     }
