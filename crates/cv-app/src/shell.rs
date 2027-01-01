@@ -352,7 +352,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Every view renders in the frame the root starts: positions from earlier frames stop counting.
         #[cfg(feature = "test-hooks")]
-        cv_ui::test_ids::begin_frame(cx);
+        cv_ui::test_ids::begin_frame(window, cx);
         let t = *Theme::get(cx);
         let stage = self.stage(window, cx);
         let overlays: Vec<AnyView> = self

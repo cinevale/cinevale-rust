@@ -127,7 +127,8 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         }
         "key" => {
             let name = arg(command, 0, "a key, like escape, cmd-q or secondary-q")?.to_owned();
-            let handled = on_window(window, cx, |window, cx| -> Result<bool, String> {
+            let target = target_window(command, 1, window, cx)?;
+            let handled = on_any(target, cx, |window, cx| -> Result<bool, String> {
                 let keystroke =
                     Keystroke::parse_with_os(&name, cx.platform_info().os).map_err(|e| format!("not a key: {e}"))?;
                 Ok(window.dispatch_keystroke(keystroke, cx))
@@ -153,15 +154,13 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
             let id = arg(command, 0, "an element id")?.to_owned();
             // Positions from a frame drawn after everything before this command: never where the element was.
             fresh_frame(window, cx).await?;
-            let at = on_window(window, cx, |window, cx| -> Result<Point<gpui::Pixels>, String> {
-                let bounds = cv_ui::test_ids::find(cx, &id)
-                    .ok_or_else(|| format!("no element {id:?} on screen (see \"elements\" in state)"))?;
-                let at = bounds.center();
-                click(window, at, cx);
-                Ok(at)
-            })??;
+            let (handle, bounds) = locate(&id, cx)?;
+            let at = bounds.center();
+            on_any(handle, cx, |window, cx| click(window, at, cx))?;
             Ok(json!({ "x": f32::from(at.x), "y": f32::from(at.y) }))
         }
+        // Where an element is drawn, in its window: to check layouts (nothing spilling out of its box).
+        "bounds" => bounds_command(command, window, cx).await,
         // Presses on an element's middle, moves by dx, dy with the button held (in steps, as a hand would), releases.
         "drag" => drag_command(command, window, cx).await,
         // Runs a menu bar item by its path ("Playback/Playback Speed/1.5×"), as a click on it would.
@@ -170,13 +169,9 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         "hover" => {
             let id = arg(command, 0, "an element id")?.to_owned();
             fresh_frame(window, cx).await?;
-            let at = on_window(window, cx, |window, cx| -> Result<Point<gpui::Pixels>, String> {
-                let bounds = cv_ui::test_ids::find(cx, &id)
-                    .ok_or_else(|| format!("no element {id:?} on screen (see \"elements\" in state)"))?;
-                let at = bounds.center();
-                move_to(window, at, cx);
-                Ok(at)
-            })??;
+            let (handle, bounds) = locate(&id, cx)?;
+            let at = bounds.center();
+            on_any(handle, cx, |window, cx| move_to(window, at, cx))?;
             Ok(json!({ "x": f32::from(at.x), "y": f32::from(at.y) }))
         }
         "screenshot" => {
@@ -185,7 +180,8 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
                 return Err("the screenshot's path must be absolute".to_owned());
             }
             fresh_frame(window, cx).await?;
-            let image = on_window(window, cx, |window, _| window.render_to_image())?;
+            let target = target_window(command, 1, window, cx)?;
+            let image = on_any(target, cx, |window, _| window.render_to_image())?;
             let image = image.map_err(|e| format!("couldn't capture the window: {e:#}"))?;
             let (w, h) = (image.size().width.0, image.size().height.0);
             write_png(&path, image.as_bytes(), w, h)?;
@@ -238,6 +234,59 @@ fn on_window<R>(
     f: impl FnOnce(&mut gpui::Window, &mut App) -> R,
 ) -> Result<R, String> {
     cx.update_window(window.into(), |_, w, cx| f(w, cx))
+        .map_err(|_| "the window is gone".to_owned())
+}
+
+/// `bounds <id>`: where the element is drawn, in its window (to check layouts: nothing spilling out of its box).
+async fn bounds_command(command: &Command, window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
+    let id = arg(command, 0, "an element id")?.to_owned();
+    fresh_frame(window, cx).await?;
+    let (handle, b) = locate(&id, cx)?;
+    let main = handle.window_id() == gpui::AnyWindowHandle::from(window).window_id();
+    Ok(json!({
+        "x": f32::from(b.origin.x),
+        "y": f32::from(b.origin.y),
+        "width": f32::from(b.size.width),
+        "height": f32::from(b.size.height),
+        "main_window": main,
+    }))
+}
+
+/// The window a command acts in: the one holding the element named by argument `i` if given (a panel's own window),
+/// else the main window.
+fn target_window(
+    command: &Command,
+    i: usize,
+    window: WindowHandle<Shell>,
+    cx: &mut AsyncApp,
+) -> Result<gpui::AnyWindowHandle, String> {
+    match command.args.get(i) {
+        Some(id) => Ok(locate(id, cx)?.0),
+        None => Ok(window.into()),
+    }
+}
+
+/// Where the element `id` was last drawn, and the window it's in.
+fn locate(id: &str, cx: &mut AsyncApp) -> Result<(gpui::AnyWindowHandle, gpui::Bounds<gpui::Pixels>), String> {
+    cx.update(|cx| {
+        let (window_id, bounds) = cv_ui::test_ids::find(cx, id)
+            .ok_or_else(|| format!("no element {id:?} on screen (see \"elements\" in state)"))?;
+        let handle = cx
+            .windows()
+            .into_iter()
+            .find(|w| w.window_id() == window_id)
+            .ok_or_else(|| format!("the window {id:?} was in is gone"))?;
+        Ok((handle, bounds))
+    })
+}
+
+/// Runs `f` in the window `handle`.
+fn on_any<R>(
+    handle: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
+    f: impl FnOnce(&mut gpui::Window, &mut App) -> R,
+) -> Result<R, String> {
+    cx.update_window(handle, |_, w, cx| f(w, cx))
         .map_err(|_| "the window is gone".to_owned())
 }
 
@@ -310,14 +359,10 @@ async fn drag_command(command: &Command, window: WindowHandle<Shell>, cx: &mut A
     };
     let (dx, dy) = (by(1, "dx")?, by(2, "dy")?);
     fresh_frame(window, cx).await?;
-    let to = on_window(window, cx, |window, cx| -> Result<Point<gpui::Pixels>, String> {
-        let bounds = cv_ui::test_ids::find(cx, &id)
-            .ok_or_else(|| format!("no element {id:?} on screen (see \"elements\" in state)"))?;
-        let from = bounds.center();
-        let to = Point::new(from.x + gpui::px(dx), from.y + gpui::px(dy));
-        drag(window, from, to, cx);
-        Ok(to)
-    })??;
+    let (handle, bounds) = locate(&id, cx)?;
+    let from = bounds.center();
+    let to = Point::new(from.x + gpui::px(dx), from.y + gpui::px(dy));
+    on_any(handle, cx, |window, cx| drag(window, from, to, cx))?;
     Ok(json!({ "x": f32::from(to.x), "y": f32::from(to.y) }))
 }
 
