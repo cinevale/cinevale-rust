@@ -316,6 +316,9 @@ pub struct PlayerCore {
     tuner_opening: bool,
     /// Waits for that window to open (cancelled with the core).
     tuner_open: Option<Task<()>>,
+    /// Window ▸ Messages, while open; and the wait for it to open (cancelled with the core).
+    messages_window: Option<gpui::WindowHandle<crate::messages::MessagesWindow>>,
+    messages_open: Option<Task<()>>,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
     /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
@@ -505,6 +508,8 @@ impl PlayerCore {
             tuner_window: None,
             tuner_opening: false,
             tuner_open: None,
+            messages_window: None,
+            messages_open: None,
             snapshot_task: None,
             subtitle_delay: 0,
             audio_delay: 0,
@@ -870,6 +875,56 @@ impl PlayerCore {
         self.view
             .playlist
             .then(|| crate::panel::render(&self.playlist, top, bottom, cx))
+    }
+
+    /// The Adjustments and Effects window's content, while a panel shows.
+    /// Window ▸ Messages…: the Messages window, brought forward if it's open.
+    pub(crate) fn show_messages(&mut self, cx: &mut Context<Self>) {
+        // Closed by hand since: it's opened again.
+        if let Some(handle) = self.messages_window
+            && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        {
+            return;
+        }
+        if self.messages_open.is_some() {
+            return;
+        }
+        let bounds = gpui::Bounds::centered(None, gpui::size(px(720.), px(480.)), cx);
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some(crate::messages::WINDOW_TITLE.into()),
+                ..Default::default()
+            }),
+            window_min_size: Some(gpui::size(px(360.), px(240.))),
+            ..gpui::WindowOptions::default()
+        };
+        let opening = cx.open_window(options, |window, cx| {
+            cx.new(|cx| crate::messages::MessagesWindow::new(window, cx))
+        });
+        self.messages_open = Some(cx.spawn(async move |this, cx| {
+            let handle = match opening.await {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    log::warn!("player: the Messages window didn't open: {e:#}");
+                    None
+                }
+            };
+            if let Some(handle) = handle {
+                // Just opened: it's there to update.
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.on_window_should_close(cx, |window, cx| {
+                        crate::messages::forget(window, cx);
+                        true
+                    });
+                });
+            }
+            // The core is alive: this task is its own, dropped with it.
+            let _ = this.update(cx, |core, _| {
+                core.messages_window = handle;
+                core.messages_open = None;
+            });
+        }));
     }
 
     pub(crate) fn tuner_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

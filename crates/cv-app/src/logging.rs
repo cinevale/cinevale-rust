@@ -150,6 +150,7 @@ impl log::Log for Logger {
             record.target(),
             &record.args().to_string(),
         );
+        cv_core::recent_log::push(&line);
         if let Err(TrySendError::Full(_)) = self.queue.try_send(Msg::Line(line)) {
             self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

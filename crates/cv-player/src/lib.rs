@@ -14,6 +14,7 @@ pub mod extras;
 pub mod info;
 mod lists;
 pub mod menus;
+mod messages;
 mod panel;
 mod pause;
 pub mod playlist;

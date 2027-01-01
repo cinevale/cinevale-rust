@@ -99,6 +99,8 @@ actions!(
         ShowAdjustImage,
         /// Window ▸ Media Information….
         MediaInformation,
+        /// Window ▸ Messages…: the app's recent log lines.
+        ShowMessages,
         /// Help ▸ Keyboard Shortcuts.
         KeyboardShortcuts
     ]
@@ -927,6 +929,7 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
     on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
     on!(Snapshot, |h, a, cx| h.with_core(cx, PlayerCore::snapshot));
+    on!(ShowMessages, |h, a, cx| h.with_core(cx, PlayerCore::show_messages));
     on!(MediaInformation, |h, a, cx| h.with_core(cx, |core, cx| core
         .show_info(crate::dialogs::InfoKind::Media, cx)));
     on!(KeyboardShortcuts, |h, a, cx| h.with_core(cx, |core, cx| core

@@ -10,6 +10,7 @@ pub mod generation;
 pub mod home;
 pub mod ids;
 pub mod names;
+pub mod recent_log;
 pub mod settings;
 pub mod task;
 pub mod time;

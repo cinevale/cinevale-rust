@@ -2518,6 +2518,29 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Window ▸ Messages (VLC's Tools ▸ Messages): a window of the app's recent log lines; Copy copies them; Esc closes it.
+#[test]
+fn the_messages_window_shows_the_log_and_copies_it() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    let has = |s: &Value, id: &str| s["elements"].as_array().unwrap().iter().any(|e| e == id);
+    menu_when_ready(&mut client, "Window/Messages…", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| has(s, "player-messages"));
+    client.ok("click", &["player-messages-copy"]).unwrap();
+    toast_until(&mut client, "Copied", Duration::from_secs(5));
+    client.ok("key", &["escape", "player-messages"]).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| !has(s, "player-messages"));
+    // Closed, it opens again.
+    menu_when_ready(&mut client, "Window/Messages…", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| has(s, "player-messages"));
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 #[test]
 fn a_video_track_is_chosen_where_playback_was_and_a_new_open_plays_the_best() {
     if !has_display() {
