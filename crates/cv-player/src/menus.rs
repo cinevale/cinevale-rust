@@ -144,6 +144,27 @@ pub struct SubtitleSize {
     pub percent: u16,
 }
 
+/// Subtitles ▸ Font, Colour, Background or Position ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SubtitleLook {
+    /// What changes, to what.
+    pub change: LookChange,
+}
+
+/// One change of how plain text subtitles look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LookChange {
+    /// An index into `SUBTITLE_FONTS`.
+    Font(usize),
+    /// An index into `SUBTITLE_COLOURS`.
+    Colour(usize),
+    /// An outline or a box.
+    Background(crate::settings::SubtitleBackground),
+    /// One of `SUBTITLE_POSITIONS`.
+    Position(u8),
+}
+
 /// Audio ▸ Audio Device ▸ one, by its id (`None`: System Default).
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -250,6 +271,7 @@ pub struct MenuView {
     devices: Vec<(String, String)>,
     device: Option<String>,
     subtitle_size: u16,
+    subtitle_style: gpui_video::SubtitleStyle,
     bookmarks: Vec<String>,
     equalizer: Option<String>,
     float_on_top: bool,
@@ -290,6 +312,7 @@ impl MenuView {
             devices: Vec::new(),
             device: None,
             subtitle_size: 100,
+            subtitle_style: gpui_video::SubtitleStyle::default(),
             bookmarks: Vec::new(),
             equalizer: None,
             float_on_top: false,
@@ -311,6 +334,13 @@ impl MenuView {
     #[must_use]
     pub fn with_subtitle_size(mut self, percent: u16) -> Self {
         self.subtitle_size = percent;
+        self
+    }
+
+    /// With how plain text subtitles look.
+    #[must_use]
+    pub fn with_subtitle_style(mut self, style: gpui_video::SubtitleStyle) -> Self {
+        self.subtitle_style = style;
         self
     }
 
@@ -575,6 +605,45 @@ fn video_menu(view: &MenuView) -> Menu {
 }
 
 /// Subtitles: add a file, the tracks, and the delay.
+/// Subtitles ▸ Font, Colour, Background or Position (`which`): how plain text subtitles look, the current one
+/// checked.
+fn look_menu(view: &MenuView, which: &'static str) -> MenuItem {
+    use crate::settings::{SUBTITLE_COLOURS, SUBTITLE_FONTS, SUBTITLE_POSITIONS};
+    let style = &view.subtitle_style;
+    let item = |name: &'static str, change: LookChange, checked: bool| {
+        MenuItem::action(name, SubtitleLook { change }).checked(checked)
+    };
+    let items: Vec<MenuItem> = match which {
+        "Font" => SUBTITLE_FONTS
+            .iter()
+            .enumerate()
+            .map(|(i, (font, name))| item(name, LookChange::Font(i), style.font == *font))
+            .collect(),
+        "Colour" => SUBTITLE_COLOURS
+            .iter()
+            .enumerate()
+            .map(|(i, (_, rgb, name))| item(name, LookChange::Colour(i), style.colour == *rgb))
+            .collect(),
+        "Background" => vec![
+            item(
+                "Outline",
+                LookChange::Background(crate::settings::SubtitleBackground::Outline),
+                !style.boxed,
+            ),
+            item(
+                "Box",
+                LookChange::Background(crate::settings::SubtitleBackground::Box),
+                style.boxed,
+            ),
+        ],
+        _ => SUBTITLE_POSITIONS
+            .iter()
+            .map(|(raise, name)| item(name, LookChange::Position(*raise), style.raise == *raise))
+            .collect(),
+    };
+    MenuItem::submenu(Menu::new(which).items(items))
+}
+
 fn subtitles_menu(view: &MenuView) -> Menu {
     let open = view.open;
     let subtitle_tracks = MenuItem::submenu(
@@ -597,6 +666,10 @@ fn subtitles_menu(view: &MenuView) -> Menu {
                 MenuItem::action(*name, SubtitleSize { percent: *percent }).checked(view.subtitle_size == *percent)
             },
         ))),
+        look_menu(view, "Font"),
+        look_menu(view, "Colour"),
+        look_menu(view, "Background"),
+        look_menu(view, "Position"),
         MenuItem::submenu(
             Menu::new("Subtitle Delay").items([
                 MenuItem::action(
@@ -861,6 +934,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(SubtitleSize, |h, a, cx| {
         let percent = a.percent;
         h.with_core(cx, move |core, cx| core.set_subtitle_size(percent, cx));
+    });
+    on!(SubtitleLook, |h, a, cx| {
+        let change = a.change;
+        h.with_core(cx, move |core, cx| core.set_subtitle_look(change, cx));
     });
     on!(SubtitleDelay, |h, a, cx| {
         let by = a.by_ms;

@@ -2647,6 +2647,46 @@ fn in_free_play_the_bar_says_so_and_sync_to_host_asks_the_room() {
 }
 
 #[test]
+fn the_subtitle_look_applies_and_is_kept_for_the_next_start() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    for item in [
+        "Subtitles/Font/Serif",
+        "Subtitles/Colour/Yellow",
+        "Subtitles/Background/Box",
+        "Subtitles/Position/Higher",
+    ] {
+        menu_when_ready(&mut client, item, Duration::from_secs(5));
+    }
+    let chosen = |p: &Value| {
+        p["subtitle_font"] == "serif"
+            && p["subtitle_colour"] == "yellow"
+            && p["subtitle_box"] == true
+            && p["subtitle_position"] == 25
+    };
+    player_until(&mut client, Duration::from_secs(5), chosen);
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml"))
+            .is_ok_and(|s| s.contains("subtitle_colour = \"yellow\"") && s.contains("subtitle_background = \"box\""))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), chosen);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
 fn the_subtitle_text_size_applies_and_is_kept_for_the_next_start() {
     if !has_display() {
         return;

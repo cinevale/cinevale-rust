@@ -745,6 +745,7 @@ impl PlayerCore {
         MenuView::of(&self.state, &self.playlist, self.view)
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
+            .with_subtitle_style(self.settings.subtitle_style())
             .with_equalizer(self.settings.equalizer.as_deref())
             .with_float_on_top(self.settings.float_on_top)
             .with_video(
@@ -802,6 +803,42 @@ impl PlayerCore {
                 }
             });
         }));
+    }
+
+    /// Subtitles ▸ Font, Colour, Background or Position ▸ one: at once, and kept in the settings.
+    pub(crate) fn set_subtitle_look(&mut self, change: crate::menus::LookChange, cx: &mut Context<Self>) {
+        use crate::menus::LookChange;
+        use crate::settings::{SUBTITLE_COLOURS, SUBTITLE_FONTS, SUBTITLE_POSITIONS};
+        let s = &mut self.settings;
+        let changed = match change {
+            LookChange::Font(i) => SUBTITLE_FONTS
+                .get(i)
+                .filter(|(font, _)| s.subtitle_font != *font)
+                .map(|(font, _)| (*font).clone_into(&mut s.subtitle_font)),
+            LookChange::Colour(i) => SUBTITLE_COLOURS
+                .get(i)
+                .filter(|(colour, _, _)| s.subtitle_colour != *colour)
+                .map(|(colour, _, _)| (*colour).clone_into(&mut s.subtitle_colour)),
+            LookChange::Background(background) => {
+                (s.subtitle_background != background).then(|| s.subtitle_background = background)
+            }
+            LookChange::Position(raise) => (s.subtitle_position != raise
+                && SUBTITLE_POSITIONS.iter().any(|(r, _)| *r == raise))
+            .then(|| s.subtitle_position = raise),
+        };
+        if changed.is_none() {
+            return;
+        }
+        let style = self.settings.subtitle_style();
+        self.with_player(cx, move |p| {
+            if let Err(e) = p.set_subtitle_style(style) {
+                // The track can't be read again: it's off, with the reason where the subtitle errors show.
+                log::warn!("player: subtitle style: {e}");
+            }
+        });
+        self.save_player_settings("the subtitle style", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
     }
 
     /// Subtitles ▸ Text Size ▸ one (`percent`, one of `SUBTITLE_SIZES`): at once, and kept in the settings.
@@ -1620,6 +1657,10 @@ impl PlayerCore {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
                 player.set_subtitle_scale(f64::from(self.settings.subtitle_size) / 100.0);
+                if let Err(e) = player.set_subtitle_style(self.settings.subtitle_style()) {
+                    // Nothing shows yet at the open, so nothing to read again: not expected to fail.
+                    log::warn!("player: subtitle style: {e}");
+                }
                 player.set_equalizer(self.settings.equalizer_values());
                 // Zero for a new open; what the last one had when it opens again (another audio device).
                 player.set_subtitle_delay(self.subtitle_delay);

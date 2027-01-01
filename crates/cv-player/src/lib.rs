@@ -507,6 +507,11 @@ impl Feature for PlayerFeature {
         state["decode_software"] = player.2.into();
         state["pause_screen"] = core.pause_showing().into();
         state["subtitle_size"] = core.settings().subtitle_size.into();
+        state["subtitle_font"] = core.settings().subtitle_font.clone().into();
+        state["subtitle_colour"] = core.settings().subtitle_colour.clone().into();
+        state["subtitle_box"] =
+            (core.settings().subtitle_background == crate::settings::SubtitleBackground::Box).into();
+        state["subtitle_position"] = core.settings().subtitle_position.into();
         Some(state)
     }
 

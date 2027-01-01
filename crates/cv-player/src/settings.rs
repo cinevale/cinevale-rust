@@ -66,6 +66,15 @@ pub struct PlayerSettings {
     pub audio_device: Option<String>,
     /// Text subtitles' size, in percent of their styled size (Subtitles ▸ Text Size): one of [`SUBTITLE_SIZES`].
     pub subtitle_size: u16,
+    /// Plain text subtitles' font (Subtitles ▸ Font): one of [`SUBTITLE_FONTS`].
+    pub subtitle_font: String,
+    /// Their colour (Subtitles ▸ Colour): one of [`SUBTITLE_COLOURS`].
+    pub subtitle_colour: String,
+    /// An outline around them, or a dark box behind (Subtitles ▸ Background).
+    pub subtitle_background: SubtitleBackground,
+    /// How far above the bottom they sit, in percent of the picture's height (Subtitles ▸ Position): one of
+    /// [`SUBTITLE_POSITIONS`].
+    pub subtitle_position: u8,
     /// Video ▸ Float on Top: the window stays above other apps' windows (where the platform can).
     pub float_on_top: bool,
     /// Audio ▸ Equalizer: one of VLC's presets by name, or [`CUSTOM_EQUALIZER`]; not written: off.
@@ -127,10 +136,60 @@ impl Default for PlayerSettings {
             hardware_decoding: HardwareDecoding::Auto,
             audio_device: None,
             subtitle_size: 100,
+            subtitle_font: "sans-serif".into(),
+            subtitle_colour: "white".into(),
+            subtitle_background: SubtitleBackground::Outline,
+            subtitle_position: 0,
             equalizer: None,
             equalizer_custom: None,
             deinterlace: DeinterlaceMode::Auto,
             float_on_top: false,
+        }
+    }
+}
+
+/// Subtitles ▸ Background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleBackground {
+    /// A black outline around the text.
+    #[default]
+    Outline,
+    /// A dark, see-through box behind it.
+    Box,
+}
+
+/// Subtitles ▸ Font: the family libass asks the system for, and its name.
+pub const SUBTITLE_FONTS: [(&str, &str); 3] = [
+    ("sans-serif", "Sans-serif"),
+    ("serif", "Serif"),
+    ("monospace", "Monospace"),
+];
+
+/// Subtitles ▸ Colour: as written in the settings, the colour, and its name.
+pub const SUBTITLE_COLOURS: [(&str, (u8, u8, u8), &str); 4] = [
+    ("white", (255, 255, 255), "White"),
+    ("yellow", (255, 255, 0), "Yellow"),
+    ("green", (0, 255, 0), "Green"),
+    ("cyan", (0, 255, 255), "Cyan"),
+];
+
+/// Subtitles ▸ Position: percent of the picture's height above the bottom, and its name.
+pub const SUBTITLE_POSITIONS: [(u8, &str); 3] = [(0, "Bottom"), (10, "Raised"), (25, "Higher")];
+
+impl PlayerSettings {
+    /// How plain text subtitles look, as gpui-video takes it.
+    #[must_use]
+    pub fn subtitle_style(&self) -> gpui_video::SubtitleStyle {
+        let colour = SUBTITLE_COLOURS
+            .iter()
+            .find(|(name, _, _)| *name == self.subtitle_colour)
+            .map_or((255, 255, 255), |(_, rgb, _)| *rgb);
+        gpui_video::SubtitleStyle {
+            font: self.subtitle_font.clone(),
+            colour,
+            boxed: self.subtitle_background == SubtitleBackground::Box,
+            raise: self.subtitle_position,
         }
     }
 }
@@ -151,6 +210,24 @@ impl SettingsSection for PlayerSettings {
         if !SUBTITLE_SIZES.iter().any(|(size, _)| *size == self.subtitle_size) {
             self.subtitle_size = 100;
             fixes.push(Fix::default_used(Self::NAME, "subtitle_size"));
+        }
+        if !SUBTITLE_FONTS.iter().any(|(font, _)| *font == self.subtitle_font) {
+            self.subtitle_font = "sans-serif".into();
+            fixes.push(Fix::default_used(Self::NAME, "subtitle_font"));
+        }
+        if !SUBTITLE_COLOURS
+            .iter()
+            .any(|(colour, _, _)| *colour == self.subtitle_colour)
+        {
+            self.subtitle_colour = "white".into();
+            fixes.push(Fix::default_used(Self::NAME, "subtitle_colour"));
+        }
+        if !SUBTITLE_POSITIONS
+            .iter()
+            .any(|(raise, _)| *raise == self.subtitle_position)
+        {
+            self.subtitle_position = 0;
+            fixes.push(Fix::default_used(Self::NAME, "subtitle_position"));
         }
         // A device id is short, one line: anything else wasn't written by the app.
         if self
@@ -325,6 +402,31 @@ mod tests {
         let mut s: PlayerSettings = toml::from_str("subtitle_size = 333\n").expect("parses");
         assert_eq!(s.validate().len(), 1);
         assert_eq!(s.subtitle_size, 100, "a size not offered");
+    }
+
+    #[test]
+    fn a_subtitle_look_not_offered_falls_back_and_one_offered_is_kept() {
+        let mut s: PlayerSettings = toml::from_str(
+            "subtitle_font = \"Comic, Sans\\n\"\nsubtitle_colour = \"#ff00ff\"\nsubtitle_position = 40\n",
+        )
+        .expect("parses");
+        assert_eq!(s.validate().len(), 3);
+        assert_eq!(s.subtitle_style(), gpui_video::SubtitleStyle::default());
+        let mut s: PlayerSettings = toml::from_str(
+            "subtitle_font = \"serif\"\nsubtitle_colour = \"yellow\"\nsubtitle_background = \"box\"\n\
+             subtitle_position = 25\n",
+        )
+        .expect("parses");
+        assert_eq!(s.validate().len(), 0);
+        let style = s.subtitle_style();
+        assert_eq!(
+            (style.font.as_str(), style.colour, style.boxed, style.raise),
+            ("serif", (255, 255, 0), true, 25)
+        );
+        assert!(
+            toml::from_str::<PlayerSettings>("subtitle_background = \"glow\"\n").is_err(),
+            "not a background"
+        );
     }
 
     #[test]
