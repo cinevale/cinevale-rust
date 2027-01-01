@@ -1902,6 +1902,32 @@ fn the_menu_bar_in_the_window_opens_menus_and_runs_their_items() {
     // The player has the keyboard again: space plays.
     client.ok("key", &["space"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
+    // By keyboard: F10 opens the first menu; → along the bar to Playback; ↓ to Playback Speed; → into it; ↓ to 2×;
+    // Enter runs it and closes the bar.
+    let bar = |client: &mut Client| client.ok("state", &[]).unwrap()["menu_bar"].clone();
+    let press_until = |client: &mut Client, key: &str, field: &str, want: &str| {
+        for _ in 0..30 {
+            if bar(client)[field] == want {
+                return;
+            }
+            client.ok("key", &[key]).unwrap();
+        }
+        panic!("{key} never reached {field} {want}: {}", bar(client));
+    };
+    client.ok("key", &["f10"]).unwrap();
+    assert!(
+        bar(&mut client)["open"].is_string(),
+        "F10 opens a menu: {}",
+        bar(&mut client)
+    );
+    press_until(&mut client, "right", "open", "Playback");
+    press_until(&mut client, "down", "lit", "Playback Speed");
+    client.ok("key", &["right"]).unwrap();
+    assert!(bar(&mut client)["sub_lit"].is_string(), "→ goes into the submenu");
+    press_until(&mut client, "down", "sub_lit", "2×");
+    client.ok("key", &["enter"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 2.0);
+    assert!(bar(&mut client)["open"].is_null(), "closed after running");
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

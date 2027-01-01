@@ -232,6 +232,12 @@ impl Shell {
         }
     }
 
+    /// The in-window menu bar's state, if it has one (for the test hooks).
+    #[cfg(feature = "test-hooks")]
+    pub fn menu_bar_state(&self, cx: &App) -> Option<serde_json::Value> {
+        self.menu_bar.as_ref().map(|bar| bar.read(cx).hook_state(cx))
+    }
+
     /// The toast showing, if any (for the test hooks).
     #[cfg(feature = "test-hooks")]
     pub fn toast(&self, cx: &App) -> Option<SharedString> {
@@ -371,6 +377,11 @@ impl Render for Shell {
             .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &Zoom, window, _| window.zoom_window()))
+            .on_action(cx.listener(|shell, _: &crate::menu_bar::OpenMenuBar, window, cx| {
+                if let Some(bar) = shell.menu_bar.clone().filter(|_| !window.is_fullscreen()) {
+                    bar.update(cx, |bar, cx| bar.open_first(window, cx));
+                }
+            }))
             .relative()
             .size_full()
             .flex()

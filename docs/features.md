@@ -21,8 +21,8 @@ F full screen (or a double click), R record, E next frame, G H subtitles earlier
 dialog, then leaves full screen. Help ▸ Keyboard Shortcuts lists them.
 
 **Menu bar** (VLC's): File, Edit, View, Playback, Audio, Video, Subtitles, Window, Help. On macOS it's the system's;
-on Linux and Windows the window draws it (hidden in full screen), from the same menus. Items show their shortcut and
-check, and grey when they can't act.
+on Linux and Windows the window draws it (hidden in full screen), from the same menus, and F10 opens it for the
+keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and check, and grey when they can't act.
 
 - Playback: play/pause, stop, record, speed (presets, slower, faster), jump forward/back, Jump to Time… (⌘J: `1:02:03`,
   `2:03` or seconds), Next Frame, A→B Loop (set A, set B, clear), chapters (Chapter ▸, previous, next), and the

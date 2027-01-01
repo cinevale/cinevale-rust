@@ -258,6 +258,7 @@ fn current_state(handle: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value
             "page": shell.page_name(),
             "window": { "width": f32::from(size.width), "height": f32::from(size.height) },
             "toast": shell.toast(cx),
+            "menu_bar": shell.menu_bar_state(cx),
             "elements": cv_ui::test_ids::on_screen(cx),
             "features": features,
         }))
