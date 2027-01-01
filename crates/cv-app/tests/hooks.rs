@@ -3004,3 +3004,30 @@ fn a_tool_window_opens_where_it_was_left() {
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
+
+/// Closing the player's window quits, its tool windows with it: the app ran on with only the Equalizer and Adjust
+/// Image windows open (and the player with them), as it quit only when the last window closed.
+#[test]
+fn closing_the_player_window_quits_with_tool_windows_open() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    menu_when_ready(&mut client, "Audio/Equalizer/Equalizer…", Duration::from_secs(5));
+    menu_when_ready(&mut client, "Video/Adjust Image…", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        let has = |id: &str| s["elements"].as_array().unwrap().iter().any(|e| e == id);
+        has("player-equalizer") && has("player-picture")
+    });
+    let _ = client.call("closewindow", &[]);
+    assert!(
+        app.wait_exit(Duration::from_secs(20)).success(),
+        "the app ran on with its tool windows after the player's window closed"
+    );
+}

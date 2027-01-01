@@ -270,13 +270,15 @@ fn run_app(boot: Boot, cx: &mut App) {
     cx.activate(true);
 }
 
-/// Quitting: when the last window closes, and the quit order (the features in reverse start order, the runtime, the
+/// Quitting: when the player's window closes, and the quit order (the features in reverse start order, the runtime, the
 /// database, then the app's tasks, the single-copy listener and the log).
 fn quit_hooks(cx: &mut App) -> Vec<Subscription> {
     vec![
-        // Closing the last window quits (until a feature, like the tray, keeps the app running).
+        // Closing the main window quits (until a feature, like the tray, keeps the app running); the windows it
+        // opened (Equalizer, Adjust Image, Playlist, Messages) go with it rather than keep the app, and the player,
+        // running unseen.
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if !cx.windows().iter().any(|w| w.downcast::<Shell>().is_some()) {
                 cx.quit();
             }
         }),

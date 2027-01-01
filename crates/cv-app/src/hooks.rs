@@ -167,6 +167,12 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         // Runs a menu bar item by its path ("Playback/Playback Speed/1.5×"), as a click on it would.
         "menu" => menu_command(command, window, cx),
 
+        // Closes the window holding an element (or the main window), as its title bar's button would.
+        "closewindow" => {
+            let target = target_window(command, 0, window, cx)?;
+            on_any(target, cx, |window, _| window.remove_window())?;
+            Ok(Value::Null)
+        }
         "hover" => {
             let id = arg(command, 0, "an element id")?.to_owned();
             fresh_frame(window, cx).await?;
