@@ -246,6 +246,8 @@ pub struct PlayerCore {
     wants_focus: bool,
     /// The window the player draws in (the last draw's), for the menus' window sizes.
     window: Option<gpui::AnyWindowHandle>,
+    /// Float on Top as last given to the window (`None`: not yet), so it's set once per change, not every draw.
+    on_top_applied: Option<bool>,
     /// The pick list open over the bar.
     list: Option<List>,
     /// Each list button's bounds, by [`List::anchor`].
@@ -432,6 +434,7 @@ impl PlayerCore {
             fullscreen: false,
             wants_focus: false,
             window: None,
+            on_top_applied: None,
             list: None,
             list_areas: Default::default(),
             subtitle_prompt: None,
@@ -708,6 +711,7 @@ impl PlayerCore {
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
             .with_equalizer(self.settings.equalizer.as_deref())
+            .with_float_on_top(self.settings.float_on_top)
             .with_extras(&self.chapters, self.state.position, self.ab)
             .with_bookmarks(self.bookmarks.list())
     }
@@ -770,6 +774,24 @@ impl PlayerCore {
         self.save_player_settings("the subtitle size", cx);
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
+    }
+
+    /// Notes the window the player draws in, and gives it Float on Top when that changed.
+    fn track_window(&mut self, window: &mut Window) {
+        self.window = Some(window.window_handle());
+        if self.on_top_applied != Some(self.settings.float_on_top) && window.can_be_always_on_top() {
+            window.set_always_on_top(self.settings.float_on_top);
+            self.on_top_applied = Some(self.settings.float_on_top);
+        }
+    }
+
+    /// Video ▸ Float on Top: the window above other apps' windows or not, at the next draw, and kept.
+    pub(crate) fn toggle_float_on_top(&mut self, cx: &mut Context<Self>) {
+        self.settings.float_on_top = !self.settings.float_on_top;
+        self.save_player_settings("Float on Top", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+        cx.notify();
     }
 
     /// Audio ▸ Equalizer ▸ a preset (`None`: off): at once, and kept in the settings.
@@ -2893,7 +2915,7 @@ impl PlayerCore {
 
 impl Render for PlayerCore {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.window = Some(window.window_handle());
+        self.track_window(window);
         self.ask_decoding(window, cx);
         self.sync(cx);
         if std::mem::take(&mut self.fullscreen_asked) {

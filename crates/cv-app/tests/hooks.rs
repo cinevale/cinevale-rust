@@ -2206,6 +2206,37 @@ fn an_equalizer_preset_applies_is_kept_and_off_removes_it() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// macOS only for now: the platform that can keep a window on top.
+#[cfg(target_os = "macos")]
+#[test]
+fn float_on_top_keeps_the_window_above_others_and_is_kept() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    assert_eq!(client.ok("state", &[]).unwrap()["window"]["on_top"], false);
+    menu_when_ready(&mut client, "Video/Float on Top", Duration::from_secs(5));
+    // Read back from the window itself (its level), not from the app's own flag.
+    state_until(&mut client, Duration::from_secs(5), |s| s["window"]["on_top"] == true);
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("float_on_top = true"))
+    });
+    menu_when_ready(&mut client, "Video/Float on Top", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| s["window"]["on_top"] == false);
+    menu_when_ready(&mut client, "Video/Float on Top", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| s["window"]["on_top"] == true);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    // The next start floats from the first draw.
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| s["window"]["on_top"] == true);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 #[test]
 fn in_free_play_the_bar_says_so_and_sync_to_host_asks_the_room() {
     if !has_display() {

@@ -91,6 +91,8 @@ actions!(
         Snapshot,
         /// Video ▸ Fit to Screen.
         FitToScreen,
+        /// Video ▸ Float on Top.
+        FloatOnTop,
         /// Window ▸ Media Information….
         MediaInformation,
         /// Help ▸ Keyboard Shortcuts.
@@ -230,6 +232,7 @@ pub struct MenuView {
     subtitle_size: u16,
     bookmarks: Vec<String>,
     equalizer: Option<String>,
+    float_on_top: bool,
 }
 
 impl MenuView {
@@ -266,6 +269,7 @@ impl MenuView {
             subtitle_size: 100,
             bookmarks: Vec::new(),
             equalizer: None,
+            float_on_top: false,
         }
     }
 
@@ -304,6 +308,13 @@ impl MenuView {
 }
 
 impl MenuView {
+    /// With Float on Top on or off.
+    #[must_use]
+    pub fn with_float_on_top(mut self, on: bool) -> Self {
+        self.float_on_top = on;
+        self
+    }
+
     /// With the equalizer preset chosen (`None`: off).
     #[must_use]
     pub fn with_equalizer(mut self, preset: Option<&str>) -> Self {
@@ -458,6 +469,9 @@ fn video_menu(view: &MenuView) -> Menu {
         MenuItem::action("Double Size", VideoSize { percent: 200 }).disabled(!view.sized),
         MenuItem::action("Fit to Screen", FitToScreen).disabled(!view.sized),
         MenuItem::action("Full Screen", FullScreen).disabled(!open),
+        // Only where the platform can keep a window on top (macOS for now).
+        #[cfg(target_os = "macos")]
+        MenuItem::action("Float on Top", FloatOnTop).checked(view.float_on_top),
         MenuItem::separator(),
         MenuItem::action("Snapshot", Snapshot).disabled(!view.sized),
         MenuItem::separator(),
@@ -773,6 +787,7 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
         h.with_core(cx, move |core, cx| core.set_audio_device(id, cx));
     });
     on!(FitToScreen, |h, a, cx| h.size_window(None, cx));
+    on!(FloatOnTop, |h, a, cx| h.with_core(cx, PlayerCore::toggle_float_on_top));
     on!(VideoSize, |h, a, cx| h.size_window(Some(a.percent), cx));
     on!(JumpToTime, |h, a, cx| h.with_core(cx, PlayerCore::ask_jump));
     on!(AbLoopPress, |h, a, cx| h.with_core(cx, PlayerCore::press_ab));

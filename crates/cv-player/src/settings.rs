@@ -41,6 +41,8 @@ pub struct PlayerSettings {
     pub audio_device: Option<String>,
     /// Text subtitles' size, in percent of their styled size (Subtitles ▸ Text Size): one of [`SUBTITLE_SIZES`].
     pub subtitle_size: u16,
+    /// Video ▸ Float on Top: the window stays above other apps' windows (where the platform can).
+    pub float_on_top: bool,
     /// Audio ▸ Equalizer: one of VLC's presets, by name; not written: off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub equalizer: Option<String>,
@@ -74,6 +76,7 @@ impl Default for PlayerSettings {
             audio_device: None,
             subtitle_size: 100,
             equalizer: None,
+            float_on_top: false,
         }
     }
 }
