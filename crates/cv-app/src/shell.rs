@@ -86,6 +86,8 @@ struct FeaturePage {
 /// The main window's root view.
 pub struct Shell {
     page: Page,
+    /// The page the keyboard was last given to (see `render`).
+    focused_for: Page,
     settings: Entity<SettingsPage>,
     pages: Vec<FeaturePage>,
     buttons: Vec<HeaderButton>,
@@ -122,6 +124,7 @@ impl Shell {
         buttons.sort_by_key(|b| b.order);
         Self {
             page: Page::Home,
+            focused_for: Page::Home,
             settings,
             pages: pages.into_iter().map(|spec| FeaturePage { spec, view: None }).collect(),
             buttons,
@@ -353,6 +356,14 @@ impl Render for Shell {
         // Every view renders in the frame the root starts: positions from earlier frames stop counting.
         #[cfg(feature = "test-hooks")]
         cv_ui::test_ids::begin_frame(window, cx);
+        // Another page took the stage: the keyboard comes here, so Esc goes back, rather than staying with what the
+        // start page had (the player's link field, hidden now), however the page was opened.
+        if self.focused_for != self.page {
+            self.focused_for = self.page;
+            if self.page != Page::Home {
+                window.focus(&self.focus, cx);
+            }
+        }
         let t = *Theme::get(cx);
         let stage = self.stage(window, cx);
         let overlays: Vec<AnyView> = self
@@ -390,7 +401,9 @@ impl Render for Shell {
             .font_family(FONT_FAMILY)
             .text_color(t.text_primary);
         let content = div().relative().flex_1().min_h_0().flex().flex_col();
-        let content = if cover.covered {
+        // On the start page the player fills the window and the header floats over it, never a band of its own
+        // (`Main.qml` overlaySlot: see-through over the player, whether or not something plays).
+        let content = if cover.covered || self.page == Page::Home {
             // The picture fills the window below the menu bar; the header floats over it, without a background.
             content
                 .child(stage.absolute().inset_0())

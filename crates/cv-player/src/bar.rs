@@ -8,8 +8,11 @@ use std::rc::Rc;
 use cv_app_api::player::{LiveState, PlayerState, SyncView};
 use cv_player_rules::format_time;
 use cv_player_rules::limits::{VOLUME_FULL, VOLUME_MAX};
+use cv_player_rules::shape::{ASPECTS, CROPS};
 use cv_ui::Tooltip;
-use cv_ui::{FONT_FAMILY, Icon, Theme, bar_button, disc_button, faded, progress_bar, text_bar_button};
+use cv_ui::{
+    FONT_FAMILY, Icon, Theme, bar_button, bar_button_showing, disc_button, faded, icon, progress_bar, text_bar_button,
+};
 use gpui::{
     AnyElement, Bounds, Context, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Pixels, StatefulInteractiveElement as _, Styled, Window, canvas, div, linear_color_stop,
@@ -17,7 +20,7 @@ use gpui::{
 };
 
 use crate::core::{Control, PlayerCore, ViewFlags};
-use crate::lists::{BUTTONS, List, speed_text};
+use crate::lists::{BUTTONS, List, shape_text, speed_text};
 use crate::playlist::Repeat;
 
 /// A slider's bounds, as last drawn (where a click lands on it).
@@ -237,6 +240,8 @@ pub struct Look<'a> {
     pub repeat: Repeat,
     /// In a room: what the room shows on the bar.
     pub room: Option<&'a SyncView>,
+    /// The caret's row shows above the bar.
+    pub more: bool,
 }
 
 /// In a room: its status line ("Waiting for Ana") and, in free play, Sync to host. Nothing when there's neither.
@@ -339,11 +344,12 @@ enum Face {
 
 /// The button that opens `list`. Its bounds go to its area each frame.
 fn list_button(look: &Look<'_>, list: List, face: Face, cx: &mut Context<PlayerCore>) -> AnyElement {
-    let label = match list {
-        List::Audio => "Audio track",
-        List::Subtitles => "Subtitles",
-        List::Speed => "Playback speed",
-        List::More | List::Aspect | List::Crop => "Record, aspect ratio and crop",
+    let label: gpui::SharedString = match list {
+        List::Audio => "Audio track".into(),
+        List::Subtitles => "Subtitles".into(),
+        List::Speed => "Playback speed".into(),
+        List::Aspect => format!("Aspect ratio · {}", shape_text(look.state.aspect, &ASPECTS)).into(),
+        List::Crop => format!("Crop · {}", shape_text(look.state.crop, &CROPS)).into(),
     };
     let id = ElementId::from(gpui::SharedString::from(format!("player-{}-button", list.name())));
     let button = match face {
@@ -437,25 +443,10 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
     let has_length = look.state.duration.is_some();
     let is_live = look.state.live.is_some();
     let wide = f32::from(window.viewport_size().width) > 700.0;
-    div()
-        .id("player-bar")
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .px(t.margin)
-        .pt(px(48.))
-        .pb(px(14.))
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(gpui::transparent_black(), 0.),
-            linear_color_stop(t.player_scrim_bottom, 1.),
-        ))
+    let row = div()
         .flex()
         .items_center()
         .gap(px(6.))
-        .font_family(FONT_FAMILY)
-        .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
         .children(previous_next(look, cx).map(|(previous, _)| previous))
         .child(play_pause(look.state, 20., cx))
         .children(previous_next(look, cx).map(|(_, next)| next))
@@ -520,7 +511,86 @@ pub fn docked(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) ->
             Control::Fullscreen,
             cx,
         ))
-        .child(list_button(look, List::More, Face::Icon(Icon::CaretUp), cx))
+        .child(more_button(look, cx));
+    div()
+        .id("player-bar")
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .px(t.margin)
+        .pt(px(48.))
+        .pb(px(14.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(gpui::transparent_black(), 0.),
+            linear_color_stop(t.player_scrim_bottom, 1.),
+        ))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .font_family(FONT_FAMILY)
+        .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
+        .children(look.more.then(|| more_row(look, cx)))
+        .child(row)
+        .into_any_element()
+}
+
+/// The caret: shows the row of buttons above the bar, or hides it, turned over while it shows (`PlayerView.qml`
+/// moreButton).
+fn more_button(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let caret = icon(Icon::CaretUp, px(20.), t.player_text);
+    let (caret, label) = if look.more {
+        let turned = gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI));
+        (caret.with_transformation(turned), "Fewer controls")
+    } else {
+        (caret, "More controls")
+    };
+    // Keyed by what it does, so its tooltip is made afresh when that changes under a pointer that stays (GPUI keeps a
+    // tooltip for as long as the pointer stays on the element); the tests' id is the wrapper's.
+    let inner = if look.more {
+        "player-more-fewer"
+    } else {
+        "player-more-more"
+    };
+    cv_ui::tracked_div("player-more-button")
+        .child(
+            bar_button_showing(inner, caret, px(20.), label, cx)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|core, _, _, cx| core.toggle_more(cx))),
+        )
+        .into_any_element()
+}
+
+/// The caret's row (`PlayerView.qml` moreRow), right-aligned above the bar: what's used now and then, kept out of the
+/// way until the caret opens it. Record (red while it does), the aspect ratio and crop lists, and Open video.
+fn more_row(look: &Look<'_>, cx: &mut Context<PlayerCore>) -> AnyElement {
+    let t = *Theme::get(cx);
+    let recording = look.state.recording.is_some();
+    let record = look.state.open.is_some().then(|| {
+        let (shown, label) = if recording {
+            (icon(Icon::RecordFill, px(20.), t.danger), "Stop recording (R)")
+        } else {
+            (icon(Icon::Record, px(20.), t.player_text), "Record (R)")
+        };
+        bar_button_showing("player-record-button", shown, px(20.), label, cx)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|core, _, window, cx| core.run(Control::Record, window, cx)))
+    });
+    div()
+        .flex()
+        .justify_end()
+        .items_center()
+        .gap(px(4.))
+        .children(record)
+        .child(list_button(look, List::Aspect, Face::Icon(Icon::FrameCorners), cx))
+        .child(list_button(look, List::Crop, Face::Icon(Icon::Crop), cx))
+        .child(
+            bar_button("player-open-button", Icon::FolderOpen, px(20.), "Open video", cx)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|core, _, window, cx| core.open_another(window, cx))),
+        )
         .into_any_element()
 }
 
@@ -636,6 +706,7 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                 .font_family(FONT_FAMILY)
                 .on_hover(cx.listener(|core, hovered: &bool, _, cx| core.bar_hovered(*hovered, cx)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(look.more.then(|| more_row(look, cx)))
                 .child(panel_title(title, cx))
                 .children(room_status(look, cx).map(|room| div().flex().justify_center().child(room)))
                 .children(panel_middle(look, cx))
@@ -677,7 +748,7 @@ pub fn floating(look: &Look<'_>, window: &Window, cx: &mut Context<PlayerCore>) 
                                 .justify_end()
                                 .gap(px(4.))
                                 .children(list_buttons(look, cx))
-                                .child(list_button(look, List::More, Face::Icon(Icon::CaretUp), cx))
+                                .child(more_button(look, cx))
                                 .child(control(
                                     "player-fullscreen",
                                     Icon::CornersIn,

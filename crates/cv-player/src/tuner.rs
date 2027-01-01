@@ -1,12 +1,14 @@
-//! VLC's Adjustments and Effects as a side panel over the picture (not a dialog: the picture stays in view while it
-//! changes): the equalizer's preamp and ten bands (Audio ▸ Equalizer…), or the picture's brightness, contrast,
-//! saturation, hue and gamma (Video ▸ Adjust Image…). Each row is a slider, with − and + for one step. The rules
-//! (ranges, steps, labels) are plain functions here, tested without a window; the values live in the core.
+//! VLC's Adjustments and Effects, in a window of its own beside the player's (the picture stays in full view while
+//! it changes): a tab for the equalizer's preamp and ten bands (Audio ▸ Equalizer…), one for the picture's
+//! brightness, contrast, saturation, hue and gamma (Video ▸ Adjust Image…). Each row is a slider, with − and + for
+//! one step. The rules (ranges, steps, labels) are plain functions here, tested without a window; the values live in
+//! the core, which owns the window ([`TunerWindow`]) and closes it with the player.
 
-use cv_ui::{FONT_FAMILY, Icon, Theme, faded, icon, progress_bar};
+use cv_ui::{ButtonKind, FONT_FAMILY, Icon, Theme, button, icon, progress_bar};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, canvas, div, px, relative,
+    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    WeakEntity, Window, canvas, div, px, relative,
 };
 
 use crate::bar::{Area, fraction};
@@ -224,63 +226,156 @@ pub fn label(row: &Row, value: f32) -> String {
     }
 }
 
-/// The panel: its title, a row per value, Reset and ×. Laid over the picture's right edge between the header (`top`)
-/// and the bar (`bottom`), as the playlist is.
-pub fn render(
-    kind: TunerKind,
-    values: &[f32],
-    areas: &[Area],
-    (top, bottom): (f32, f32),
-    cx: &mut Context<PlayerCore>,
-) -> AnyElement {
+/// The window's title.
+pub const WINDOW_TITLE: &str = "Adjustments and Effects";
+
+/// The window's content: a tab for each panel and Reset, a row per value (scrolling when the window is short), and
+/// Close.
+pub fn render(kind: TunerKind, values: &[f32], areas: &[Area], cx: &mut Context<PlayerCore>) -> AnyElement {
     let t = *Theme::get(cx);
-    let title = match kind {
-        TunerKind::Equalizer => "Equalizer",
-        TunerKind::Picture => "Adjust image",
-    };
-    let mut list = div().flex().flex_col().gap(px(10.)).px(px(14.)).pb(px(12.));
+    let mut list = div().flex().flex_col().gap(px(10.)).px(px(20.)).py(px(12.));
     for (n, (row, area)) in rows(kind).iter().zip(areas).enumerate() {
         let value = values.get(n).copied().unwrap_or(row.min);
         list = list.child(row_view(n, row, value, area, cx));
     }
     cv_ui::tracked_div("player-tuner")
-        .absolute()
-        .top(px(top))
-        .right(px(0.))
-        .bottom(px(bottom))
-        .w(px(320.))
+        .size_full()
         .flex()
         .flex_col()
-        .bg(gpui::Rgba {
-            a: 0.9,
-            ..t.player_scrim_bottom
-        })
-        .border_l_1()
-        .border_color(faded(t.player_text, 0.1))
+        .bg(t.page)
         .font_family(FONT_FAMILY)
         .text_size(t.font_small)
         .text_color(t.player_text)
-        .overflow_y_scroll()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .px(px(14.))
-                .py(px(10.))
-                .child(div().flex_1().text_size(t.font_body).child(title))
+                .gap(px(6.))
+                .px(px(16.))
+                .py(px(12.))
+                .border_b_1()
+                .border_color(t.divider)
+                .child(tab(
+                    "player-tuner-tab-equalizer",
+                    "Equalizer",
+                    TunerKind::Equalizer,
+                    kind,
+                    cx,
+                ))
+                .child(tab(
+                    "player-tuner-tab-picture",
+                    "Adjust Image",
+                    TunerKind::Picture,
+                    kind,
+                    cx,
+                ))
+                .child(div().flex_1())
                 .child(
                     small_button("player-tuner-reset", None, "Reset", cx)
                         .on_click(cx.listener(|core, _, _, cx| core.reset_tuner(cx))),
-                )
+                ),
+        )
+        .child(
+            div()
+                .id("player-tuner-rows")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .px(px(16.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(t.divider)
                 .child(
-                    small_button("player-tuner-close", Some(Icon::X), "", cx)
+                    button("player-tuner-close", "Close", None, ButtonKind::Secondary, cx)
                         .on_click(cx.listener(|core, _, _, cx| core.close_tuner(cx))),
                 ),
         )
-        .child(list)
         .into_any_element()
+}
+
+/// A tab: the panel it shows, marked while it's the one showing.
+fn tab(
+    id: &'static str,
+    label: &'static str,
+    kind: TunerKind,
+    showing: TunerKind,
+    cx: &mut Context<PlayerCore>,
+) -> gpui::Stateful<gpui::Div> {
+    let t = *Theme::get(cx);
+    let tab = cv_ui::tracked_div(id)
+        .px(px(12.))
+        .py(px(6.))
+        .rounded_full()
+        .text_size(t.font_body)
+        .cursor_pointer()
+        .child(label)
+        .on_click(cx.listener(move |core, _, _, cx| core.show_tuner(kind, cx)));
+    if kind == showing {
+        tab.bg(t.surface).text_color(t.text_primary)
+    } else {
+        tab.text_color(t.text_secondary)
+            .hover(move |s| s.bg(t.control_hover).text_color(t.text_primary))
+    }
+}
+
+/// The Adjustments and Effects window's view: the core's panel, with the drags and Esc that happen in this window
+/// passed to the core. It holds the core weakly (the core owns the window); with the core gone it shows nothing.
+pub struct TunerWindow {
+    core: WeakEntity<PlayerCore>,
+    focus: FocusHandle,
+    _changed: Option<Subscription>,
+}
+
+impl TunerWindow {
+    /// The view for `core`'s panel; redrawn when the core changes.
+    pub fn new(core: WeakEntity<PlayerCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let changed = core.upgrade().map(|core| cx.observe(&core, |_, _, cx| cx.notify()));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Self {
+            core,
+            focus,
+            _changed: changed,
+        }
+    }
+}
+
+impl Render for TunerWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-hooks")]
+        cv_ui::test_ids::begin_frame(window, cx);
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = window;
+        let panel = self.core.update(cx, |core, cx| core.tuner_panel(cx)).ok().flatten();
+        // Each passes its event to the core; a core that's gone (the player closing) has nothing to do with it, so
+        // the updates' failures below are dropped on purpose.
+        let (moved, released, escape) = (self.core.clone(), self.core.clone(), self.core.clone());
+        let released_out = self.core.clone();
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .on_mouse_move(move |e: &MouseMoveEvent, _, cx: &mut App| {
+                let _ = moved.update(cx, |core, cx| core.tuner_pointer_moved(e, cx));
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx: &mut App| {
+                let _ = released.update(cx, PlayerCore::tuner_released);
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx: &mut App| {
+                let _ = released_out.update(cx, PlayerCore::tuner_released);
+            })
+            .on_key_down(move |e: &KeyDownEvent, _, cx: &mut App| {
+                if e.keystroke.key == "escape" {
+                    let _ = escape.update(cx, PlayerCore::close_tuner);
+                }
+            })
+            .children(panel)
+    }
 }
 
 /// One row: its name and value, then −, the slider and +.

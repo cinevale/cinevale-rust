@@ -34,6 +34,7 @@ pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
         "fullscreen": ui.fullscreen,
         "remaining": ui.remaining,
         "list": ui.list.map(crate::lists::List::name),
+        "more": ui.more,
         "recording": s.recording.is_some(),
         "live": s.live.as_ref().map(|l| json!({
             "behind_ms": ms(l.behind),
@@ -201,7 +202,7 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
                     }
                     Value::Null
                 })
-                .ok_or_else(|| format!("list takes audio, subtitles, speed, more, aspect, crop or none, not {name:?}")),
+                .ok_or_else(|| format!("list takes audio, subtitles, speed, aspect, crop or none, not {name:?}")),
         },
         _ => return None,
     })

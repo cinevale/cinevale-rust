@@ -189,13 +189,21 @@ pub fn open_dialog(
                 .child("Open a video"),
         )
         .child(div().text_size(t.font_body).text_color(t.text_secondary).child(hint))
+        // As the C++ app's form (`OpenVideoForm.qml`): the file button first and centred, "or" centred under it.
         .child(
-            div().flex().child(
-                button("open-video-file", "Open video", None, ButtonKind::Secondary, cx)
+            div().flex().justify_center().child(
+                button("open-video-file", "Open video", None, ButtonKind::Primary, cx)
                     .on_click(cx.listener(|core, _, _, cx| core.ask_video_file(cx))),
             ),
         )
-        .child(div().text_size(t.font_small).text_color(t.text_secondary).child("or"))
+        .child(
+            div()
+                .flex()
+                .justify_center()
+                .text_size(t.font_small)
+                .text_color(t.text_tertiary)
+                .child("or"),
+        )
         .child(
             div()
                 .flex()

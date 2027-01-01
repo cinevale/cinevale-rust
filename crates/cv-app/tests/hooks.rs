@@ -458,6 +458,74 @@ fn play_and_seek_asked_while_opening_are_kept() {
     assert_eq!(p["paused"], false, "{p}");
 }
 
+/// Regression: Settings opened from the menu (not its header button) while the empty player's Open dialog had the
+/// keyboard left it with the player's link field, hidden then, so Esc went nowhere and Settings stayed. The shell now
+/// takes the keyboard when another page shows.
+#[test]
+fn esc_leaves_settings_however_it_was_opened() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
+    let settings = if cfg!(target_os = "macos") {
+        "Cinevale/Settings…"
+    } else {
+        "File/Settings…"
+    };
+    menu_when_ready(&mut client, settings, Duration::from_secs(5));
+    client.ok("wait", &["page==settings", "5s"]).unwrap();
+    client.ok("key", &["escape"]).unwrap();
+    client.ok("wait", &["page==home", "5s"]).unwrap();
+}
+
+/// Where element `id` is drawn: (left, top, right, bottom).
+fn edges(client: &mut Client, id: &str) -> (f64, f64, f64, f64) {
+    let b = client.ok("bounds", &[id]).unwrap();
+    let n = |k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    (n("x"), n("y"), n("x") + n("width"), n("y") + n("height"))
+}
+
+/// Whether `inner` lies within `outer` (to half a pixel).
+fn inside(inner: (f64, f64, f64, f64), outer: (f64, f64, f64, f64)) -> bool {
+    inner.0 >= outer.0 - 0.5 && inner.1 >= outer.1 - 0.5 && inner.2 <= outer.2 + 0.5 && inner.3 <= outer.3 + 0.5
+}
+
+/// Regression: a long notice (a subtitle file that isn't there) ran out of its box, the rest of the sentence and its
+/// × hanging over the seek bar. It now wraps inside the box.
+#[test]
+fn a_long_notice_stays_inside_its_box() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let _app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| p["opening"] == false);
+    client.ok("player.subfile", &[&media("no-such-file.srt")]).unwrap();
+    state_until(&mut client, Duration::from_secs(5), |s| s["toast"].is_string());
+    let (toast, message, close) = (
+        edges(&mut client, "toast"),
+        edges(&mut client, "toast-message"),
+        edges(&mut client, "toast-close"),
+    );
+    assert!(
+        inside(message, toast),
+        "the message {message:?} spills out of the notice {toast:?}"
+    );
+    assert!(
+        inside(close, toast),
+        "the × {close:?} spills out of the notice {toast:?}"
+    );
+    assert!(
+        message.2 <= close.0,
+        "the message {message:?} runs under the × {close:?}"
+    );
+}
+
 #[test]
 fn a_file_opens_paused_plays_seeks_and_stops() {
     if !has_display() {
@@ -929,20 +997,47 @@ fn the_caret_sets_the_aspect_ratio_and_crop() {
     let mut client = Client::connect(home.path(), START).unwrap();
     open_clip(&mut client);
     client.ok("hover", &["player"]).unwrap();
-    // The caret's list (Record, then the aspect ratio and crop it names) opens each list in its place.
+    // The caret opens its row above the bar (`PlayerView.qml` moreRow): Record, the aspect ratio, the crop, Open.
+    let row = [
+        "player-record-button",
+        "player-aspect-button",
+        "player-crop-button",
+        "player-open-button",
+    ];
     client.ok("click", &["player-more-button"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "more");
-    client.ok("click", &["player-more-1"]).unwrap();
+    let s = state_until(&mut client, Duration::from_secs(5), |s| {
+        s["features"]["player"]["more"] == true
+    });
+    for id in row {
+        assert!(
+            s["elements"].as_array().unwrap().iter().any(|e| e == id),
+            "{id} in the row: {s}"
+        );
+    }
+    // Each list opens above its own button.
+    client.ok("click", &["player-aspect-button"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "aspect");
     client.ok("click", &["player-aspect-2"]).unwrap();
     let p = player_until(&mut client, Duration::from_secs(5), |p| p["aspect"] == "1.33:1");
     assert!(p["list"].is_null(), "choosing closes the list: {p}");
-    client.ok("click", &["player-more-button"]).unwrap();
-    player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "more");
-    client.ok("click", &["player-more-2"]).unwrap();
+    assert_eq!(p["more"], true, "the row stays open");
+    client.ok("click", &["player-crop-button"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["list"] == "crop");
     client.ok("click", &["player-crop-7"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["crop"] == "2.39:1");
+    // The caret closes the row again.
+    client.ok("click", &["player-more-button"]).unwrap();
+    let s = state_until(&mut client, Duration::from_secs(5), |s| {
+        s["features"]["player"]["more"] == false
+    });
+    assert!(
+        !s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-aspect-button"),
+        "the row's gone: {s}"
+    );
     // Default undoes each.
     client.ok("player.list", &["aspect"]).unwrap();
     client.ok("click", &["player-aspect-0"]).unwrap();
@@ -2347,6 +2442,16 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     });
     menu_when_ready(&mut client, "Video/Adjust Image…", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["tuner"] == "picture");
+    // In a window of its own, as VLC's Adjustments and Effects, not over the picture.
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "player-tuner-saturation")
+    });
+    let panel = client.ok("bounds", &["player-tuner"]).unwrap();
+    assert_eq!(panel["main_window"], false, "the panel is over the picture: {panel}");
     client.ok("drag", &["player-tuner-saturation", "-600", "0"]).unwrap();
     client.ok("click", &["player-tuner-brightness-up"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| {
@@ -2362,6 +2467,16 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
         adjust_is(p, [1.0, 1.0, 1.0, 0.0, 1.0])
     });
     client.ok("click", &["player-tuner-close"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        !s["elements"].as_array().unwrap().iter().any(|e| e == "player-tuner")
+    });
+    // Opened again, Esc in its own window closes it too.
+    menu_when_ready(&mut client, "Video/Adjust Image…", Duration::from_secs(5));
+    state_until(&mut client, Duration::from_secs(5), |s| {
+        s["elements"].as_array().unwrap().iter().any(|e| e == "player-tuner")
+    });
+    client.ok("key", &["escape", "player-tuner"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());

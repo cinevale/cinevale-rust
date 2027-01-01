@@ -209,6 +209,11 @@ fn run_app(boot: Boot, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1024.0), px(640.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Maximized(bounds)),
+        // The app's name in the title bar, as the C++ app's window (`Main.qml` title).
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("Cinevale".into()),
+            ..Default::default()
+        }),
         // GPUI caps unfocused windows at ~30 fps; video must keep the display's rate.
         inactive_frame_interval: None,
         ..WindowOptions::default()

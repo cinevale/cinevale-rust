@@ -140,6 +140,8 @@ pub struct Ui {
     pub remaining: bool,
     /// The list open over the bar.
     pub list: Option<List>,
+    /// The caret's row of buttons shows above the bar.
+    pub more: bool,
     /// The dialog showing: `open` or `error`.
     pub dialog: Option<&'static str>,
     /// Why the Open dialog's last try failed.
@@ -252,6 +254,8 @@ pub struct PlayerCore {
     list: Option<List>,
     /// Each list button's bounds, by [`List::anchor`].
     list_areas: [Area; BUTTONS],
+    /// The caret's second row (record, aspect ratio, crop, open) shows above the bar (`PlayerView.qml` moreOpen).
+    more_open: bool,
     /// Waiting for the subtitle file dialog; dropped (cancelled) with the core or a new open.
     subtitle_prompt: Option<Task<()>>,
     /// The subtitle track that couldn't be read, already told to the user (told once per track).
@@ -303,6 +307,12 @@ pub struct PlayerCore {
     tuner: Option<crate::tuner::TunerKind>,
     tuner_areas: [bar::Area; 11],
     tuner_drag: Option<usize>,
+    /// The Adjustments and Effects window while it's open (the core owns it: it closes with the panel), and whether
+    /// one is being opened (a second request then waits for it instead of opening another).
+    tuner_window: Option<gpui::WindowHandle<crate::tuner::TunerWindow>>,
+    tuner_opening: bool,
+    /// Waits for that window to open (cancelled with the core).
+    tuner_open: Option<Task<()>>,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
     /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
@@ -452,6 +462,7 @@ impl PlayerCore {
             on_top_applied: None,
             list: None,
             list_areas: Default::default(),
+            more_open: false,
             subtitle_prompt: None,
             subtitle_failed: None,
             dialogs: Dialogs::new(cx),
@@ -484,6 +495,9 @@ impl PlayerCore {
             tuner: None,
             tuner_areas: Default::default(),
             tuner_drag: None,
+            tuner_window: None,
+            tuner_opening: false,
+            tuner_open: None,
             snapshot_task: None,
             subtitle_delay: 0,
             audio_delay: 0,
@@ -804,20 +818,22 @@ impl PlayerCore {
         self.refresh_menus_if_changed(cx);
     }
 
-    /// The Equalizer or Adjust Image panel and the playlist, down the picture's right edge: between the shell's header
-    /// and the bar while they show (their heights with padding).
-    fn side_panels(&self, shown: bool, cx: &mut Context<Self>) -> (Option<AnyElement>, Option<AnyElement>) {
+    /// The playlist, down the picture's right edge: between the shell's header and the bar while they show (their
+    /// heights with padding).
+    fn playlist_panel(&self, shown: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let top = if shown && !self.fullscreen { 72. } else { 0. };
         let bottom = if shown { 72. } else { 0. };
-        let tuner = self.tuner.map(|kind| {
-            let values = self.tuner_values(kind);
-            crate::tuner::render(kind, &values, &self.tuner_areas, (top, bottom), cx)
-        });
-        let playlist = self
-            .view
+        self.view
             .playlist
-            .then(|| crate::panel::render(&self.playlist, top, bottom, cx));
-        (tuner, playlist)
+            .then(|| crate::panel::render(&self.playlist, top, bottom, cx))
+    }
+
+    /// The Adjustments and Effects window's content, while a panel shows.
+    pub(crate) fn tuner_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.tuner.map(|kind| {
+            let values = self.tuner_values(kind);
+            crate::tuner::render(kind, &values, &self.tuner_areas, cx)
+        })
     }
 
     /// Notes the window the player draws in, and gives it Float on Top when that changed.
@@ -893,13 +909,75 @@ impl PlayerCore {
     pub(crate) fn toggle_tuner(&mut self, kind: crate::tuner::TunerKind, cx: &mut Context<Self>) {
         self.tuner = if self.tuner == Some(kind) { None } else { Some(kind) };
         self.tuner_drag = None;
+        self.sync_tuner_window(cx);
         cx.notify();
     }
 
-    /// The panel's ×, or Esc.
+    /// A tab of the window: its panel (the window stays).
+    pub(crate) fn show_tuner(&mut self, kind: crate::tuner::TunerKind, cx: &mut Context<Self>) {
+        if self.tuner != Some(kind) {
+            self.tuner = Some(kind);
+            self.tuner_drag = None;
+            cx.notify();
+        }
+    }
+
+    /// The window's Close, or Esc (in either window).
     pub(crate) fn close_tuner(&mut self, cx: &mut Context<Self>) {
         self.tuner = None;
         self.tuner_drag = None;
+        self.sync_tuner_window(cx);
+        cx.notify();
+    }
+
+    /// Opens, brings forward or closes the Adjustments and Effects window to match the panel showing. Deferred: a
+    /// window can't open or close in the middle of another's update.
+    fn sync_tuner_window(&mut self, cx: &mut Context<Self>) {
+        match (self.tuner.is_some(), self.tuner_window) {
+            (true, None) if !self.tuner_opening => {
+                self.tuner_opening = true;
+                let core = cx.weak_entity();
+                cx.defer(move |cx| open_tuner_window(&core, cx));
+            }
+            (true, Some(handle)) => cx.defer(move |cx| {
+                // Gone already (closed by hand this moment): the close callback has cleared it.
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }),
+            (false, Some(handle)) => {
+                self.tuner_window = None;
+                cx.defer(move |cx| close_window(handle.into(), cx));
+            }
+            _ => {}
+        }
+    }
+
+    /// The window opened (`Some`) or couldn't (`None`): kept, or the panel closes, said to the user.
+    fn tuner_window_opened(
+        &mut self,
+        handle: Option<gpui::WindowHandle<crate::tuner::TunerWindow>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tuner_opening = false;
+        match handle {
+            // Closed again while it opened: it goes.
+            Some(handle) if self.tuner.is_none() => cx.defer(move |cx| close_window(handle.into(), cx)),
+            Some(handle) => self.tuner_window = Some(handle),
+            None => {
+                self.tuner = None;
+                cv_app_api::notify_user(
+                    "Couldn't open the Adjustments and Effects window. Try again from the Audio or Video menu.",
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// The user closed the window (its title bar's button).
+    fn tuner_window_closed(&mut self, cx: &mut Context<Self>) {
+        self.tuner = None;
+        self.tuner_drag = None;
+        self.tuner_window = None;
         cx.notify();
     }
 
@@ -2592,6 +2670,7 @@ impl PlayerCore {
             fullscreen: self.fullscreen,
             remaining: self.remaining,
             list: self.list,
+            more: self.more_open,
             dialog: self.dialogs.showing(),
             dialog_error: (self.dialogs.open.error())
                 .or_else(|| self.dialogs.jump.error())
@@ -2621,6 +2700,8 @@ impl PlayerCore {
                     core.list.is_some() || core.seek_drag.is_some() || core.volume_drag,
                 ) {
                     core.controls = false;
+                    // The caret's row goes with them (`PlayerView.qml`: onControlsShownChanged).
+                    core.more_open = false;
                     // The pointer goes with them, over the full player (`PlayerView.qml:175-179`); a move brings both.
                     if core.state.mode == PlayerMode::Full {
                         cx.hide_cursor_until_mouse_moves();
@@ -2639,6 +2720,16 @@ impl PlayerCore {
         }
     }
 
+    /// The caret: shows the row of buttons above the bar, or hides it (and a list opened from it).
+    pub(crate) fn toggle_more(&mut self, cx: &mut Context<Self>) {
+        self.more_open = !self.more_open;
+        if !self.more_open && matches!(self.list, Some(List::Aspect | List::Crop)) {
+            self.list = None;
+        }
+        self.wake(cx);
+        cx.notify();
+    }
+
     /// Opens `list` over the bar, or closes it if it's the one open.
     pub(crate) fn toggle_list(&mut self, list: Option<List>, cx: &mut Context<Self>) {
         self.list = if self.list == list { None } else { list };
@@ -2655,7 +2746,7 @@ impl PlayerCore {
     }
 
     /// A row was chosen: the list closes first, then the choice runs (`PlayerView.qml:393-394`).
-    pub(crate) fn pick(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick(&mut self, pick: Pick, _window: &mut Window, cx: &mut Context<Self>) {
         self.close_list(cx);
         let result = match pick {
             Pick::Audio(id) => self.select_audio(id, cx),
@@ -2667,15 +2758,6 @@ impl PlayerCore {
             }
             Pick::Crop(shape) => {
                 self.set_crop(shape, cx);
-                Ok(())
-            }
-            Pick::Record => {
-                self.run(Control::Record, window, cx);
-                Ok(())
-            }
-            Pick::Open(list) => {
-                self.list = Some(list);
-                self.wake(cx);
                 Ok(())
             }
             Pick::SubtitleFile => {
@@ -2767,6 +2849,9 @@ impl PlayerCore {
                     self.stop_recording(cx);
                 } else if let Err(e) = self.start_recording(cx) {
                     cv_app_api::notify_user(e.what, cx);
+                } else {
+                    // Recording: the REC badge takes the row's place (`PlayerView.qml`: onRecordingChanged).
+                    self.more_open = false;
                 }
             }
             Control::Previous => self.play_previous(cx),
@@ -2815,13 +2900,25 @@ impl PlayerCore {
         self.send_later(cx);
     }
 
-    fn pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+    /// The pointer moved in the Adjustments and Effects window: a slider being dragged follows it.
+    pub(crate) fn tuner_pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let (Some(n), Some(kind)) = (self.tuner_drag, self.tuner)
             && let (Some(row), Some(area)) = (crate::tuner::rows(kind).get(n), self.tuner_areas.get(n))
         {
             let value = crate::tuner::value_at(row, bar::fraction(area, e.position.x));
             self.set_tuner_value(n, value, false, cx);
         }
+    }
+
+    /// The button came up in the Adjustments and Effects window: a slider's drag ends; the equalizer's values are
+    /// saved once, then.
+    pub(crate) fn tuner_released(&mut self, cx: &mut Context<Self>) {
+        if self.tuner_drag.take().is_some() && self.tuner == Some(crate::tuner::TunerKind::Equalizer) {
+            self.save_player_settings("the equalizer", cx);
+        }
+    }
+
+    fn pointer_moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.seek_drag.is_some() {
             self.seek_drag = Some(bar::fraction(&self.seek_area, e.position.x));
             cx.notify();
@@ -2834,10 +2931,6 @@ impl PlayerCore {
 
     fn released(&mut self, cx: &mut Context<Self>) {
         self.volume_drag = false;
-        // The equalizer's values are saved once, when its drag ends.
-        if self.tuner_drag.take().is_some() && self.tuner == Some(crate::tuner::TunerKind::Equalizer) {
-            self.save_player_settings("the equalizer", cx);
-        }
         if let Some(at) = self.seek_drag.take()
             && let Some(length) = self.state.duration
         {
@@ -3190,6 +3283,7 @@ impl Render for PlayerCore {
                 seek_area: &self.seek_area,
                 volume_area: &self.volume_area,
                 list_areas: &self.list_areas,
+                more: self.more_open,
                 view: self.view,
                 random: self.playlist.random(),
                 repeat: self.playlist.repeat(),
@@ -3209,7 +3303,7 @@ impl Render for PlayerCore {
                 cx,
             )
         });
-        let (tuner, playlist) = self.side_panels(controls.is_some(), cx);
+        let playlist = self.playlist_panel(controls.is_some(), cx);
         self.send_later(cx);
         cv_ui::tracked_div("player")
             .key_context("Player")
@@ -3247,16 +3341,74 @@ impl Render for PlayerCore {
                     .map(|(_, card)| crate::pause::render(card, cx)),
             )
             .children(playlist)
-            .children(tuner)
             .children(controls)
             .children(
                 self.recording_for()
+                    // Not over the caret's row (`PlayerView.qml`: hidden while moreOpen).
+                    .filter(|_| !(self.more_open && self.controls && self.showing()))
                     .map(|t| bar::rec_badge(t, self.controls && self.showing(), cx)),
             )
             .children(list)
             .children(dialog)
             .into_any_element()
     }
+}
+
+/// Opens the Adjustments and Effects window for `core`; a task the core owns tells it how that went, and the window
+/// tells it when the user closes it.
+fn open_tuner_window(core: &gpui::WeakEntity<PlayerCore>, cx: &mut App) {
+    // Tall enough for the equalizer's eleven rows without scrolling; shorter screens scroll them.
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(420.), px(840.)), cx);
+    let options = gpui::WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(crate::tuner::WINDOW_TITLE.into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(gpui::size(px(360.), px(400.))),
+        ..gpui::WindowOptions::default()
+    };
+    let view_core = core.clone();
+    let opening = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| crate::tuner::TunerWindow::new(view_core, window, cx))
+    });
+    // The player may have gone meanwhile (quitting): the window, if it opens, goes with the app.
+    let _ = core.update(cx, |core, cx| {
+        core.tuner_open = Some(cx.spawn(async move |this, cx| {
+            let handle = match opening.await {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    log::warn!("player: the Adjustments and Effects window didn't open: {e:#}");
+                    None
+                }
+            };
+            if let Some(handle) = handle {
+                let closed = this.clone();
+                // Just opened: it's there to update.
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.on_window_should_close(cx, move |window, cx| {
+                        #[cfg(feature = "test-hooks")]
+                        cv_ui::test_ids::forget_window(window.window_handle().window_id(), cx);
+                        #[cfg(not(feature = "test-hooks"))]
+                        let _ = window;
+                        // The player may have gone first (quitting): nothing to tell it then.
+                        let _ = closed.update(cx, PlayerCore::tuner_window_closed);
+                        true
+                    });
+                });
+            }
+            // The core is alive: this task is its own, dropped with it.
+            let _ = this.update(cx, |core, cx| core.tuner_window_opened(handle, cx));
+        }));
+    });
+}
+
+/// Closes a window the player opened.
+fn close_window(handle: gpui::AnyWindowHandle, cx: &mut App) {
+    #[cfg(feature = "test-hooks")]
+    cv_ui::test_ids::forget_window(handle.window_id(), cx);
+    // Already gone (closed by hand): nothing to close.
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
 }
 
 /// Why lumina decodes in software, as a key Media Information words for the user (`info::decoding`).

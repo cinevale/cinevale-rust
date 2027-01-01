@@ -259,7 +259,7 @@ impl Render for Toasts {
             .flex()
             .justify_center()
             .child(
-                div()
+                crate::tracked_div("toast")
                     .flex()
                     .flex_row()
                     .items_center()
@@ -277,7 +277,13 @@ impl Render for Toasts {
                     .font_family(FONT_FAMILY)
                     .text_size(t.font_body)
                     .font_weight(FontWeight::NORMAL)
-                    .child(toast.message)
+                    // Takes what's left beside the buttons and wraps there, so a long notice stays inside the box.
+                    .child(
+                        crate::tracked_div("toast-message")
+                            .flex_1()
+                            .min_w_0()
+                            .child(toast.message),
+                    )
                     .children(action)
                     .child(
                         icon_button("toast-close", Icon::X, IconButtonSize::Normal, "Close", cx).on_click(cx.listener(

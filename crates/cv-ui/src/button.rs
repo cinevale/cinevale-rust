@@ -121,8 +121,21 @@ pub fn bar_button(
     label: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
-    let t = Theme::get(cx);
-    let hover = t.player_control_hover;
+    let shown = icon(which, glyph, Theme::get(cx).player_text);
+    bar_button_showing(id, shown, glyph, label, cx)
+}
+
+/// A [`bar_button`] showing `shown`, an icon `glyph` big the caller coloured or turned (the record button's red,
+/// the caret turned over while its row shows).
+#[must_use]
+pub fn bar_button_showing(
+    id: impl Into<ElementId>,
+    shown: Svg,
+    glyph: Pixels,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let hover = Theme::get(cx).player_control_hover;
     tracked_div(id)
         .size(glyph + px(14.))
         .flex()
@@ -131,7 +144,7 @@ pub fn bar_button(
         .rounded_full()
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .child(icon(which, glyph, t.player_text))
+        .child(shown)
         .named(label)
 }
 
