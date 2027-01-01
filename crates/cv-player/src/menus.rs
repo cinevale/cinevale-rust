@@ -279,6 +279,8 @@ pub struct MenuView {
     float_on_top: bool,
     video_tracks: Vec<(usize, String)>,
     video_track: Option<usize>,
+    /// The source's programs (a recording of several channels): each one's number and video stream.
+    programs: Vec<(usize, usize)>,
     deinterlace: crate::settings::DeinterlaceMode,
 }
 
@@ -320,6 +322,7 @@ impl MenuView {
             float_on_top: false,
             video_tracks: Vec::new(),
             video_track: None,
+            programs: Vec::new(),
             deinterlace: crate::settings::DeinterlaceMode::Auto,
         }
     }
@@ -387,6 +390,13 @@ impl MenuView {
             .collect();
         self.video_track = playing;
         self.deinterlace = deinterlace;
+        self
+    }
+
+    /// With the source's programs (those with a video: one plays by opening again on it, its sound with it).
+    #[must_use]
+    pub fn with_programs(mut self, programs: &[gpui_video::Program]) -> Self {
+        self.programs = programs.iter().filter_map(|p| Some((p.number, p.video?))).collect();
         self
     }
 
@@ -502,6 +512,17 @@ fn video_track_menu(view: &MenuView) -> MenuItem {
             MenuItem::action(name.clone(), SelectVideo { index: *index }).checked(view.video_track == Some(*index))
         })),
     )
+}
+
+/// Playback ▸ Program (VLC's): a recording's channels, the one playing checked; greyed with one or none.
+fn program_menu(view: &MenuView) -> MenuItem {
+    if view.programs.len() < 2 {
+        return MenuItem::action("Program", SelectVideo { index: 0 }).disabled(true);
+    }
+    MenuItem::submenu(Menu::new("Program").items(view.programs.iter().map(|(number, video)| {
+        MenuItem::action(format!("Program {number}"), SelectVideo { index: *video })
+            .checked(view.video_track == Some(*video))
+    })))
 }
 
 /// Video ▸ Deinterlace: VLC's Off, Automatic and On.
@@ -747,6 +768,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
                 .checked(view.ab.0)
                 .disabled(!open || view.live),
             MenuItem::separator(),
+            program_menu(view),
             chapter_menu(view),
             MenuItem::action("Previous Chapter", PreviousChapter).disabled(view.chapters.is_empty()),
             MenuItem::action("Next Chapter", NextChapter).disabled(view.chapters.is_empty()),
@@ -766,6 +788,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
         ]),
         Menu::new("Window").items([
             MenuItem::action("Media Information…", MediaInformation).disabled(!open),
+            MenuItem::action("Messages…", ShowMessages),
             MenuItem::action("Playlist…", ShowPlaylist).checked(view.view.playlist),
         ]),
         Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", KeyboardShortcuts)]),

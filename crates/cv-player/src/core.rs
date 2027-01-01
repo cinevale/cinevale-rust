@@ -767,6 +767,7 @@ impl PlayerCore {
                 self.video.as_ref().and_then(|v| v.read(cx).player().video_track()),
                 self.settings.deinterlace,
             )
+            .with_programs(self.video.as_ref().map_or(&[][..], |v| v.read(cx).player().programs()))
             .with_extras(&self.chapters, self.state.position, self.ab)
             .with_bookmarks(self.bookmarks.list())
     }

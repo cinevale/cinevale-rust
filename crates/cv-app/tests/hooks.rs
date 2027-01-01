@@ -2518,6 +2518,71 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Playback ▸ Program: a recording of two channels plays the second chosen, its picture and its sound.
+#[test]
+fn a_program_of_a_recording_is_chosen_from_the_menu() {
+    if !has_display() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ts = dir.path().join("two.ts");
+    let built = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=320x240:r=25:d=6",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=25:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=6",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=880:d=6",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-map",
+            "2:a",
+            "-map",
+            "3:a",
+        ])
+        .args(["-c:v", "libx264", "-c:a", "aac", "-program", "title=One:st=0:st=2"])
+        .args(["-program", "title=Two:st=1:st=3", "-f", "mpegts"])
+        .arg(&ts)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !built {
+        eprintln!("SKIPPED: ffmpeg can't make the recording");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[ts.to_str().unwrap()]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| p["video_size"] == "320x240");
+    menu_when_ready(&mut client, "Playback/Program/Program 2", Duration::from_secs(10));
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["video_size"] == "160x120" && p["audio_tracks"].as_array().is_some_and(|a| a.len() == 1)
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 /// Window ▸ Messages (VLC's Tools ▸ Messages): a window of the app's recent log lines; Copy copies them; Esc closes it.
 #[test]
 fn the_messages_window_shows_the_log_and_copies_it() {
