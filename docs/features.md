@@ -45,7 +45,9 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
 - A stream with more than one quality (HLS) shows a quality button on the bar with the quality playing ("720p"); its
   list has Auto (chosen from the connection) and each quality, best first ("2160p (4K)", "1440p (2K)", "1080p"…). The
   choice is this viewer's own (never sent to a room) and lasts for this open. Sizes the stream's playlist declares are
-  used for qualities not yet played.
+  used for qualities not yet played. MPEG-TS and fMP4 segments, AES-128 encrypted ones, and sound in renditions of
+  its own (each language an audio track; a recording keeps them all) open quickly through lumina's own HLS; byte
+  ranges, other encryption and subtitle renditions go through FFmpeg's, slower to open.
 - The bar's caret (More controls) opens a row of buttons above it: Record, Aspect ratio and Crop (each with VLC's
   list) and Open video; the caret again (Fewer controls) or the controls hiding closes it, and so does starting a
   recording (the REC badge takes its place).
