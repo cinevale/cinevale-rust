@@ -126,7 +126,15 @@ pub fn notify_user(message: impl Into<gpui::SharedString>, cx: &mut gpui::App) {
     cx.default_global::<Notices>().0.push(cv_ui::Toast {
         message: message.into(),
         action: None,
+        kind: None,
     });
+}
+
+/// Shows `message` as a running notice of `kind` (a delay, a level): it replaces the last one of that kind at once.
+pub fn notify_user_as(kind: &'static str, message: impl Into<gpui::SharedString>, cx: &mut gpui::App) {
+    cx.default_global::<Notices>()
+        .0
+        .push(cv_ui::Toast::of_kind(kind, message));
 }
 
 /// Shows `message` as a toast with a button labelled `label` that runs `run` (the toast closes after).

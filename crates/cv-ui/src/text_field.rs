@@ -189,6 +189,13 @@ impl TextField {
         cx.notify();
     }
 
+    /// Replaces the text with all of it selected, so typing replaces it (a field holding a suggestion).
+    pub fn set_text_selected(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buffer.set_text(text);
+        self.buffer.select_all();
+        cx.notify();
+    }
+
     fn edited(&mut self, before: &str, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus);
         if before != self.buffer.text() {

@@ -244,6 +244,8 @@ pub struct PlayerCore {
     fullscreen: bool,
     /// Take the keyboard at the next draw (a new open in the full player).
     wants_focus: bool,
+    /// The window the player draws in (the last draw's), for the menus' window sizes.
+    window: Option<gpui::AnyWindowHandle>,
     /// The pick list open over the bar.
     list: Option<List>,
     /// Each list button's bounds, by [`List::anchor`].
@@ -409,6 +411,7 @@ impl PlayerCore {
             fullscreen_asked: false,
             fullscreen: false,
             wants_focus: false,
+            window: None,
             list: None,
             list_areas: Default::default(),
             subtitle_prompt: None,
@@ -693,6 +696,11 @@ impl PlayerCore {
     pub(crate) fn set_settings(&mut self, settings: PlayerSettings) {
         gpui_video::set_preferred_output_device(settings.audio_device.clone());
         self.settings = settings;
+    }
+
+    /// The window the player draws in, once it has drawn.
+    pub(crate) fn window(&self) -> Option<gpui::AnyWindowHandle> {
+        self.window
     }
 
     /// The player's settings now.
@@ -1730,7 +1738,7 @@ impl PlayerCore {
         .clamp(-gpui_video::MAX_SUBTITLE_DELAY_MS, gpui_video::MAX_SUBTITLE_DELAY_MS);
         self.subtitle_delay = delay;
         self.with_player(cx, |p| p.set_subtitle_delay(delay));
-        cv_app_api::notify_user(subtitle_delay_text(delay), cx);
+        cv_app_api::notify_user_as("subtitle delay", subtitle_delay_text(delay), cx);
     }
 
     /// The subtitle delay, in ms.
@@ -1775,7 +1783,9 @@ impl PlayerCore {
             return;
         }
         let now = cv_player_rules::format_time(self.state.position.as_secs_f64());
-        self.dialogs.jump_field.update(cx, |field, cx| field.set_text(&now, cx));
+        self.dialogs
+            .jump_field
+            .update(cx, |field, cx| field.set_text_selected(&now, cx));
         self.dialogs.jump.open();
         self.dialogs.focus_jump = true;
         cx.notify();
@@ -1815,6 +1825,8 @@ impl PlayerCore {
         }
         self.dialogs.info_kind = kind;
         self.dialogs.info.open();
+        // The player takes the keyboard for Esc: opened from the menu, nothing may have it.
+        self.wants_focus = true;
         cx.notify();
     }
 
@@ -2190,7 +2202,9 @@ impl PlayerCore {
             remaining: self.remaining,
             list: self.list,
             dialog: self.dialogs.showing(),
-            dialog_error: self.dialogs.open.error().map(ToString::to_string),
+            dialog_error: (self.dialogs.open.error())
+                .or_else(|| self.dialogs.jump.error())
+                .map(ToString::to_string),
             finishing: self.finishing.len(),
             link: self.dialogs.link.read(cx).text().to_owned(),
         }
@@ -2742,6 +2756,7 @@ impl PlayerCore {
 
 impl Render for PlayerCore {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window = Some(window.window_handle());
         self.ask_decoding(window, cx);
         self.sync(cx);
         if std::mem::take(&mut self.fullscreen_asked) {

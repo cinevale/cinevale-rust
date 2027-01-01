@@ -52,6 +52,7 @@ pub const TITLE_MIN_WIDTH: f32 = 900.;
 pub fn bind_keys(cx: &mut App) {
     // In the Shell context, not none: a binding without one outranks every view's own Esc (the player's dialogs).
     cx.bind_keys([KeyBinding::new("escape", Back, Some("Shell"))]);
+    crate::menu_bar::bind_keys(cx);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),

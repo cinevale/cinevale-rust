@@ -171,27 +171,32 @@ impl PlayerHandle {
         reason = "video sizes and percents are far below f32's exact range"
     )]
     pub fn size_window(&self, percent: Option<u32>, cx: &mut App) {
-        let Some((width, height)) = self.core.read(cx).state().video_size else {
+        let core = self.core.read(cx);
+        // The player's own window: the active one is none while another app is in front (a menu run from a test).
+        let (Some((width, height)), Some(window)) = (core.state().video_size, core.window()) else {
             return;
         };
-        let Some(window) = cx.active_window() else {
-            return;
-        };
-        // The window may have closed meanwhile; nothing to size then.
-        let _ = window.update(cx, |_, window, _| {
-            if window.is_fullscreen() {
-                return;
-            }
-            match percent {
-                // Physical pixels: a "normal" picture is one video pixel per screen pixel.
-                Some(percent) => {
-                    let scale = window.scale_factor().max(1.0) * 100.0 / percent as f32;
-                    window.resize(gpui::size(
-                        gpui::px(width as f32 / scale),
-                        gpui::px(height as f32 / scale),
-                    ));
+        // After the action: a menu's action runs while its window is being updated, and a nested update fails.
+        cx.defer(move |cx| {
+            let sized = window.update(cx, |_, window, _| {
+                if window.is_fullscreen() {
+                    return;
                 }
-                None => window.zoom_window(),
+                match percent {
+                    // Physical pixels: a "normal" picture is one video pixel per screen pixel.
+                    Some(percent) => {
+                        let scale = window.scale_factor().max(1.0) * 100.0 / percent as f32;
+                        window.resize(gpui::size(
+                            gpui::px(width as f32 / scale),
+                            gpui::px(height as f32 / scale),
+                        ));
+                    }
+                    None => window.zoom_window(),
+                }
+            });
+            if let Err(e) = sized {
+                // The window closed meanwhile: nothing to size.
+                log::debug!("player: window size: {e}");
             }
         });
     }

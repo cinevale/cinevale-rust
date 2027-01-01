@@ -27,6 +27,9 @@ pub struct Toast {
     pub message: SharedString,
     /// Its button, if any: the label and what a click runs (the toast closes after).
     pub action: Option<(SharedString, ToastRun)>,
+    /// A running notice's kind ("subtitle delay"): a newer one of the same kind takes its place at once, as VLC's
+    /// on-screen notices do, instead of queueing behind it.
+    pub kind: Option<&'static str>,
 }
 
 /// What a toast's button runs.
@@ -42,6 +45,16 @@ impl Toast {
         Self {
             message: message.into(),
             action: Some((label.into(), Rc::new(run))),
+            kind: None,
+        }
+    }
+
+    /// A running notice of `kind`: it replaces one of the same kind showing or waiting.
+    pub fn of_kind(kind: &'static str, message: impl Into<SharedString>) -> Self {
+        Self {
+            message: message.into(),
+            action: None,
+            kind: Some(kind),
         }
     }
 }
@@ -58,13 +71,18 @@ impl std::fmt::Debug for Toast {
         f.debug_struct("Toast")
             .field("message", &self.message)
             .field("action", &self.action.as_ref().map(|(l, _)| l))
+            .field("kind", &self.kind)
             .finish()
     }
 }
 
 impl From<SharedString> for Toast {
     fn from(message: SharedString) -> Self {
-        Self { message, action: None }
+        Self {
+            message,
+            action: None,
+            kind: None,
+        }
     }
 }
 
@@ -99,9 +117,21 @@ impl ToastQueue {
         }
     }
 
-    /// Adds a message. The same message as the one showing, or the last waiting, isn't repeated.
+    /// Adds a message. The same message as the one showing, or the last waiting, isn't repeated; one of a kind
+    /// showing or waiting is replaced (showing, it starts its time again).
     pub fn push(&mut self, message: impl Into<Toast>, now: Instant) {
         let message = message.into();
+        if let Some(kind) = message.kind {
+            if let Some((showing, since)) = self.showing.as_mut().filter(|(m, _)| m.kind == Some(kind)) {
+                *showing = message;
+                *since = now;
+                return;
+            }
+            if let Some(waiting) = self.waiting.iter_mut().find(|m| m.kind == Some(kind)) {
+                *waiting = message;
+                return;
+            }
+        }
         let repeat = self.showing.as_ref().is_some_and(|(m, _)| *m == message) && self.waiting.is_empty()
             || self.waiting.back() == Some(&message);
         if repeat {
@@ -267,6 +297,24 @@ mod tests {
     use super::*;
 
     const FIVE: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_running_notice_replaces_its_kind_instead_of_queueing() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        let mut q = ToastQueue::new(FIVE);
+        q.push(Toast::of_kind("delay", "Subtitles 50 ms later"), t0);
+        q.push(Toast::of_kind("delay", "Subtitles 100 ms later"), later);
+        assert_eq!(q.current().map(AsRef::as_ref), Some("Subtitles 100 ms later"));
+        assert_eq!(q.waiting.len(), 0);
+        assert!(!q.tick(t0 + FIVE), "its time started again");
+        // Waiting behind another message, it's replaced where it waits.
+        q.push("Saved.", later);
+        q.push(Toast::of_kind("other", "Speed 1.5×"), later);
+        q.push(Toast::of_kind("other", "Speed 2×"), later);
+        assert_eq!(q.waiting.len(), 2);
+        assert_eq!(q.waiting.back().map(|t| t.message.as_ref()), Some("Speed 2×"));
+    }
 
     #[test]
     fn a_toast_keeps_its_button_and_a_button_makes_it_a_different_toast() {

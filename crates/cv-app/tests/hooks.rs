@@ -790,6 +790,15 @@ fn f_makes_the_player_full_screen_with_the_floating_panel() {
 }
 
 /// The toast showing, waiting up to `limit` for one that contains `part`.
+/// Runs the menu item at `path` once it can act: the menus are rebuilt a draw after the state they show changes.
+fn menu_when_ready(client: &mut Client, path: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while client.call("menu", &[path]).unwrap().is_err() {
+        assert!(Instant::now() < deadline, "{path} didn't become available in {limit:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn toast_until(client: &mut Client, part: &str, limit: Duration) -> String {
     let deadline = Instant::now() + limit;
     loop {
@@ -1688,35 +1697,39 @@ fn the_menu_bar_drives_the_player_and_shows_its_state() {
         client.call("menu", &["File/Close"]).unwrap().is_err(),
         "greyed with nothing open"
     );
-    client.ok("menu", &["File/Open Link…"]).unwrap();
+    menu_when_ready(&mut client, "File/Open Link…", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "open");
     client.ok("key", &["escape"]).unwrap();
     client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["opening"] == false && p["audio_tracks"].as_array().is_some_and(|a| a.len() == 2)
     });
-    client.ok("menu", &["Playback/Play"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Play", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
-    client.ok("menu", &["Playback/Pause"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Pause", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == true);
-    client.ok("menu", &["Playback/Playback Speed/1.5×"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Playback Speed/1.5×", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 1.5);
-    client.ok("menu", &["Playback/Playback Speed/Faster"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Playback Speed/Faster", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 2.0);
-    client.ok("menu", &["Audio/Mute"]).unwrap();
+    menu_when_ready(&mut client, "Audio/Mute", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["muted"] == true);
-    client.ok("menu", &["Audio/Audio Track/fr · High tone"]).unwrap();
+    menu_when_ready(&mut client, "Audio/Audio Track/fr · High tone", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| {
         p["audio"].as_str().is_some_and(|a| a.contains("High tone"))
     });
-    client.ok("menu", &["Video/Aspect Ratio/4:3"]).unwrap();
+    menu_when_ready(&mut client, "Video/Aspect Ratio/4:3", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["aspect"] == "1.33:1");
-    client.ok("menu", &["Subtitles/Subtitle Track/eng · Embedded"]).unwrap();
+    menu_when_ready(
+        &mut client,
+        "Subtitles/Subtitle Track/eng · Embedded",
+        Duration::from_secs(5),
+    );
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle"].is_string());
-    client.ok("menu", &["File/Close"]).unwrap();
+    menu_when_ready(&mut client, "File/Close", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["open"].is_null());
     // The app's own: Settings and About.
-    client.ok("menu", &["Help/About Cinevale"]).unwrap();
+    menu_when_ready(&mut client, "Help/About Cinevale", Duration::from_secs(5));
     assert_eq!(page(&mut client), "settings");
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
@@ -1742,19 +1755,19 @@ fn a_folder_plays_as_a_playlist_and_moves_on_by_itself() {
         p["playlist"]["current"] == 0 && p["opening"] == false && p["title"] == "Part 2.mkv"
     });
     assert_eq!(p["playlist"]["items"], serde_json::json!(["Part 2.mkv", "Part 10.mp4"]));
-    client.ok("menu", &["Playback/Next"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Next", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["playlist"]["current"] == 1 && p["title"] == "Part 10.mp4"
     });
     // At its end, Repeat All goes round to the first.
-    client.ok("menu", &["Playback/Repeat All"]).unwrap();
-    client.ok("menu", &["Playback/Playback Speed/2×"]).unwrap();
-    client.ok("menu", &["Playback/Play"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Repeat All", Duration::from_secs(5));
+    menu_when_ready(&mut client, "Playback/Playback Speed/2×", Duration::from_secs(5));
+    menu_when_ready(&mut client, "Playback/Play", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["playlist"]["current"] == 0 && p["playlist"]["repeat"] == "all"
     });
     // The panel shows and hides from View.
-    client.ok("menu", &["View/Show Playlist"]).unwrap();
+    menu_when_ready(&mut client, "View/Show Playlist", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["playlist"]["shown"] == true);
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
@@ -1774,12 +1787,12 @@ fn chapters_jump_to_time_a_b_loop_and_next_frame_from_the_playback_menu() {
     });
     client.ok("player.pause", &[]).unwrap();
     // Chapters: Next goes to the second's start; Chapter ▸ First back to 0.
-    client.ok("menu", &["Playback/Next Chapter"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Next Chapter", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
-    client.ok("menu", &["Playback/Chapter/First"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Chapter/First", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 0);
     // Jump to Time: the dialog, a time it can't read, then one it can.
-    client.ok("menu", &["Playback/Jump to Time…"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Jump to Time…", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "jump");
     client.ok("type", &["soon"]).unwrap();
     client.ok("key", &["enter"]).unwrap();
@@ -1796,16 +1809,16 @@ fn chapters_jump_to_time_a_b_loop_and_next_frame_from_the_playback_menu() {
     assert!(ms(&p, "position_ms") <= 3080 && p["paused"] == true, "{p}");
     // A→B: A at 1 s, B at 2 s; playing past B goes back to A.
     client.ok("player.seek", &["1"]).unwrap();
-    client.ok("menu", &["Playback/A→B Loop: Set A"]).unwrap();
+    menu_when_ready(&mut client, "Playback/A→B Loop: Set A", Duration::from_secs(5));
     client.ok("player.seek", &["2"]).unwrap();
-    client.ok("menu", &["Playback/A→B Loop: Set B"]).unwrap();
+    menu_when_ready(&mut client, "Playback/A→B Loop: Set B", Duration::from_secs(5));
     assert_eq!(player(&mut client)["ab"], serde_json::json!([1000, 2000]));
     client.ok("player.seek", &["1.5"]).unwrap();
     client.ok("player.play", &[]).unwrap();
     // Reaching B, it goes back: under 1.9 s again after having been past 1.5 s.
     player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") >= 1700);
     player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") < 1500);
-    client.ok("menu", &["Playback/A→B Loop: Clear"]).unwrap();
+    menu_when_ready(&mut client, "Playback/A→B Loop: Clear", Duration::from_secs(5));
     assert_eq!(player(&mut client)["ab"], serde_json::json!([null, null]));
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
@@ -1824,7 +1837,7 @@ fn a_snapshot_is_saved_as_a_picture_and_the_window_takes_the_videos_size() {
     client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
     player_until(&mut client, Duration::from_secs(20), |p| p["video_size"] == "320x180");
     client.ok("player.pause", &[]).unwrap();
-    client.ok("menu", &["Video/Snapshot"]).unwrap();
+    menu_when_ready(&mut client, "Video/Snapshot", Duration::from_secs(5));
     toast_until(&mut client, "Snapshot saved.", Duration::from_secs(10));
     let shots: Vec<_> = std::fs::read_dir(home.path().join("snapshots"))
         .unwrap()
@@ -1835,7 +1848,7 @@ fn a_snapshot_is_saved_as_a_picture_and_the_window_takes_the_videos_size() {
     assert!(png.starts_with(b"\x89PNG"), "a PNG");
     assert!(shots[0].to_string_lossy().ends_with(".png"));
     // Double Size: the window is the video's pixels twice over (in points: divided by the screen's scale).
-    client.ok("menu", &["Video/Double Size"]).unwrap();
+    menu_when_ready(&mut client, "Video/Double Size", Duration::from_secs(5));
     let state = state_until(&mut client, Duration::from_secs(5), |s| {
         let (w, h) = (
             s["window"]["width"].as_f64().unwrap(),
@@ -1906,11 +1919,15 @@ fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
         p["opening"] == false && p["audio_devices"].as_array().is_some_and(|d| !d.is_empty())
     });
     let name = p["audio_devices"][0].as_str().unwrap().to_owned();
-    client.ok("menu", &["Audio/Mute"]).unwrap();
+    menu_when_ready(&mut client, "Audio/Mute", Duration::from_secs(5));
     client.ok("player.pause", &[]).unwrap();
     client.ok("player.seek", &["2"]).unwrap();
     let before = player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
-    client.ok("menu", &[&format!("Audio/Audio Device/{name}")]).unwrap();
+    menu_when_ready(
+        &mut client,
+        &format!("Audio/Audio Device/{name}"),
+        Duration::from_secs(5),
+    );
     // Opened again, at the same place, still paused and muted.
     let after = player_until(&mut client, Duration::from_secs(20), |p| {
         p["open"] != before["open"] && p["opening"] == false && p["audio_device"].is_string()
@@ -1923,7 +1940,7 @@ fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
     let saved = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
     assert!(saved.contains("audio_device"), "{saved}");
     // System Default: the key goes.
-    client.ok("menu", &["Audio/Audio Device/System Default"]).unwrap();
+    menu_when_ready(&mut client, "Audio/Audio Device/System Default", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["audio_device"].is_null() && p["opening"] == false
     });
@@ -1949,7 +1966,7 @@ fn media_information_and_keyboard_shortcuts_show_and_close() {
         client.call("menu", &["Window/Media Information…"]).unwrap().is_err(),
         "nothing open"
     );
-    client.ok("menu", &["Help/Keyboard Shortcuts"]).unwrap();
+    menu_when_ready(&mut client, "Help/Keyboard Shortcuts", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "shortcuts");
     client.ok("key", &["escape"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] != "shortcuts");
@@ -1957,7 +1974,7 @@ fn media_information_and_keyboard_shortcuts_show_and_close() {
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["opening"] == false && p["open"].is_u64()
     });
-    client.ok("menu", &["Window/Media Information…"]).unwrap();
+    menu_when_ready(&mut client, "Window/Media Information…", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["dialog"] == "media-info");
     assert!(on_screen(&mut client, "player-info-close"));
     client.ok("click", &["player-info-close"]).unwrap();
@@ -1986,7 +2003,7 @@ fn g_and_h_move_the_subtitles_and_a_new_open_puts_them_back() {
     toast_until(&mut client, "Subtitles 150 ms later", Duration::from_secs(5));
     client.ok("key", &["g"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 100);
-    client.ok("menu", &["Subtitles/Subtitle Delay/Reset"]).unwrap();
+    menu_when_ready(&mut client, "Subtitles/Subtitle Delay/Reset", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 0);
     client.ok("key", &["h"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 50);
@@ -2047,7 +2064,7 @@ fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
     player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
     client.ok("key", &["space"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == true);
-    client.ok("menu", &["Playback/Playback Speed/1.5×"]).unwrap();
+    menu_when_ready(&mut client, "Playback/Playback Speed/1.5×", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 1.5);
     let calls = client.ok("state", &[]).unwrap()["features"]["demo"]["room_calls"].clone();
     assert_eq!(calls, serde_json::json!(["play", "pause", "rate 1.5"]));
@@ -2090,7 +2107,7 @@ fn the_subtitle_text_size_applies_and_is_kept_for_the_next_start() {
     player_until(&mut client, Duration::from_secs(20), |p| {
         p["opening"] == false && p["open"].is_u64()
     });
-    client.ok("menu", &["Subtitles/Text Size/Large"]).unwrap();
+    menu_when_ready(&mut client, "Subtitles/Text Size/Large", Duration::from_secs(5));
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_size"] == 125);
     state_until(&mut client, Duration::from_secs(5), |_| {
         std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("subtitle_size = 125"))

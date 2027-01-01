@@ -44,6 +44,10 @@ pub trait SettingsSection: Serialize + DeserializeOwned + Default {
     /// The section's name in the file (`player`, `live-tv`...).
     const NAME: &'static str;
 
+    /// Keys that may be absent (an `Option` left out when `None`): saving without one removes it from the file,
+    /// where a key the section doesn't know (a newer version's) stays.
+    const OPTIONAL_KEYS: &'static [&'static str] = &[];
+
     /// Checks values that parsed but are out of range, fixing each in place and saying what was fixed.
     fn validate(&mut self) -> Vec<Fix> {
         Vec::new()
@@ -365,6 +369,7 @@ impl Settings {
         })?;
         let section = match self.table.remove(S::NAME) {
             Some(toml::Value::Table(mut old)) => {
+                old.retain(|key, _| !S::OPTIONAL_KEYS.contains(&key));
                 old.extend(new);
                 old
             }
@@ -586,6 +591,46 @@ mod tests {
             original.replace("cushion = false # off for now", "cushion = true # off for now")
         );
         assert!(Settings::load_from(path).section::<Player>().0.cushion);
+    }
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct WithOption {
+        device: Option<String>,
+    }
+
+    impl SettingsSection for WithOption {
+        const NAME: &'static str = "audio";
+        const OPTIONAL_KEYS: &'static [&'static str] = &["device"];
+    }
+
+    #[test]
+    fn an_option_set_back_to_none_leaves_the_file_and_unknown_keys_stay() {
+        let (_dir, path) = scratch();
+        std::fs::write(
+            &path,
+            "version = 1
+[audio]
+from_a_newer_version = true
+",
+        )
+        .unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        settings
+            .save_section(&WithOption {
+                device: Some("speakers".to_owned()),
+            })
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("device = \"speakers\"")
+        );
+        settings.save_section(&WithOption { device: None }).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("device"), "{saved}");
+        assert!(saved.contains("from_a_newer_version = true"), "{saved}");
+        assert_eq!(Settings::load_from(path).section::<WithOption>().0.device, None);
     }
 
     #[test]

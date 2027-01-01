@@ -70,6 +70,7 @@ pub const PAUSE_SCREEN_DELAYS: [u8; 4] = [5, 7, 10, 20];
 
 impl SettingsSection for PlayerSettings {
     const NAME: &'static str = "player";
+    const OPTIONAL_KEYS: &'static [&'static str] = &["audio_device"];
 
     fn validate(&mut self) -> Vec<Fix> {
         let mut fixes = Vec::new();

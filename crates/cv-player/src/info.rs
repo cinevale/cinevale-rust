@@ -95,7 +95,7 @@ fn file_size(bytes: u64) -> String {
 
 /// The player's keys (the C++ app's and VLC's) and what they do, for Help ▸ Keyboard Shortcuts. The menus show
 /// their own shortcuts beside their items.
-pub const SHORTCUTS: [(&str, &str); 10] = [
+pub const SHORTCUTS: [(&str, &str); 11] = [
     ("Space or K", "Play or pause"),
     ("← and →", "Back or forward 10 seconds"),
     ("↑ and ↓", "Volume up or down"),
@@ -103,6 +103,7 @@ pub const SHORTCUTS: [(&str, &str); 10] = [
     ("F, or a double click", "Full screen"),
     ("R", "Record"),
     ("E", "Next frame"),
+    ("G and H", "Subtitles earlier or later"),
     ("Esc", "Close a list or dialog, leave full screen"),
     ("Cmd or Ctrl + J", "Jump to a time"),
     ("Cmd or Ctrl + Alt + P", "Show the playlist"),

@@ -5,9 +5,23 @@
 
 use cv_ui::{FONT_FAMILY, Icon, Theme, faded, icon};
 use gpui::{
-    AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Menu, MenuItem, MouseButton,
-    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, anchored, deferred, div, px,
+    AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, Menu, MenuItem, MouseButton, ParentElement,
+    Render, SharedString, StatefulInteractiveElement as _, Styled, Window, anchored, deferred, div, px,
 };
+
+gpui::actions!(
+    menu_bar,
+    [
+        /// Esc while a menu is open: closes it.
+        CloseMenu
+    ]
+);
+
+/// Esc closes an open menu: bound in the bar's own context, which outranks the shell's Esc while the bar has the
+/// keyboard (it has it only while a menu is open).
+pub fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([gpui::KeyBinding::new("escape", CloseMenu, Some("MenuBar"))]);
+}
 
 /// Whether the window draws its own menu bar: everywhere but macOS, and on macOS in test builds when
 /// `CINEVALE_MENU_BAR=1` (so it can be checked there).
@@ -208,18 +222,15 @@ impl Render for MenuBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
         let menus = cx.get_menus().unwrap_or_default();
+
         if self.open.is_some_and(|n| n >= menus.len()) {
             self.open = None;
         }
         let mut bar = div()
             .id("menu-bar")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|bar, e: &KeyDownEvent, window, cx| {
-                if e.keystroke.key == "escape" {
-                    bar.close(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .key_context("MenuBar")
+            .on_action(cx.listener(|bar, _: &CloseMenu, window, cx| bar.close(window, cx)))
             .flex()
             .flex_row()
             .items_center()

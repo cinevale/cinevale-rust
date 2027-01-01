@@ -27,7 +27,7 @@ pub use services::{ServiceError, Services};
 pub use settings::{AppSettings, read_settings, save_settings};
 pub use ui::{
     HeaderButton, MenuBuilder, MenusChanged, Notices, PageId, PageSpec, SettingsTabSpec, ShowHome, StageCover,
-    StagePage, UiContributions, ViewBuilder, notify_user, notify_user_with, refresh_menus, show_home,
+    StagePage, UiContributions, ViewBuilder, notify_user, notify_user_as, notify_user_with, refresh_menus, show_home,
 };
 
 /// What [`Feature::init`] gets.
