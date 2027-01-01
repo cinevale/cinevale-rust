@@ -2454,9 +2454,9 @@ fn the_equalizer_panel_steps_drags_is_kept_and_esc_closes_it() {
 }
 
 /// Whether the player's picture adjustment is `want` (its values are `f32`s: to a thousandth).
-fn adjust_is(p: &Value, want: [f64; 5]) -> bool {
+fn adjust_is(p: &Value, want: [f64; 6]) -> bool {
     p["adjust"].as_array().is_some_and(|got| {
-        got.len() == 5
+        got.len() == 6
             && got
                 .iter()
                 .zip(want)
@@ -2490,9 +2490,17 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     assert_eq!(panel["main_window"], false, "the panel is over the picture: {panel}");
     client.ok("drag", &["player-tuner-saturation", "-600", "0"]).unwrap();
     client.ok("click", &["player-tuner-brightness-up"]).unwrap();
+    client.ok("click", &["player-tuner-sharpen-up"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| {
-        adjust_is(p, [1.05, 1.0, 0.0, 0.0, 1.0])
+        adjust_is(p, [1.05, 1.0, 0.0, 0.0, 1.0, 0.05])
     });
+    // VLC's Transform, from the Video menu: the picture turned a quarter.
+    menu_when_ready(
+        &mut client,
+        "Video/Transform/Rotate 90° Clockwise",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| p["transform"] == "Rotate90");
     // A new open keeps it (VLC's adjustments last the session).
     client.ok("player.file", &[&media("chapters-4s.mkv")]).unwrap();
     player_until(&mut client, Duration::from_secs(20), |p| {
@@ -2500,8 +2508,12 @@ fn adjust_image_changes_the_picture_for_the_session_and_reset_puts_it_back() {
     });
     client.ok("click", &["player-tuner-reset"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| {
-        adjust_is(p, [1.0, 1.0, 1.0, 0.0, 1.0])
+        adjust_is(p, [1.0, 1.0, 1.0, 0.0, 1.0, 0.0])
     });
+    // The panel's Reset leaves the menu's turn; Off in the menu takes it away.
+    assert_eq!(player(&mut client)["transform"], "Rotate90");
+    menu_when_ready(&mut client, "Video/Transform/Off", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| p["transform"] == "None");
     client.ok("click", &["player-tuner-close"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["tuner"].is_null());
     state_until(&mut client, Duration::from_secs(5), |s| {

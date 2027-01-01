@@ -223,6 +223,26 @@ pub struct SetDeinterlace {
     pub mode: crate::settings::DeinterlaceMode,
 }
 
+/// Video ▸ Transform ▸ one (an index into `TRANSFORMS`).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetTransform {
+    /// An index into `TRANSFORMS`.
+    pub index: usize,
+}
+
+/// VLC's Transform choices, as Video ▸ Transform lists them.
+pub const TRANSFORMS: [(gpui_video::PictureTransform, &str); 8] = [
+    (gpui_video::PictureTransform::None, "Off"),
+    (gpui_video::PictureTransform::Rotate90, "Rotate 90° Clockwise"),
+    (gpui_video::PictureTransform::Rotate180, "Rotate 180°"),
+    (gpui_video::PictureTransform::Rotate270, "Rotate 90° Anticlockwise"),
+    (gpui_video::PictureTransform::FlipHorizontal, "Flip Horizontally"),
+    (gpui_video::PictureTransform::FlipVertical, "Flip Vertically"),
+    (gpui_video::PictureTransform::Transpose, "Transpose"),
+    (gpui_video::PictureTransform::AntiTranspose, "Anti-transpose"),
+];
+
 /// Audio ▸ Audio Track ▸ one.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -291,6 +311,7 @@ pub struct MenuView {
     /// The source's programs (a recording of several channels): each one's number and video stream.
     programs: Vec<(usize, usize)>,
     deinterlace: crate::settings::DeinterlaceMode,
+    transform: gpui_video::PictureTransform,
 }
 
 impl MenuView {
@@ -334,6 +355,7 @@ impl MenuView {
             video_track: None,
             programs: Vec::new(),
             deinterlace: crate::settings::DeinterlaceMode::Auto,
+            transform: gpui_video::PictureTransform::None,
         }
     }
 
@@ -407,6 +429,13 @@ impl MenuView {
             .collect();
         self.video_track = playing;
         self.deinterlace = deinterlace;
+        self
+    }
+
+    /// With the picture's turn or flip.
+    #[must_use]
+    pub fn with_transform(mut self, transform: gpui_video::PictureTransform) -> Self {
+        self.transform = transform;
         self
     }
 
@@ -557,6 +586,15 @@ fn deinterlace_menu(view: &MenuView) -> MenuItem {
     )
 }
 
+/// Video ▸ Transform: VLC's turns and flips, the one chosen checked.
+fn transform_menu(view: &MenuView) -> MenuItem {
+    MenuItem::submenu(
+        Menu::new("Transform").items(TRANSFORMS.iter().enumerate().map(|(index, (transform, name))| {
+            MenuItem::action(*name, SetTransform { index }).checked(view.transform == *transform)
+        })),
+    )
+}
+
 /// Audio ▸ Audio Delay: the sound earlier or later in VLC's steps, or back in time.
 fn audio_delay_menu(open: bool) -> MenuItem {
     MenuItem::submenu(
@@ -636,6 +674,7 @@ fn video_menu(view: &MenuView) -> Menu {
         video_track_menu(view),
         deinterlace_menu(view),
         MenuItem::action("Adjust Image…", ShowAdjustImage),
+        transform_menu(view),
         MenuItem::separator(),
         shape_menu("Aspect Ratio", &ASPECTS, view.aspect, open, |name| {
             Box::new(SetAspect { name })
@@ -1033,6 +1072,11 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(SelectVideo, |h, a, cx| {
         let index = a.index;
         h.with_core(cx, move |core, cx| core.set_video_track(index, cx));
+    });
+    on!(SetTransform, |h, a, cx| {
+        if let Some(&(transform, _)) = TRANSFORMS.get(a.index) {
+            h.with_core(cx, move |core, cx| core.set_transform(transform, cx));
+        }
     });
     on!(SetDeinterlace, |h, a, cx| {
         let mode = a.mode;

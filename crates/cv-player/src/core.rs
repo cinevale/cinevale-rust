@@ -768,6 +768,7 @@ impl PlayerCore {
                 self.video.as_ref().and_then(|v| v.read(cx).player().video_track()),
                 self.settings.deinterlace,
             )
+            .with_transform(self.adjust.transform)
             .with_programs(self.video.as_ref().map_or(&[][..], |v| v.read(cx).player().programs()))
             .with_extras(&self.chapters, self.state.position, self.ab)
             .with_bookmarks(self.bookmarks.list())
@@ -1109,7 +1110,7 @@ impl PlayerCore {
             }
             crate::tuner::TunerKind::Picture => {
                 let a = self.adjust;
-                vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma]
+                vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma, a.sharpen]
             }
         }
     }
@@ -1128,7 +1129,7 @@ impl PlayerCore {
                 self.apply_equalizer(save, cx);
             }
             crate::tuner::TunerKind::Picture => {
-                if let [brightness, contrast, saturation, hue, gamma] = values[..] {
+                if let [brightness, contrast, saturation, hue, gamma, sharpen] = values[..] {
                     self.set_adjust(
                         gpui_video::PictureAdjust {
                             brightness,
@@ -1136,6 +1137,8 @@ impl PlayerCore {
                             saturation,
                             hue,
                             gamma,
+                            sharpen,
+                            transform: self.adjust.transform,
                         },
                         cx,
                     );
@@ -1157,6 +1160,18 @@ impl PlayerCore {
         cx.notify();
     }
 
+    /// Video ▸ Transform ▸ one: the picture turned or flipped, for this open and every one after this session.
+    pub(crate) fn set_transform(&mut self, transform: gpui_video::PictureTransform, cx: &mut Context<Self>) {
+        self.set_adjust(
+            gpui_video::PictureAdjust {
+                transform,
+                ..self.adjust
+            },
+            cx,
+        );
+        self.refresh_menus_if_changed(cx);
+    }
+
     /// The panel's − or +.
     pub(crate) fn step_tuner(&mut self, n: usize, up: bool, cx: &mut Context<Self>) {
         let Some(kind) = self.tuner else { return };
@@ -1175,7 +1190,8 @@ impl PlayerCore {
         self.set_tuner_value(n, crate::tuner::value_at(row, at), false, cx);
     }
 
-    /// The panel's Reset: Flat for the equalizer (kept as Custom), nothing changed for the picture.
+    /// The panel's Reset: Flat for the equalizer (kept as Custom), nothing changed for the picture (its turn or flip,
+    /// set from the menu, stays).
     pub(crate) fn reset_tuner(&mut self, cx: &mut Context<Self>) {
         match self.tuner {
             Some(crate::tuner::TunerKind::Equalizer) => {
@@ -1183,7 +1199,13 @@ impl PlayerCore {
                 self.settings.equalizer_custom = Some(equalizer_row_values(&gpui_video::Equalizer::FLAT));
                 self.apply_equalizer(true, cx);
             }
-            Some(crate::tuner::TunerKind::Picture) => self.set_adjust(gpui_video::PictureAdjust::NONE, cx),
+            Some(crate::tuner::TunerKind::Picture) => self.set_adjust(
+                gpui_video::PictureAdjust {
+                    transform: self.adjust.transform,
+                    ..gpui_video::PictureAdjust::NONE
+                },
+                cx,
+            ),
             None => {}
         }
     }

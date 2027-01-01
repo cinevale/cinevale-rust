@@ -500,7 +500,8 @@ impl Feature for PlayerFeature {
         state["tuner"] = tuner.map(|k| format!("{k:?}").to_lowercase()).into();
         state["tuner_values"] = values.into();
         let a = core.adjust();
-        state["adjust"] = vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma].into();
+        state["adjust"] = vec![a.brightness, a.contrast, a.saturation, a.hue, a.gamma, a.sharpen].into();
+        state["transform"] = format!("{:?}", a.transform).into();
         state["deinterlace"] = format!("{:?}", core.settings().deinterlace).to_lowercase().into();
         let player = core.video_player_info(cx);
         state["video_tracks"] = player.0.into();

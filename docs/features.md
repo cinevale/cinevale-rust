@@ -38,8 +38,10 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   (macOS for now: the window stays above other apps', kept in the settings), Snapshot (⌥⌘S), Video Track (a file's
   video streams; choosing one opens it again on it where it was, for this open), Deinterlace (Off, Automatic, On; kept
   as `deinterlace`; done on the CPU, so a video it applies to decodes in software), Adjust Image… (the Adjustments and
-  Effects window's other tab: brightness, contrast, saturation, hue and gamma in VLC's ranges, drawn on the GPU; for
-  the session), aspect ratio and crop. Adjustments and Effects is a window of its own beside the player's, as VLC's
+  Effects window's other tab: brightness, contrast, saturation, hue, gamma and sharpen in VLC's ranges, drawn on the
+  GPU; for the session; Reset leaves the transform), Transform (VLC's: rotate 90° either way or 180°, flip
+  horizontally or vertically, transpose, anti-transpose; drawn on the GPU, a quarter turn fitting the picture standing
+  up; subtitles stay upright; for the session), aspect ratio and crop. Adjustments and Effects is a window of its own beside the player's, as VLC's
   (one window, a tab each; Close, Esc or its title bar's button closes it; it closes with the player).
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
 - A stream with more than one quality (HLS) shows a quality button on the bar with the quality playing ("720p"); its

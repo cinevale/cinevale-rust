@@ -14,15 +14,15 @@ publish = false
 # git dependencies at an exact rev, through the GitHub mirrors (a pin resolves once the mirror has the commit).
 [workspace.dependencies]
 # Our GPUI fork: the UI toolkit (Apache-2.0). The rev gpui-video pins, so one copy is built.
-gpui = { git = "https://github.com/cinevale/gpui", rev = "c5ba008d42e6cdf5d39f84b33f93aae3cf6fdc32", default-features = false }
+gpui = { git = "https://github.com/cinevale/gpui", rev = "330c43a372587db506478efa81c7800435d18c2a", default-features = false }
 # GPUI's platform backends (windows, input, the renderer per OS). `font-kit` is the macOS text system: without it
 # GPUI draws no text at all on macOS (it only logs a warning).
-gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "c5ba008d42e6cdf5d39f84b33f93aae3cf6fdc32", default-features = false, features = ["font-kit"] }
+gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "330c43a372587db506478efa81c7800435d18c2a", default-features = false, features = ["font-kit"] }
 
 # Our video playback crate (GPL-3.0): lumina-video's decoding, sound and sync drawn through our GPUI fork, at the
 # rev that pins the same GPUI. **C code**: FFmpeg (LGPL/GPL) and libass (ISC), linked from the system; `hwdec` adds
 # hardware decoding (VideoToolbox, VA-API, NVDEC), loaded at run time.
-gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "11b7527d8638f1c27fa3346503680b5f04e1be95", features = ["hwdec"] }
+gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "ec148f69c03d7c3db8c6d87ff085694e21ae95de", features = ["hwdec"] }
 
 # Small crates, each already in the tree through GPUI (so no new code is built), at the versions it uses.
 thiserror = "2"

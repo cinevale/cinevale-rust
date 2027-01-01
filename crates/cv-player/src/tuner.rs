@@ -1,6 +1,6 @@
 //! VLC's Adjustments and Effects, in a window of its own beside the player's (the picture stays in full view while
 //! it changes): a tab for the equalizer's preamp and ten bands (Audio ▸ Equalizer…), one for the picture's
-//! brightness, contrast, saturation, hue and gamma (Video ▸ Adjust Image…). Each row is a slider, with − and + for
+//! brightness, contrast, saturation, hue, gamma and sharpness (Video ▸ Adjust Image…). Each row is a slider, with − and + for
 //! one step. The rules (ranges, steps, labels) are plain functions here, tested without a window; the values live in
 //! the core, which owns the window ([`TunerWindow`]) and closes it with the player.
 
@@ -19,7 +19,7 @@ use crate::core::PlayerCore;
 pub enum TunerKind {
     /// Audio ▸ Equalizer…: the preamp, then the ten bands.
     Equalizer,
-    /// Video ▸ Adjust Image…: brightness, contrast, saturation, hue, gamma.
+    /// Video ▸ Adjust Image…: brightness, contrast, saturation, hue, gamma, sharpen.
     Picture,
 }
 
@@ -40,7 +40,7 @@ pub struct Row {
 pub enum Unit {
     /// "+6.0 dB".
     Decibels,
-    /// "1.20" (VLC's brightness, contrast, saturation, gamma: 1 is unchanged).
+    /// "1.20" (VLC's brightness, contrast, saturation, gamma: 1 is unchanged; sharpen: 0 is).
     Factor,
     /// "30°".
     Degrees,
@@ -139,7 +139,7 @@ pub const EQUALIZER_ROWS: [Row; 11] = [
 ];
 
 /// The picture's rows, in VLC's ranges.
-pub const PICTURE_ROWS: [Row; 5] = [
+pub const PICTURE_ROWS: [Row; 6] = [
     Row {
         key: "brightness",
         label: "Brightness",
@@ -177,6 +177,14 @@ pub const PICTURE_ROWS: [Row; 5] = [
         label: "Gamma",
         min: 0.01,
         max: 10.0,
+        step: 0.05,
+        unit: Unit::Factor,
+    },
+    Row {
+        key: "sharpen",
+        label: "Sharpen",
+        min: 0.0,
+        max: 2.0,
         step: 0.05,
         unit: Unit::Factor,
     },
