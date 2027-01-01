@@ -95,6 +95,42 @@ pub fn previous_chapter(starts: &[Duration], position: Duration) -> Option<Durat
     }
 }
 
+/// The most bookmarks one open keeps: a menu of them stays usable.
+pub const MAX_BOOKMARKS: usize = 50;
+
+/// Playback ▸ Bookmarks (VLC's Custom Bookmarks): places in this open, in time order, one per second.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bookmarks(Vec<Duration>);
+
+impl Bookmarks {
+    /// Adds `at` (to the second), returning its number (1 is the earliest), or `None` when that second has one
+    /// already or there are [`MAX_BOOKMARKS`].
+    pub fn add(&mut self, at: Duration) -> Option<usize> {
+        let at = Duration::from_secs(at.as_secs());
+        if self.0.len() >= MAX_BOOKMARKS {
+            return None;
+        }
+        match self.0.binary_search(&at) {
+            Ok(_) => None,
+            Err(place) => {
+                self.0.insert(place, at);
+                Some(place + 1)
+            }
+        }
+    }
+
+    /// The bookmarks, earliest first.
+    #[must_use]
+    pub fn list(&self) -> &[Duration] {
+        &self.0
+    }
+
+    /// Removes them all.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,5 +176,20 @@ mod tests {
         assert_eq!(previous_chapter(&starts, s(1)), Some(s(0)), "the first stays first");
         assert_eq!(chapter_at(&[], s(5)), None);
         assert_eq!(next_chapter(&[s(10)], s(5)), Some(s(10)), "before the first chapter");
+    }
+
+    #[test]
+    fn bookmarks_keep_time_order_one_per_second_and_a_limit() {
+        let mut marks = Bookmarks::default();
+        assert_eq!(marks.add(Duration::from_millis(62_400)), Some(1));
+        assert_eq!(marks.add(Duration::from_secs(10)), Some(1), "earlier goes first");
+        assert_eq!(marks.add(Duration::from_millis(62_900)), None, "the same second");
+        assert_eq!(marks.list(), [Duration::from_secs(10), Duration::from_secs(62)]);
+        for s in 100..200 {
+            let _ = marks.add(Duration::from_secs(s));
+        }
+        assert_eq!(marks.list().len(), MAX_BOOKMARKS);
+        marks.clear();
+        assert_eq!(marks.list().len(), 0);
     }
 }

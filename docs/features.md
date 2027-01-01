@@ -25,7 +25,8 @@ on Linux and Windows the window draws it (hidden in full screen), from the same 
 keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and check, and grey when they can't act.
 
 - Playback: play/pause, stop, record, speed (presets, slower, faster), jump forward/back, Jump to Time… (⌘J: `1:02:03`,
-  `2:03` or seconds), Next Frame, A→B Loop (set A, set B, clear), chapters (Chapter ▸, previous, next), and the
+  `2:03` or seconds), Next Frame, A→B Loop (set A, set B, clear), chapters (Chapter ▸, previous, next), Bookmarks
+  (⌘B adds one where playback is, to the second, up to 50; each goes there; Clear Bookmarks; for this open), and the
   playlist's Previous, Next, Random, Repeat One/All and Quit after Playback.
 - Audio: volume, mute, the track, Audio Device (System Default or a device; what's playing opens again on it where
   it was, with its delays; a device that's unplugged falls back to the default), and Audio Delay (the sound earlier or

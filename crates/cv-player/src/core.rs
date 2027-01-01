@@ -289,6 +289,8 @@ pub struct PlayerCore {
     /// The open's chapters (read with its tracks) and its A→B loop.
     chapters: Vec<Chapter>,
     ab: AbLoop,
+    /// Playback ▸ Bookmarks, for this open.
+    bookmarks: crate::extras::Bookmarks,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
     /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
@@ -457,6 +459,7 @@ impl PlayerCore {
             view: ViewFlags::default(),
             chapters: Vec::new(),
             ab: AbLoop::default(),
+            bookmarks: crate::extras::Bookmarks::default(),
             snapshot_task: None,
             subtitle_delay: 0,
             audio_delay: 0,
@@ -699,12 +702,18 @@ impl PlayerCore {
         }
     }
 
-    /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
-    fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
-        let menus = MenuView::of(&self.state, &self.playlist, self.view)
+    /// What the menu bar shows of the player now: the one place it's built, for the check below and the menus.
+    pub(crate) fn menu_view(&self) -> MenuView {
+        MenuView::of(&self.state, &self.playlist, self.view)
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
-            .with_extras(&self.chapters, self.state.position, self.ab);
+            .with_extras(&self.chapters, self.state.position, self.ab)
+            .with_bookmarks(self.bookmarks.list())
+    }
+
+    /// The menu bar shows the player's state: rebuilt when what it shows changes, not at every tick.
+    fn refresh_menus_if_changed(&mut self, cx: &mut Context<Self>) {
+        let menus = self.menu_view();
         if self.menu_view.as_ref() != Some(&menus) {
             self.menu_view = Some(menus);
             cv_app_api::refresh_menus(cx);
@@ -807,14 +816,17 @@ impl PlayerCore {
         }
         options.play_when_open = !self.state.paused;
         let queued = self.queued_from == Some(id);
-        // The delays are this open's and a new open clears them; the same video opening again keeps them.
+        // The delays, the loop and the bookmarks are this open's, and a new open clears them; the same video
+        // opening again keeps them.
         let delays = (self.subtitle_delay, self.audio_delay);
+        let (ab, bookmarks) = (self.ab, self.bookmarks.clone());
         match self.open(&source, options, cx) {
             Ok(new) => {
                 if queued {
                     self.queued_from = Some(new);
                 }
                 (self.subtitle_delay, self.audio_delay) = delays;
+                (self.ab, self.bookmarks) = (ab, bookmarks);
                 self.with_player(cx, |p| {
                     p.set_subtitle_delay(delays.0);
                     p.set_audio_delay(delays.1);
@@ -1075,6 +1087,7 @@ impl PlayerCore {
         self.ended = false;
         self.chapters.clear();
         self.ab = AbLoop::default();
+        self.bookmarks.clear();
         self.subtitle_delay = 0;
         self.audio_delay = 0;
         self.pause_card = None;
@@ -1817,6 +1830,46 @@ impl PlayerCore {
         if let Some(start) = self.chapters.get(index).map(|c| c.start) {
             self.user_seek(start, cx);
         }
+    }
+
+    /// Playback ▸ Bookmarks ▸ Add Bookmark (⌘B): where playback is, saying which it is.
+    pub(crate) fn add_bookmark(&mut self, cx: &mut Context<Self>) {
+        if self.state.open.is_none() || self.live.is_some() {
+            return;
+        }
+        let at = self.state.position;
+        let said = match self.bookmarks.add(at) {
+            Some(n) => format!(
+                "Bookmark {n} at {}",
+                cv_player_rules::format_time(at.as_secs_f64().floor())
+            ),
+            None if self.bookmarks.list().len() >= crate::extras::MAX_BOOKMARKS => {
+                "That's as many bookmarks as a video keeps. Clear some first.".to_owned()
+            }
+            None => "There's a bookmark here already.".to_owned(),
+        };
+        cv_app_api::notify_user_as("bookmark", said, cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Playback ▸ Bookmarks ▸ one.
+    pub(crate) fn go_to_bookmark(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(&at) = self.bookmarks.list().get(index) {
+            self.user_seek(at, cx);
+        }
+    }
+
+    /// Playback ▸ Bookmarks ▸ Clear Bookmarks.
+    pub(crate) fn clear_bookmarks(&mut self, cx: &mut Context<Self>) {
+        self.bookmarks.clear();
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// The bookmarks, for the menus and the test hooks.
+    pub(crate) fn bookmarks(&self) -> &[Duration] {
+        self.bookmarks.list()
     }
 
     /// Playback ▸ Next Chapter.

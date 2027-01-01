@@ -1820,6 +1820,34 @@ fn chapters_jump_to_time_a_b_loop_and_next_frame_from_the_playback_menu() {
     player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") < 1500);
     menu_when_ready(&mut client, "Playback/A→B Loop: Clear", Duration::from_secs(5));
     assert_eq!(player(&mut client)["ab"], serde_json::json!([null, null]));
+    // Bookmarks: added where playback is (to the second), listed in time order, one to go to, then cleared.
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["3"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 3000);
+    menu_when_ready(&mut client, "Playback/Bookmarks/Add Bookmark", Duration::from_secs(5));
+    toast_until(&mut client, "Bookmark 1 at 0:03", Duration::from_secs(5));
+    client.ok("player.seek", &["1"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 1000);
+    menu_when_ready(&mut client, "Playback/Bookmarks/Add Bookmark", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["bookmarks"] == serde_json::json!([1000, 3000])
+    });
+    menu_when_ready(&mut client, "Playback/Bookmarks/Add Bookmark", Duration::from_secs(5));
+    toast_until(&mut client, "There's a bookmark here already.", Duration::from_secs(5));
+    menu_when_ready(
+        &mut client,
+        "Playback/Bookmarks/Bookmark 2  0:03",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 3000);
+    menu_when_ready(
+        &mut client,
+        "Playback/Bookmarks/Clear Bookmarks",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["bookmarks"] == serde_json::json!([])
+    });
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }

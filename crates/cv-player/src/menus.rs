@@ -83,6 +83,10 @@ actions!(
         NextChapter,
         /// Playback ▸ Previous Chapter.
         PreviousChapter,
+        /// Playback ▸ Bookmarks ▸ Add Bookmark.
+        AddBookmark,
+        /// Playback ▸ Bookmarks ▸ Clear Bookmarks.
+        ClearBookmarks,
         /// Video ▸ Snapshot.
         Snapshot,
         /// Video ▸ Fit to Screen.
@@ -150,6 +154,14 @@ pub struct GoToChapter {
     pub index: usize,
 }
 
+/// Playback ▸ Bookmarks ▸ one, by its place in the list.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct GoToBookmark {
+    /// Its place in the list, earliest first.
+    pub index: usize,
+}
+
 /// Audio ▸ Audio Track ▸ one.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -208,6 +220,7 @@ pub struct MenuView {
     devices: Vec<(String, String)>,
     device: Option<String>,
     subtitle_size: u16,
+    bookmarks: Vec<String>,
 }
 
 impl MenuView {
@@ -242,6 +255,7 @@ impl MenuView {
             devices: Vec::new(),
             device: None,
             subtitle_size: 100,
+            bookmarks: Vec::new(),
         }
     }
 
@@ -275,6 +289,18 @@ impl MenuView {
         let starts: Vec<Duration> = chapters.iter().map(|c| c.start).collect();
         self.chapter = crate::extras::chapter_at(&starts, position);
         self.ab = (ab.a().is_some(), ab.b().is_some());
+        self
+    }
+}
+
+impl MenuView {
+    /// With this open's bookmarks.
+    #[must_use]
+    pub fn with_bookmarks(mut self, bookmarks: &[Duration]) -> Self {
+        self.bookmarks = (1..)
+            .zip(bookmarks)
+            .map(|(n, at)| format!("Bookmark {n}  {}", cv_player_rules::format_time(at.as_secs_f64())))
+            .collect();
         self
     }
 }
@@ -357,6 +383,23 @@ fn ab_label((a, b): (bool, bool)) -> &'static str {
         (true, false) => "A→B Loop: Set B",
         (true, true) => "A→B Loop: Clear",
     }
+}
+
+/// Playback ▸ Bookmarks: add one where playback is, go to one, or clear them.
+fn bookmarks_menu(view: &MenuView) -> MenuItem {
+    let mut items = vec![MenuItem::action("Add Bookmark", AddBookmark).disabled(!view.open || view.live)];
+    if !view.bookmarks.is_empty() {
+        items.push(MenuItem::separator());
+        items.extend(
+            view.bookmarks
+                .iter()
+                .enumerate()
+                .map(|(index, name)| MenuItem::action(name.clone(), GoToBookmark { index })),
+        );
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action("Clear Bookmarks", ClearBookmarks));
+    }
+    MenuItem::submenu(Menu::new("Bookmarks").items(items))
 }
 
 /// Playback ▸ Chapter ▸ the chapters, the one playing checked (greyed when there are none).
@@ -491,6 +534,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             chapter_menu(view),
             MenuItem::action("Previous Chapter", PreviousChapter).disabled(view.chapters.is_empty()),
             MenuItem::action("Next Chapter", NextChapter).disabled(view.chapters.is_empty()),
+            bookmarks_menu(view),
             MenuItem::separator(),
             MenuItem::action("Previous", Previous).disabled(view.queued == 0),
             MenuItem::action("Next", Next).disabled(view.queued == 0),
@@ -543,6 +587,7 @@ fn bind_keys(cx: &mut App) {
                 KeyBinding::new(concat!($m, "-="), NormalSpeed, None),
                 KeyBinding::new(concat!($m, "-+"), Faster, None),
                 KeyBinding::new(concat!($m, "-j"), JumpToTime, None),
+                KeyBinding::new(concat!($m, "-b"), AddBookmark, None),
                 KeyBinding::new(concat!($m, "-i"), MediaInformation, None),
                 KeyBinding::new(concat!($alt_m, "-s"), Snapshot, None),
                 KeyBinding::new(concat!($m, "-0"), VideoSize { percent: 50 }, None),
@@ -694,6 +739,12 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(NextChapter, |h, a, cx| h.with_core(cx, PlayerCore::next_chapter));
     on!(PreviousChapter, |h, a, cx| h
         .with_core(cx, PlayerCore::previous_chapter));
+    on!(AddBookmark, |h, a, cx| h.with_core(cx, PlayerCore::add_bookmark));
+    on!(ClearBookmarks, |h, a, cx| h.with_core(cx, PlayerCore::clear_bookmarks));
+    on!(GoToBookmark, |h, a, cx| {
+        let index = a.index;
+        h.with_core(cx, move |core, cx| core.go_to_bookmark(index, cx));
+    });
     on!(GoToChapter, |h, a, cx| {
         let index = a.index;
         h.with_core(cx, move |core, cx| core.go_to_chapter(index, cx));

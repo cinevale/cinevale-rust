@@ -131,12 +131,7 @@ impl PlayerHandle {
     /// What the menu bar shows of the player now.
     #[must_use]
     pub fn menu_view(&self, cx: &App) -> menus::MenuView {
-        let core = self.core.read(cx);
-        let (devices, device) = core.audio_devices();
-        menus::MenuView::of(&core.state(), core.playlist(), core.view())
-            .with_devices(devices, device)
-            .with_subtitle_size(core.settings().subtitle_size)
-            .with_extras(core.chapters(), core.state().position, core.ab())
+        self.core.read(cx).menu_view()
     }
 
     /// File ▸ Open Folder….
@@ -492,6 +487,7 @@ impl Feature for PlayerFeature {
         let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         state["chapters"] = core.chapters().iter().map(|c| ms(c.start)).collect::<Vec<_>>().into();
         state["ab"] = cv_app_api::serde_json::json!([core.ab().a().map(ms), core.ab().b().map(ms)]);
+        state["bookmarks"] = core.bookmarks().iter().copied().map(ms).collect::<Vec<_>>().into();
         let (devices, device) = core.audio_devices();
         state["audio_devices"] = devices.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().into();
         state["audio_device"] = device.into();
