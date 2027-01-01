@@ -15,7 +15,7 @@ use gpui::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
 use crate::PlayerHandle;
 use crate::core::ViewFlags;
-use crate::core::{PlayerCore, SUBTITLE_DELAY_STEP};
+use crate::core::{AUDIO_DELAY_STEP, PlayerCore, SUBTITLE_DELAY_STEP};
 use crate::extras::AbLoop;
 use crate::lists::speed_text;
 use crate::playlist::{Playlist, Repeat};
@@ -114,6 +114,14 @@ pub struct VideoSize {
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
 pub struct SubtitleDelay {
+    /// How much later, in ms; 0 is back in time.
+    pub by_ms: i64,
+}
+
+/// Audio ▸ Audio Delay ▸ the sound later by `by_ms` (earlier when negative; 0 resets it).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct AudioDelay {
     /// How much later, in ms; 0 is back in time.
     pub by_ms: i64,
 }
@@ -319,6 +327,29 @@ fn device_menu(view: &MenuView) -> MenuItem {
     )
 }
 
+/// Audio ▸ Audio Delay: the sound earlier or later in VLC's steps, or back in time.
+fn audio_delay_menu(open: bool) -> MenuItem {
+    MenuItem::submenu(
+        Menu::new("Audio Delay").items([
+            MenuItem::action(
+                "Earlier",
+                AudioDelay {
+                    by_ms: -AUDIO_DELAY_STEP,
+                },
+            )
+            .disabled(!open),
+            MenuItem::action(
+                "Later",
+                AudioDelay {
+                    by_ms: AUDIO_DELAY_STEP,
+                },
+            )
+            .disabled(!open),
+            MenuItem::action("Reset", AudioDelay { by_ms: 0 }).disabled(!open),
+        ]),
+    )
+}
+
 /// What A→B Loop's next press does.
 fn ab_label((a, b): (bool, bool)) -> &'static str {
     match (a, b) {
@@ -485,6 +516,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::separator(),
             audio_tracks,
             device_menu(view),
+            audio_delay_menu(open),
         ]),
         video_menu(view),
         subtitles_menu(view),
@@ -646,6 +678,10 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(SubtitleDelay, |h, a, cx| {
         let by = a.by_ms;
         h.with_core(cx, move |core, cx| core.nudge_subtitle_delay(by, cx));
+    });
+    on!(AudioDelay, |h, a, cx| {
+        let by = a.by_ms;
+        h.with_core(cx, move |core, cx| core.nudge_audio_delay(by, cx));
     });
     on!(SetAudioDevice, |h, a, cx| {
         let id = a.id.clone();

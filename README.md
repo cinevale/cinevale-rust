@@ -8,7 +8,7 @@ too), hardware decoding, tracks and subtitles, recording, snapshots, a playlist 
 next, one by one. Building it needs FFmpeg and libass: see `docs/build.md`.
 
 - **Player:** files, folders as playlists, links and live streams; controls, keys and a menu bar (the system's on
-  macOS, in the window on Linux and Windows); tracks, subtitle files and delay; chapters, Jump to Time, A→B loop,
+  macOS, in the window on Linux and Windows); tracks, subtitle files, subtitle and audio delay; chapters, Jump to Time, A→B loop,
   next frame; recording and snapshots; audio device; volume to 125 %. What each does: `docs/features.md`.
 
 ## Building

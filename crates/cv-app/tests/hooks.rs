@@ -1922,7 +1922,18 @@ fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
     menu_when_ready(&mut client, "Audio/Mute", Duration::from_secs(5));
     client.ok("player.pause", &[]).unwrap();
     client.ok("player.seek", &["2"]).unwrap();
-    let before = player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
+    // The delays are this open's: the same video opening again on the new device keeps them.
+    menu_when_ready(&mut client, "Audio/Audio Delay/Later", Duration::from_secs(5));
+    menu_when_ready(&mut client, "Audio/Audio Delay/Later", Duration::from_secs(5));
+    toast_until(&mut client, "Sound 100 ms later", Duration::from_secs(5));
+    menu_when_ready(
+        &mut client,
+        "Subtitles/Subtitle Delay/Later (H)",
+        Duration::from_secs(5),
+    );
+    let before = player_until(&mut client, Duration::from_secs(5), |p| {
+        ms(p, "position_ms") == 2000 && p["audio_delay_ms"] == 100 && p["subtitle_delay_ms"] == 50
+    });
     menu_when_ready(
         &mut client,
         &format!("Audio/Audio Device/{name}"),
@@ -1933,6 +1944,11 @@ fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
         p["open"] != before["open"] && p["opening"] == false && p["audio_device"].is_string()
     });
     assert!(ms(&after, "position_ms").abs_diff(2000) <= 100, "{after}");
+    assert_eq!(
+        (after["audio_delay_ms"].clone(), after["subtitle_delay_ms"].clone()),
+        (100.into(), 50.into()),
+        "{after}"
+    );
     assert_eq!(
         (after["paused"].clone(), after["muted"].clone()),
         (true.into(), true.into())
@@ -2007,9 +2023,14 @@ fn g_and_h_move_the_subtitles_and_a_new_open_puts_them_back() {
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 0);
     client.ok("key", &["h"]).unwrap();
     player_until(&mut client, Duration::from_secs(5), |p| p["subtitle_delay_ms"] == 50);
+    menu_when_ready(&mut client, "Audio/Audio Delay/Earlier", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| p["audio_delay_ms"] == -50);
     client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
     player_until(&mut client, Duration::from_secs(20), |p| {
-        p["opening"] == false && p["title"] == "testsrc-4s.mp4" && p["subtitle_delay_ms"] == 0
+        p["opening"] == false
+            && p["title"] == "testsrc-4s.mp4"
+            && p["subtitle_delay_ms"] == 0
+            && p["audio_delay_ms"] == 0
     });
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());

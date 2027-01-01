@@ -291,6 +291,8 @@ pub struct PlayerCore {
     ab: AbLoop,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
+    /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
+    audio_delay: i64,
     /// The pause screen (`PlayerView.qml:68-70`): the features' card sources, the card for what's open (fetched once
     /// it opens), its fetch, the timer to the delay after the last touch, and whether it shows.
     pause_sources: Vec<Rc<dyn PauseScreenSource>>,
@@ -343,6 +345,22 @@ pub fn subtitle_delay_text(delay_ms: i64) -> String {
         0 => "Subtitles in time".to_owned(),
         d if d > 0 => format!("Subtitles {d} ms later"),
         d => format!("Subtitles {} ms earlier", d.unsigned_abs()),
+    }
+}
+
+/// One step of Audio ▸ Audio Delay: 50 ms, as VLC's.
+pub const AUDIO_DELAY_STEP: i64 = 50;
+
+/// The furthest the audio delay goes either way, in ms (what lumina allows).
+pub const MAX_AUDIO_DELAY_MS: i64 = 10_000;
+
+/// "Sound 150 ms later", "… earlier", or "Sound in time".
+#[must_use]
+pub fn audio_delay_text(delay_ms: i64) -> String {
+    match delay_ms {
+        0 => "Sound in time".to_owned(),
+        d if d > 0 => format!("Sound {d} ms later"),
+        d => format!("Sound {} ms earlier", d.unsigned_abs()),
     }
 }
 
@@ -441,6 +459,7 @@ impl PlayerCore {
             ab: AbLoop::default(),
             snapshot_task: None,
             subtitle_delay: 0,
+            audio_delay: 0,
             pause_sources: Vec::new(),
             pause_card: None,
             card_task: None,
@@ -788,9 +807,19 @@ impl PlayerCore {
         }
         options.play_when_open = !self.state.paused;
         let queued = self.queued_from == Some(id);
+        // The delays are this open's and a new open clears them; the same video opening again keeps them.
+        let delays = (self.subtitle_delay, self.audio_delay);
         match self.open(&source, options, cx) {
-            Ok(new) if queued => self.queued_from = Some(new),
-            Ok(_) => {}
+            Ok(new) => {
+                if queued {
+                    self.queued_from = Some(new);
+                }
+                (self.subtitle_delay, self.audio_delay) = delays;
+                self.with_player(cx, |p| {
+                    p.set_subtitle_delay(delays.0);
+                    p.set_audio_delay(delays.1);
+                });
+            }
             Err(e) => cv_app_api::notify_user(e.to_string(), cx),
         }
     }
@@ -1047,6 +1076,7 @@ impl PlayerCore {
         self.chapters.clear();
         self.ab = AbLoop::default();
         self.subtitle_delay = 0;
+        self.audio_delay = 0;
         self.pause_card = None;
         self.card_task = None;
         self.pause_showing = false;
@@ -1244,6 +1274,9 @@ impl PlayerCore {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
                 player.set_subtitle_scale(f64::from(self.settings.subtitle_size) / 100.0);
+                // Zero for a new open; what the last one had when it opens again (another audio device).
+                player.set_subtitle_delay(self.subtitle_delay);
+                player.set_audio_delay(self.audio_delay);
                 apply_speed(&mut player, self.state.speed * self.nudge);
                 if options.play_when_open {
                     player.play();
@@ -1739,6 +1772,29 @@ impl PlayerCore {
         self.subtitle_delay = delay;
         self.with_player(cx, |p| p.set_subtitle_delay(delay));
         cv_app_api::notify_user_as("subtitle delay", subtitle_delay_text(delay), cx);
+    }
+
+    /// Audio ▸ Audio Delay: the sound later by `by_ms` (earlier when negative), or back in time with 0; a notice
+    /// says where it is.
+    pub(crate) fn nudge_audio_delay(&mut self, by_ms: i64, cx: &mut Context<Self>) {
+        if self.state.open.is_none() {
+            return;
+        }
+        let delay = if by_ms == 0 {
+            0
+        } else {
+            self.audio_delay.saturating_add(by_ms)
+        }
+        .clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS);
+        self.audio_delay = delay;
+        self.with_player(cx, |p| p.set_audio_delay(delay));
+        cv_app_api::notify_user_as("audio delay", audio_delay_text(delay), cx);
+    }
+
+    /// The audio delay, in ms.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn audio_delay(&self) -> i64 {
+        self.audio_delay
     }
 
     /// The subtitle delay, in ms.
@@ -2863,6 +2919,8 @@ mod delay_tests {
     #[test]
     fn the_subtitle_delay_notice_says_which_way() {
         assert_eq!(super::subtitle_delay_text(150), "Subtitles 150 ms later");
+        assert_eq!(super::audio_delay_text(-50), "Sound 50 ms earlier");
+        assert_eq!(super::audio_delay_text(0), "Sound in time");
         assert_eq!(super::subtitle_delay_text(-50), "Subtitles 50 ms earlier");
         assert_eq!(super::subtitle_delay_text(0), "Subtitles in time");
     }

@@ -27,8 +27,9 @@ check, and grey when they can't act.
 - Playback: play/pause, stop, record, speed (presets, slower, faster), jump forward/back, Jump to Time… (⌘J: `1:02:03`,
   `2:03` or seconds), Next Frame, A→B Loop (set A, set B, clear), chapters (Chapter ▸, previous, next), and the
   playlist's Previous, Next, Random, Repeat One/All and Quit after Playback.
-- Audio: volume, mute, the track, and Audio Device (System Default or a device; what's playing opens again on it where
-  it was; a device that's unplugged falls back to the default).
+- Audio: volume, mute, the track, Audio Device (System Default or a device; what's playing opens again on it where
+  it was, with its delays; a device that's unplugged falls back to the default), and Audio Delay (the sound earlier or
+  later in 50 ms steps, up to 10 s, for this open: later holds the sound back while the picture keeps time).
 - Video: Half/Normal/Double Size and Fit to Screen (the window to the video's pixels), full screen, Snapshot (⌥⌘S),
   aspect ratio and crop.
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
