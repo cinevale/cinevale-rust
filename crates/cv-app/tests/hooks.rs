@@ -2024,6 +2024,46 @@ fn choosing_an_audio_device_reopens_where_it_was_and_is_kept() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Regression (reported): at 4x, choosing another audio device opened the video again at 1x while the player still
+/// said 4x, with the sound out of step. The speed must reach the reopened player, not only the app's state.
+#[test]
+fn the_speed_survives_a_new_audio_device() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["audio_devices"].as_array().is_some_and(|d| !d.is_empty())
+    });
+    let name = p["audio_devices"][0].as_str().unwrap().to_owned();
+    client.ok("player.pause", &[]).unwrap();
+    menu_when_ready(&mut client, "Playback/Playback Speed/4×", Duration::from_secs(5));
+    let before = player_until(&mut client, Duration::from_secs(5), |p| p["speed"] == 4.0);
+    menu_when_ready(
+        &mut client,
+        &format!("Audio/Audio Device/{name}"),
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["open"] != before["open"] && p["opening"] == false && p["audio_device"].is_string()
+    });
+    client.ok("player.play", &[]).unwrap();
+    let started = Instant::now();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") >= 2000);
+    let wall = started.elapsed();
+    // 2 s of video at 4x is half a second; at 1x (the bug) two.
+    assert!(
+        wall < Duration::from_millis(1200),
+        "2 s played in {wall:?}: not at 4x ({p})"
+    );
+    assert_eq!(p["speed"], 4.0);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 #[test]
 fn media_information_and_keyboard_shortcuts_show_and_close() {
     if !has_display() {
