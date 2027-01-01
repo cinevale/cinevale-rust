@@ -2774,6 +2774,41 @@ fn dragging_the_seek_bar_moves_the_picture_before_the_release() {
 }
 
 #[test]
+fn audio_effects_turn_on_and_off_and_are_kept_for_the_next_start() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    for item in [
+        "Audio/Effects/Normalize Volume",
+        "Audio/Effects/Compressor",
+        "Audio/Effects/Stereo Widening",
+    ] {
+        menu_when_ready(&mut client, item, Duration::from_secs(5));
+    }
+    menu_when_ready(&mut client, "Audio/Effects/Stereo Widening", Duration::from_secs(5));
+    let chosen = |p: &Value| p["audio_effects"] == serde_json::json!(["compressor", "normalize"]);
+    player_until(&mut client, Duration::from_secs(5), chosen);
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml"))
+            .is_ok_and(|s| s.contains("audio_effects = [\"compressor\", \"normalize\"]"))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), chosen);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+#[test]
 fn the_subtitle_look_applies_and_is_kept_for_the_next_start() {
     if !has_display() {
         return;

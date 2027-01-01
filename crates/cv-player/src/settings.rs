@@ -85,6 +85,8 @@ pub struct PlayerSettings {
     pub equalizer_custom: Option<Vec<f32>>,
     /// Video ▸ Deinterlace.
     pub deinterlace: DeinterlaceMode,
+    /// Audio ▸ Effects: the ones on, by name (of [`AUDIO_EFFECTS`]).
+    pub audio_effects: Vec<String>,
 }
 
 impl PlayerSettings {
@@ -143,7 +145,28 @@ impl Default for PlayerSettings {
             equalizer: None,
             equalizer_custom: None,
             deinterlace: DeinterlaceMode::Auto,
+            audio_effects: Vec::new(),
             float_on_top: false,
+        }
+    }
+}
+
+/// Audio ▸ Effects: VLC's audio effects, as written in the settings and by name.
+pub const AUDIO_EFFECTS: [(&str, &str); 3] = [
+    ("compressor", "Compressor"),
+    ("widening", "Stereo Widening"),
+    ("normalize", "Normalize Volume"),
+];
+
+impl PlayerSettings {
+    /// The audio effects on, as gpui-video takes them.
+    #[must_use]
+    pub fn audio_effects_values(&self) -> gpui_video::AudioEffects {
+        let on = |name: &str| self.audio_effects.iter().any(|e| e == name);
+        gpui_video::AudioEffects {
+            compressor: on("compressor"),
+            widening: if on("widening") { 1.0 } else { 0.0 },
+            normalize: on("normalize"),
         }
     }
 }
@@ -228,6 +251,16 @@ impl SettingsSection for PlayerSettings {
         {
             self.subtitle_position = 0;
             fixes.push(Fix::default_used(Self::NAME, "subtitle_position"));
+        }
+        let known: Vec<String> = AUDIO_EFFECTS
+            .iter()
+            .filter(|(name, _)| self.audio_effects.iter().any(|e| e == name))
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        if known != self.audio_effects {
+            // Names this app doesn't know, or twice: the ones it knows, once, in its order.
+            self.audio_effects = known;
+            fixes.push(Fix::default_used(Self::NAME, "audio_effects"));
         }
         // A device id is short, one line: anything else wasn't written by the app.
         if self
@@ -402,6 +435,20 @@ mod tests {
         let mut s: PlayerSettings = toml::from_str("subtitle_size = 333\n").expect("parses");
         assert_eq!(s.validate().len(), 1);
         assert_eq!(s.subtitle_size, 100, "a size not offered");
+    }
+
+    #[test]
+    fn audio_effects_the_app_doesnt_know_or_twice_are_dropped() {
+        let mut s: PlayerSettings =
+            toml::from_str("audio_effects = [\"normalize\", \"reverb\", \"compressor\", \"normalize\"]\n")
+                .expect("parses");
+        assert_eq!(s.validate().len(), 1);
+        assert_eq!(s.audio_effects, ["compressor", "normalize"]);
+        let fx = s.audio_effects_values();
+        assert!(fx.compressor && fx.normalize && fx.widening == 0.0);
+        let mut s: PlayerSettings = toml::from_str("audio_effects = [\"widening\"]\n").expect("parses");
+        assert_eq!(s.validate().len(), 0);
+        assert!((s.audio_effects_values().widening - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]

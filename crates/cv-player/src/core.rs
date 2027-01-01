@@ -758,6 +758,7 @@ impl PlayerCore {
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
             .with_subtitle_style(self.settings.subtitle_style())
+            .with_audio_effects(&self.settings.audio_effects)
             .with_equalizer(self.settings.equalizer.as_deref())
             .with_float_on_top(self.settings.float_on_top)
             .with_video(
@@ -816,6 +817,26 @@ impl PlayerCore {
                 }
             });
         }));
+    }
+
+    /// Audio ▸ Effects ▸ one (`index` into `AUDIO_EFFECTS`): on or off at once, and kept in the settings.
+    pub(crate) fn toggle_audio_effect(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((name, _)) = crate::settings::AUDIO_EFFECTS.get(index) else {
+            return;
+        };
+        let on = &mut self.settings.audio_effects;
+        if on.iter().any(|e| e == name) {
+            on.retain(|e| e != name);
+        } else {
+            on.push((*name).to_owned());
+            // In the settings' order, as validation keeps them.
+            on.sort_by_key(|e| crate::settings::AUDIO_EFFECTS.iter().position(|(n, _)| n == e));
+        }
+        let effects = self.settings.audio_effects_values();
+        self.with_player(cx, move |p| p.set_audio_effects(effects));
+        self.save_player_settings("the audio effects", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
     }
 
     /// Subtitles ▸ Font, Colour, Background or Position ▸ one: at once, and kept in the settings.
@@ -1724,6 +1745,7 @@ impl PlayerCore {
                     log::warn!("player: subtitle style: {e}");
                 }
                 player.set_equalizer(self.settings.equalizer_values());
+                player.set_audio_effects(self.settings.audio_effects_values());
                 // Zero for a new open; what the last one had when it opens again (another audio device).
                 player.set_subtitle_delay(self.subtitle_delay);
                 player.set_audio_delay(self.audio_delay);

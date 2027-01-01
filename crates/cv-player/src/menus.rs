@@ -146,6 +146,14 @@ pub struct SubtitleSize {
     pub percent: u16,
 }
 
+/// Audio ▸ Effects ▸ one (an index into `AUDIO_EFFECTS`): on or off.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct ToggleAudioEffect {
+    /// An index into `AUDIO_EFFECTS`.
+    pub index: usize,
+}
+
 /// Subtitles ▸ Font, Colour, Background or Position ▸ one.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -274,6 +282,7 @@ pub struct MenuView {
     device: Option<String>,
     subtitle_size: u16,
     subtitle_style: gpui_video::SubtitleStyle,
+    audio_effects: Vec<String>,
     bookmarks: Vec<String>,
     equalizer: Option<String>,
     float_on_top: bool,
@@ -317,6 +326,7 @@ impl MenuView {
             device: None,
             subtitle_size: 100,
             subtitle_style: gpui_video::SubtitleStyle::default(),
+            audio_effects: Vec::new(),
             bookmarks: Vec::new(),
             equalizer: None,
             float_on_top: false,
@@ -339,6 +349,13 @@ impl MenuView {
     #[must_use]
     pub fn with_subtitle_size(mut self, percent: u16) -> Self {
         self.subtitle_size = percent;
+        self
+    }
+
+    /// With the audio effects on (their names).
+    #[must_use]
+    pub fn with_audio_effects(mut self, on: &[String]) -> Self {
+        self.audio_effects = on.to_vec();
         self
     }
 
@@ -801,6 +818,14 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             device_menu(view),
             audio_delay_menu(open),
             equalizer_menu(view),
+            MenuItem::submenu(
+                Menu::new("Effects").items(crate::settings::AUDIO_EFFECTS.iter().enumerate().map(
+                    |(index, (key, name))| {
+                        MenuItem::action(*name, ToggleAudioEffect { index })
+                            .checked(view.audio_effects.iter().any(|e| e == key))
+                    },
+                )),
+            ),
         ]),
         video_menu(view),
         subtitles_menu(view),
@@ -910,6 +935,29 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
         .set_aspect(Shape::parse(a.name).ok().flatten(), cx));
     on!(SetCrop, |h, a, cx| h.set_crop(Shape::parse(a.name).ok().flatten(), cx));
     bind_playlist(handle, cx);
+    bind_extras(handle, cx);
+}
+
+/// The Messages window's, the audio effects' and the subtitle look's menu actions.
+fn bind_extras(handle: &Rc<PlayerHandle>, cx: &mut App) {
+    macro_rules! on {
+        ($action:ty, |$h:ident, $a:ident, $cx:ident| $body:expr) => {{
+            let $h = Rc::clone(handle);
+            cx.on_action(move |$a: &$action, $cx: &mut App| {
+                let _ = $a;
+                $body;
+            });
+        }};
+    }
+    on!(ShowMessages, |h, a, cx| h.with_core(cx, PlayerCore::show_messages));
+    on!(ToggleAudioEffect, |h, a, cx| {
+        let index = a.index;
+        h.with_core(cx, move |core, cx| core.toggle_audio_effect(index, cx));
+    });
+    on!(SubtitleLook, |h, a, cx| {
+        let change = a.change;
+        h.with_core(cx, move |core, cx| core.set_subtitle_look(change, cx));
+    });
 }
 
 /// The playlist's and View's menu actions.
@@ -952,7 +1000,6 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
     on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
     on!(Snapshot, |h, a, cx| h.with_core(cx, PlayerCore::snapshot));
-    on!(ShowMessages, |h, a, cx| h.with_core(cx, PlayerCore::show_messages));
     on!(MediaInformation, |h, a, cx| h.with_core(cx, |core, cx| core
         .show_info(crate::dialogs::InfoKind::Media, cx)));
     on!(KeyboardShortcuts, |h, a, cx| h.with_core(cx, |core, cx| core
@@ -960,10 +1007,6 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
     on!(SubtitleSize, |h, a, cx| {
         let percent = a.percent;
         h.with_core(cx, move |core, cx| core.set_subtitle_size(percent, cx));
-    });
-    on!(SubtitleLook, |h, a, cx| {
-        let change = a.change;
-        h.with_core(cx, move |core, cx| core.set_subtitle_look(change, cx));
     });
     on!(SubtitleDelay, |h, a, cx| {
         let by = a.by_ms;
