@@ -37,6 +37,12 @@ pub const CHAT_BURST: u32 = 20;
 pub const REKEY_BURST: u32 = 5;
 /// Invite codes one member may send per window (`index.js:435`).
 pub const CODE_BURST: u32 = 5;
+/// Rosters one member may send per window, each a signature check (`index.js:436`).
+pub const ROSTER_BURST: u32 = 10;
+/// Requests for votes one member may send per window (`index.js:437`).
+pub const ELECT_BURST: u32 = 5;
+/// Votes one member may send per window (`index.js:438`).
+pub const VOTE_BURST: u32 = 5;
 
 /// Where a link stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +68,12 @@ pub enum Rated {
     Rekey,
     /// An invite code.
     Code,
+    /// A roster.
+    Roster,
+    /// A request for votes.
+    Elect,
+    /// A vote.
+    Vote,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,7 +88,7 @@ pub struct LinkState {
     state: State,
     deadline: Option<Instant>,
     bytes: usize,
-    rates: [Rate; 4],
+    rates: [Rate; 7],
 }
 
 impl LinkState {
@@ -85,7 +97,7 @@ impl LinkState {
             state,
             deadline,
             bytes: 0,
-            rates: [Rate { since: None, count: 0 }; 4],
+            rates: [Rate { since: None, count: 0 }; 7],
         }
     }
 
@@ -152,7 +164,11 @@ impl LinkState {
             // A listed member on another secret answers our proof with its chain (`index.js:483-496`).
             State::Unproven => first || matches!(msg, Wire::CatchUp { .. }),
             State::Requesting => matches!(msg, Wire::Hello(_)),
-            State::Asking => matches!(msg, Wire::Hello(_) | Wire::Admit { .. } | Wire::Denied),
+            // The member that let us in sends the host's roster at once; it's ignored until we're in.
+            State::Asking => matches!(
+                msg,
+                Wire::Hello(_) | Wire::Admit { .. } | Wire::Denied | Wire::Roster(_)
+            ),
             State::Member => true,
         }
     }

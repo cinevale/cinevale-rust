@@ -232,8 +232,15 @@ impl RoomState {
     }
 
     /// The roots `keys` descend from: votes count once per root.
-    fn groups<'a>(&self, keys: impl IntoIterator<Item = &'a MemberKey>) -> usize {
+    #[must_use]
+    pub fn groups<'a>(&self, keys: impl IntoIterator<Item = &'a MemberKey>) -> usize {
         keys.into_iter().map(|k| self.root(k)).collect::<BTreeSet<_>>().len()
+    }
+
+    /// The votes an election on a roster listing `members` needs: a majority of its groups (`roomstate.js:72-74`).
+    #[must_use]
+    pub fn needed(&self, members: &[MemberKey]) -> usize {
+        self.groups(members) / 2 + 1
     }
 }
 
@@ -607,7 +614,7 @@ fn elected(s: &RoomState, e: &Entry, i: u16, attempt: u32, roster: &Roster, vote
             return false;
         }
     }
-    let needed = s.groups(&roster.members) / 2 + 1;
+    let needed = s.needed(&roster.members);
     // New: no more votes than needed, so a proof (and the worst-case chain) stays small.
     votes.len() <= needed && s.groups(&counted) >= needed
 }

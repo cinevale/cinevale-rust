@@ -11,13 +11,17 @@ use std::time::Duration;
 use cv_room_protocol::code::InviteCode;
 use cv_room_protocol::codec::{from_bytes, to_bytes};
 use cv_room_protocol::keys::{ProofKind, Secret32, link_proof, room_signing_key, room_topic};
-use cv_room_protocol::ledger::{Chain, Entry, InvitePolicy, MediaPolicy, MemberKey, Op, RoomId, RoomOptions};
+use cv_room_protocol::ledger::{
+    Chain, Entry, InvitePolicy, MediaPolicy, MemberKey, Op, RoomId, RoomOptions, TakeoverProof,
+};
 use cv_room_protocol::limits::MAX_BROUGHT;
-use cv_room_protocol::roster::{Rekey, Ticket};
+use cv_room_protocol::limits::{HOSTLESS, HOSTLESS_ACCEPT, VOTE_AFTER};
+use cv_room_protocol::roster::{Ballot, Rekey, Ticket, Vote};
 use cv_room_protocol::wire::{Hello, Wire};
 use cv_watch_party::engine::{
-    DECLINED, ENDED, GETTING_CODE, KICKED, NO_ROOM, NOBODY_ANSWERED, NOT_A_CODE, NOT_A_MEMBER, NOT_HOST, ONE_DECLINED,
-    ONLY_HOST, ONLY_HOST_CODE, ONLY_HOST_INVITES, Room, RoomCommand, RoomError, RoomEvent, TWO_ROOMS,
+    CLAIMED_HOST, DECLINED, ENDED, GETTING_CODE, HERE_INTERVAL, KEPT_CLAIMING, KICKED, NO_ROOM, NOBODY_ANSWERED,
+    NOT_A_CODE, NOT_A_MEMBER, NOT_HOST, ONE_DECLINED, ONLY_HOST, ONLY_HOST_CODE, ONLY_HOST_INVITES, Room, RoomCommand,
+    RoomError, RoomEvent, TWO_ROOMS,
 };
 use cv_watch_party::transport::memory::{MemoryNetwork, MemoryTransport};
 use cv_watch_party::transport::{KeyFirewall, Link, LinkReceiver, LinkSender, Transport, TransportError};
@@ -1464,4 +1468,351 @@ mod local_dht {
         .await
         .expect("timed out");
     }
+}
+
+// ── Succession and elections (PLAN.md 3.9, 7.1 "takeover, election", 7.3 takeover attacks; test.js:497-690) ────────
+
+impl Member {
+    /// Waits until the room's host is `want`; returns when.
+    async fn hosted_by(&mut self, want: MemberKey) -> Instant {
+        self.next(|e| match e {
+            RoomEvent::Room { host, .. } if host == want => Ok(Instant::now()),
+            e => Err(e),
+        })
+        .await
+    }
+
+    fn saw_host(&self, want: &MemberKey) -> bool {
+        let want = format!("host: {want:?}");
+        self.log.iter().any(|e| e.starts_with("Room") && e.contains(&want))
+    }
+}
+
+/// H's room with A then B let in, everyone linked to everyone.
+async fn three(net: &MemoryNetwork, options: RoomOptions) -> (Member, Member, Member, InviteCode) {
+    let (mut h, code, _) = create(net, 1, "Hana", options).await;
+    let mut a = join(net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut b = join(net, 3, "B", code.as_str());
+    admit(&mut h, &mut b).await;
+    b.peer().await;
+    b.peer().await;
+    (h, a, b, code)
+}
+
+/// The newest roster the host sent on `l`.
+async fn roster_on(l: &mut Link<MemoryTransport>) -> cv_room_protocol::roster::Roster {
+    until(l, |w| match w {
+        Wire::Roster(r) => Some(r),
+        _ => None,
+    })
+    .await
+}
+
+/// A fallback takeover by `by` on top of `chain`.
+fn fallback(chain: &[Entry], by: &SigningKey) -> Vec<Entry> {
+    Chain::replay(chain.to_vec())
+        .unwrap()
+        .append(by, Op::Succeed(TakeoverProof::Fallback))
+        .unwrap()
+        .entries()
+        .to_vec()
+}
+
+/// An elected takeover by `by` on top of `chain`, with its own vote on `roster` (a majority only where it's alone
+/// on it).
+fn self_elected(chain: &[Entry], by: &SigningKey, roster: cv_room_protocol::roster::Roster) -> Vec<Entry> {
+    let c = Chain::replay(chain.to_vec()).unwrap();
+    let s = c.state();
+    let ballot = Ballot {
+        room: s.room,
+        host: s.host,
+        i: u16::try_from(c.entries().len()).unwrap(),
+        attempt: 0,
+        roster_seq: roster.seq,
+        candidate: MemberKey::of(by),
+    };
+    let votes = vec![Vote::sign(by, &ballot)];
+    c.append(
+        by,
+        Op::Succeed(TakeoverProof::Elected {
+            attempt: 0,
+            roster,
+            votes,
+        }),
+    )
+    .unwrap()
+    .entries()
+    .to_vec()
+}
+
+/// The host leaving: after `VOTE_AFTER` the first in line asks, the other votes, and it takes over with their votes
+/// (not the fallback, two minutes on); the new host can let people in (`test.js:319-335`).
+#[tokio::test(start_paused = true)]
+async fn the_host_leaving_hands_the_room_to_the_first_in_line() {
+    let net = MemoryNetwork::new();
+    let (h, mut a, mut b, code) = three(&net, HOST_ONLY).await;
+    let ak = key(2, &code);
+    let gone = Instant::now();
+    h.room.leave().await;
+    let elected = a.hosted_by(ak).await;
+    b.hosted_by(ak).await;
+    let took = elected - gone;
+    assert!(
+        took >= VOTE_AFTER && took < VOTE_AFTER + Duration::from_secs(5),
+        "elected after {took:?}"
+    );
+    sleep(Duration::from_secs(1)).await;
+    let mut c = join(&net, 4, "C", code.as_str());
+    admit(&mut a, &mut c).await;
+    host_still(&mut c, ak);
+}
+
+/// A member that claims the host role while linked to the host (a synced link) is removed by the host; the room
+/// goes on with the same host (`test.js:519-533`; 7.3 "takeover while the host is present, on a synced link").
+#[tokio::test(start_paused = true)]
+async fn a_claim_on_a_synced_link_gets_the_claimant_removed() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let hk = key(1, &code);
+    let mut b = join(&net, 3, "B", code.as_str());
+    admit(&mut h, &mut b).await;
+    let bk = key(3, &code);
+    sleep(Duration::from_secs(1)).await;
+    // Let in with the chain that lists it.
+    let (r, mut links, _, chain) = raw_member(&net, 100, &code, &mut h, &mut [(&mut b, bk)]).await;
+    send(&mut links[0], &Wire::Chain(fallback(&chain, &r.key))).await;
+    assert!(h.error().await.contains(CLAIMED_HOST));
+    h.listing(r.public(), false).await;
+    b.listing(r.public(), false).await;
+    assert!(!b.saw_host(&r.public()), "B followed the claim");
+    host_still(&mut b, hk);
+}
+
+fn host_still(m: &mut Member, want: MemberKey) {
+    let last = m.log.iter().rev().find(|e| e.starts_with("Room")).unwrap();
+    assert!(last.contains(&format!("host: {want:?}")), "{last}");
+}
+
+/// The only guest, alone with the host, elects itself with its own vote on the host's roster (a majority of one) and
+/// sends it on its synced link: removed, not host (`test.js:535-548`).
+#[tokio::test(start_paused = true)]
+async fn the_only_guest_cant_elect_itself_while_the_host_is_there() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let (r, mut links, _, chain) = raw_member(&net, 100, &code, &mut h, &mut []).await;
+    let roster = roster_on(&mut links[0]).await;
+    assert_eq!(roster.members, vec![r.public()]);
+    send(&mut links[0], &Wire::Chain(self_elected(&chain, &r.key, roster))).await;
+    assert!(h.error().await.contains(CLAIMED_HOST));
+    h.listing(r.public(), false).await;
+}
+
+/// A stale roster: the first guest, elected on the roster from when it was alone with the host, shows it to a member
+/// who holds a newer roster listing both: refused and answered with the member's chain (`test.js:550-566`; 7.3
+/// "with a stale roster").
+#[tokio::test(start_paused = true)]
+async fn an_election_on_a_stale_roster_is_refused() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let hk = key(1, &code);
+    let (mut rogue, mut links, secret, _) = raw_member(&net, 100, &code, &mut h, &mut []).await;
+    let alone = roster_on(&mut links[0]).await;
+    assert_eq!(alone.members, vec![rogue.public()]);
+    sleep(Duration::from_secs(1)).await;
+    let mut b = join(&net, 3, "B", code.as_str());
+    admit(&mut h, &mut b).await;
+    let bk = key(3, &code);
+    let chain = until(&mut links[0], |first| match first {
+        Wire::Chain(c) if Chain::replay(c.clone()).unwrap().state().members.contains(&bk) => Some(c),
+        _ => None,
+    })
+    .await;
+    // B has had the host's newer roster (it lists R and B) for a while.
+    sleep(Duration::from_secs(4)).await;
+    rogue.t.dial(*bk.as_bytes()).await.unwrap();
+    let mut to_b = rogue.link_to(&bk).await;
+    let first = hello(&secret, &to_b, "R", None, None);
+    send(&mut to_b, &first).await;
+    let rk = rogue.public();
+    b.next(|e| match e {
+        RoomEvent::Peer { key, .. } if key == rk => Ok(()),
+        e => Err(e),
+    })
+    .await;
+    drain(&mut to_b).await;
+    send(&mut to_b, &Wire::Chain(self_elected(&chain, &rogue.key, alone))).await;
+    let back = until(&mut to_b, |first| match first {
+        Wire::Chain(c) => Some(c),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        Chain::replay(back).unwrap().state().host,
+        hk,
+        "answered with B's own chain"
+    );
+    sleep(Duration::from_secs(2)).await;
+    b.drain().await;
+    assert!(!b.saw_host(&rogue.public()), "B took the stale election");
+}
+
+/// A queue-jumper (last in the roster) asks for votes moments after the host went, before anyone has been without it
+/// for `VOTE_AFTER`: nobody votes for it, and the first in line is elected in its turn (`test.js:568-590`).
+#[tokio::test(start_paused = true)]
+async fn a_queue_jumper_gets_no_votes_and_the_first_in_line_is_elected() {
+    let net = MemoryNetwork::new();
+    let (mut h, mut a, mut b, code) = three(&net, HOST_ONLY).await;
+    let (hk, ak, bk) = (key(1, &code), key(2, &code), key(3, &code));
+    sleep(Duration::from_secs(1)).await;
+    let (jumper, mut links, _, chain) = raw_member(&net, 100, &code, &mut h, &mut [(&mut a, ak), (&mut b, bk)]).await;
+    let roster = until(&mut links[0], |w| match w {
+        Wire::Roster(roster) if roster.members.len() == 3 => Some(roster),
+        _ => None,
+    })
+    .await;
+    for k in [ak, bk, jumper.public()] {
+        net.partition(hk.as_bytes(), k.as_bytes());
+    }
+    drop(h);
+    sleep(Duration::from_secs(3)).await;
+    let ask = Wire::Elect(cv_room_protocol::wire::Elect {
+        d: u16::try_from(chain.len()).unwrap(),
+        attempt: 0,
+        roster,
+    });
+    for link in &mut links[1..] {
+        send(link, &ask).await;
+    }
+    a.hosted_by(ak).await;
+    b.hosted_by(ak).await;
+    for link in &mut links[1..] {
+        while let Ok(Ok(Some(msg))) = timeout(Duration::ZERO, link.receiver.recv()).await {
+            assert!(
+                !matches!(from_bytes::<Wire>(&msg).unwrap(), Wire::Vote { .. }),
+                "the queue-jumper got a vote"
+            );
+        }
+    }
+}
+
+/// Handing over, then the new host leaving: the old host, first in the new host's roster, takes over again
+/// (`test.js:232-245`).
+#[tokio::test(start_paused = true)]
+async fn after_a_handover_the_old_host_takes_over_when_the_new_one_leaves() {
+    let net = MemoryNetwork::new();
+    let (mut h, mut a, mut b, code) = three(&net, HOST_ONLY).await;
+    let (hk, ak) = (key(1, &code), key(2, &code));
+    h.send(RoomCommand::Handover(ak));
+    for m in [&mut h, &mut a, &mut b] {
+        m.hosted_by(ak).await;
+    }
+    // A member can't hand it on.
+    b.send(RoomCommand::Handover(key(3, &code)));
+    assert_eq!(b.error().await, NOT_HOST);
+    sleep(Duration::from_secs(4)).await;
+    drop(a);
+    h.hosted_by(hk).await;
+    b.hosted_by(hk).await;
+}
+
+/// Too few left for a majority: without the host and cut off from B, A can't be elected (one vote of two), so after
+/// `HOSTLESS` it takes over on its own word; B, alone, does the same a step later. When they meet again the earlier in
+/// line wins on both sides (`test.js:592-610`; the ledger's "two fallbacks at once").
+#[tokio::test(start_paused = true)]
+async fn with_no_majority_the_first_in_line_falls_back_and_wins_the_fork() {
+    let net = MemoryNetwork::new();
+    let (h, mut a, mut b, code) = three(&net, HOST_ONLY).await;
+    let (ak, bk) = (key(2, &code), key(3, &code));
+    sleep(Duration::from_secs(4)).await;
+    net.partition(ak.as_bytes(), bk.as_bytes());
+    let gone = Instant::now();
+    drop(h);
+    let took = a.hosted_by(ak).await - gone;
+    assert!(
+        took >= HOSTLESS && took < HOSTLESS + Duration::from_secs(3),
+        "fell back after {took:?}"
+    );
+    b.hosted_by(bk).await;
+    net.heal(ak.as_bytes(), bk.as_bytes());
+    b.hosted_by(ak).await;
+    sleep(Duration::from_secs(5)).await;
+    a.drain().await;
+    host_still(&mut a, ak);
+}
+
+/// Three claims relayed by another member (so each is answered with a `Here` entry, not the claimant dropped) get the
+/// claimant removed (`index.js:775-785`; 7.3 "three claims → removal").
+#[tokio::test(start_paused = true)]
+async fn three_claims_get_the_claimant_removed() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let hk = key(1, &code);
+    let (c, _c_links, _, _) = raw_member(&net, 100, &code, &mut h, &mut []).await;
+    sleep(Duration::from_secs(1)).await;
+    let (_s, mut s_links, _, mut chain) = raw_member(&net, 101, &code, &mut h, &mut []).await;
+    let to_host = &mut s_links[0];
+    for round in 0..3 {
+        send(to_host, &Wire::Chain(fallback(&chain, &c.key))).await;
+        if round == 2 {
+            break;
+        }
+        // Answered with `Here` (one per `HERE_INTERVAL`); the next claim is made on top of it.
+        chain = until(to_host, |w| match w {
+            Wire::Chain(ch) if ch.len() > chain.len() && matches!(ch.last().map(|e| &e.op), Some(Op::Here)) => Some(ch),
+            _ => None,
+        })
+        .await;
+        assert_eq!(Chain::replay(chain.clone()).unwrap().state().host, hk);
+        sleep(HERE_INTERVAL).await;
+    }
+    assert!(h.error().await.contains(KEPT_CLAIMING));
+    h.listing(c.public(), false).await;
+}
+
+/// Rollback (`test.js:634-690`): cut off from the host with a rogue, A takes the rogue's fallback once it has been
+/// without the host for `HOSTLESS_ACCEPT`, then its kick of C and re-key, and moves to the rogue's secret. When the
+/// host comes back (still with C, so not alone), it answers the takeover with `Here`, which beats the fallback: A
+/// takes the host's chain and moves back to the room's secret.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_followed_a_losing_takeover_moves_back() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut c = join(&net, 4, "C", code.as_str());
+    admit(&mut h, &mut c).await;
+    let (hk, ak, ck) = (key(1, &code), key(2, &code), key(4, &code));
+    sleep(Duration::from_secs(1)).await;
+    let (r, mut links, _, chain) = raw_member(&net, 100, &code, &mut h, &mut [(&mut a, ak)]).await;
+    let rk = r.public();
+    sleep(Duration::from_secs(4)).await;
+    for x in [hk, ck] {
+        for y in [ak, rk] {
+            net.partition(x.as_bytes(), y.as_bytes());
+        }
+    }
+    sleep(HOSTLESS_ACCEPT + Duration::from_secs(1)).await;
+    let taken = Chain::replay(fallback(&chain, &r.key)).unwrap();
+    let kicked = taken.append(&r.key, Op::Kick(ck)).unwrap();
+    let at = u16::try_from(kicked.entries().len() - 1).unwrap();
+    let rekey = Rekey::sign(&r.key, &kicked.state().room, at, Secret32::new([9; 32]));
+    let to_a = &mut links[1];
+    drain(to_a).await;
+    send(to_a, &Wire::Chain(kicked.entries().to_vec())).await;
+    send(to_a, &Wire::Rekey(rekey)).await;
+    a.hosted_by(rk).await;
+    for x in [hk, ck] {
+        for y in [ak, rk] {
+            net.heal(x.as_bytes(), y.as_bytes());
+        }
+    }
+    a.hosted_by(hk).await;
+    let last = a.log.iter().rev().find(|e| e.starts_with("Room")).unwrap();
+    assert!(last.contains(&format!("{ck:?}")), "C's kick wasn't rolled back: {last}");
+    h.send(RoomCommand::Chat("back on the room's secret".to_owned()));
+    let (_, text) = a.chat().await;
+    assert_eq!(text, "back on the room's secret");
 }

@@ -5,14 +5,15 @@
 //! What it does so far: create a room, join one by its invite code (the knock both ways, shared approval, tickets,
 //! the two-rooms check), the limits on strangers and requests, chat, leaving, and the host's controls (section 3.8):
 //! kicks with their re-keys, catching up a member that missed one, moving back when a followed kick loses, new invite
-//! codes, closing invitations and ending the room. Succession (slice 9) and playback (slice 10) plug in where the code
-//! says so.
+//! codes, closing invitations and ending the room; and succession (section 3.9): the host's rosters, elections when
+//! the host is gone, the fallback when too few are left, handing over, and takeovers judged against who is linked
+//! right now. Playback (slice 10) plugs in where the code says so.
 //!
 //! Owner: [`Room`] owns the actor's task and aborts it when dropped; the actor owns the transport and, in two
 //! [`JoinSet`]s, every link's reader and writer task, so dropping the actor stops all of them. Time is tokio's
 //! monotonic clock (tests pause it). A crash leaves nothing behind: rooms live in memory only.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::IpAddr;
@@ -23,19 +24,23 @@ use cv_room_protocol::code::InviteCode;
 use cv_room_protocol::codec::{from_bytes, to_bytes};
 use cv_room_protocol::keys::{ProofKind, Secret32, check_link_proof, link_proof, room_signing_key, room_topic};
 use cv_room_protocol::ledger::{
-    Chain, Choice, Entry, InvitePolicy, Invites, LedgerError, MemberKey, Op, RoomId, RoomOptions, RoomState, choose,
+    Chain, Choice, Entry, InvitePolicy, Invites, LedgerError, MemberKey, Op, RoomId, RoomOptions, RoomState,
+    TakeoverProof, choose,
 };
 use cv_room_protocol::limits::{MAX_BROUGHT, MAX_CHAT, MAX_MEMBERS, MAX_NAME, MAX_NAME_SHOWN};
-use cv_room_protocol::roster::{Rekey, Ticket};
+use cv_room_protocol::roster::{Ballot, Rekey, Roster, Ticket, Vote};
+use cv_room_protocol::takeover::{PresenceView, TakeoverVerdict, election_due, judge_takeover, may_vote, takes_roster};
 use cv_room_protocol::text;
-use cv_room_protocol::wire::{Hello, Wire};
+use cv_room_protocol::wire::{Elect, Hello, Wire};
 use ed25519_dalek::SigningKey;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use zeroize::Zeroize;
 
-use crate::link::{CHAT_BURST, CODE_BURST, LinkState, REKEY_BURST, Rated, State};
+use crate::link::{
+    CHAT_BURST, CODE_BURST, ELECT_BURST, LinkState, REKEY_BURST, ROSTER_BURST, Rated, State, VOTE_BURST,
+};
 use crate::transport::{KeyFirewall, Link, LinkInfo, LinkReceiver, LinkSender, Transport, TransportError};
 
 /// A guest waits this long to find anyone in the room (`index.js:60`); it ends only once no link is asking.
@@ -114,6 +119,20 @@ pub const KICKED: &str = "You were removed from the room";
 pub const ENDED: &str = "The host ended the room";
 /// Invite codes remembered by topic (`index.js:242`): only the current one matters.
 const CODES_KEPT: usize = 16;
+/// The host signs who is linked to it this often, and on every join and leave (`index.js:75`).
+pub const ROSTER_INTERVAL: Duration = Duration::from_secs(3);
+/// How often the election clock looks (`index.js:912`).
+pub const ELECTION_TICK: Duration = Duration::from_secs(1);
+/// The host answers a wrong takeover with a `Here` entry at most this often (`index.js:76`).
+pub const HERE_INTERVAL: Duration = Duration::from_secs(30);
+/// Wrong takeovers by one member before the host removes it (`index.js:77`).
+pub const CLAIMS_REPORTED: usize = 3;
+/// Why a member was dropped: it claimed the host role while it could see the host (`index.js:717`).
+pub const CLAIMED_HOST: &str = "claimed to be host while the host was there";
+/// Why the host removed a member (`index.js:783`).
+pub const KEPT_CLAIMING: &str = "kept claiming to be host while the host was there";
+/// Votes remembered; a flood of requests for votes can't grow the record past this.
+const VOTES_KEPT: usize = 64;
 
 /// What the app asks of a room.
 #[derive(Debug)]
@@ -135,6 +154,8 @@ pub enum RoomCommand {
     CloseInvites,
     /// Host: end the room for everyone.
     End,
+    /// Host: hand the host role to this member.
+    Handover(MemberKey),
     /// Leave: say goodbye, flush, close. [`Room::leave`] sends it and waits.
     Leave,
 }
@@ -488,6 +509,18 @@ struct Peer {
     requested: u64,
     /// A listed member on another secret: how far the exchange of chains went.
     catch_up: CatchUp,
+    /// It has our chain (sent at admission, or taken on it): what its key signs from now on, it signed while it
+    /// could see us (`index.js:349`, `:430`).
+    synced: bool,
+}
+
+/// Our own candidacy: asking for votes to take over from a host that is gone (`index.js:870`).
+struct Candidacy {
+    d: u16,
+    attempt: u32,
+    roster: Roster,
+    votes: BTreeMap<MemberKey, [u8; 64]>,
+    at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,6 +581,28 @@ struct Actor<T: Transport> {
     topics: Vec<([u8; 32], bool)>,
     /// Set when the room has ended (failed or left): the loop stops.
     ended: bool,
+    /// Succession: the newest roster our chain's host signed (ours while we're host).
+    roster: Option<Roster>,
+    /// Host: the last roster sequence number we signed.
+    roster_seq: u64,
+    /// When we last had a link to our chain's host.
+    last_saw_host: Instant,
+    /// Every member link dropped and none has synced since, from when (`index.js:144`).
+    alone_since: Option<Instant>,
+    candidacy: Option<Candidacy>,
+    /// The highest election attempt seen for the current state, ours or another candidate's.
+    last_attempt: Option<u32>,
+    /// Who we voted for, by (entry, attempt).
+    voted_for: HashMap<(u16, u32), MemberKey>,
+    /// Host: when we last answered a wrong takeover, and when the next answer is due.
+    last_here: Option<Instant>,
+    here_due: Option<Instant>,
+    /// Host: the takeover entries each member signed while we were host, by signature (`index.js:777`).
+    claims: HashMap<MemberKey, HashSet<[u8; 64]>>,
+    /// The host at the last change, to see a new one.
+    host_before: Option<MemberKey>,
+    next_tick: Instant,
+    next_roster: Instant,
 }
 
 impl<T: Transport> Actor<T> {
@@ -589,6 +644,19 @@ impl<T: Transport> Actor<T> {
             banned,
             topics: Vec::new(),
             ended: false,
+            roster: None,
+            roster_seq: 0,
+            last_saw_host: Instant::now(),
+            alone_since: None,
+            candidacy: None,
+            last_attempt: None,
+            voted_for: HashMap::new(),
+            last_here: None,
+            here_due: None,
+            claims: HashMap::new(),
+            host_before: None,
+            next_tick: Instant::now() + ELECTION_TICK,
+            next_roster: Instant::now() + ROSTER_INTERVAL,
         }
     }
 
@@ -719,10 +787,15 @@ impl<T: Transport> Actor<T> {
             let find = (!self.any_in(State::Asking)).then_some(l.deadline);
             [l.settle, find].into_iter().flatten().min()
         });
+        let clocks = self
+            .room
+            .as_ref()
+            .map(|_| [Some(self.next_tick), Some(self.next_roster), self.here_due]);
         self.links
             .values()
             .filter_map(|p| p.link.deadline())
             .chain(looking)
+            .chain(clocks.into_iter().flatten().flatten())
             .min()
     }
 
@@ -777,6 +850,7 @@ impl<T: Transport> Actor<T> {
             silent: false,
             requested: 0,
             catch_up: CatchUp::None,
+            synced: false,
         };
         let first = if self.room.is_some() {
             self.hello(&peer, false)
@@ -852,6 +926,16 @@ impl<T: Transport> Actor<T> {
                         key: p.key,
                         name: p.name(),
                     });
+                    let now = Instant::now();
+                    // Nobody can reach us: a takeover from now on is fair, once it could be real (`index.js:550`).
+                    if self.peers.is_empty() {
+                        self.alone_since = Some(now);
+                    }
+                    // The election counts from here (`index.js:554`).
+                    if self.state().is_some_and(|s| s.host == p.key) {
+                        self.last_saw_host = now;
+                    }
+                    self.send_roster();
                 }
             }
             State::Member | State::Unproven => {}
@@ -873,6 +957,22 @@ impl<T: Transport> Actor<T> {
             self.decide_join();
         }
         self.check_looking();
+        if self.room.is_none() {
+            return;
+        }
+        if self.next_tick <= now {
+            self.next_tick = now + ELECTION_TICK;
+            self.election_tick();
+        }
+        if self.next_roster <= now {
+            self.next_roster = now + ROSTER_INTERVAL;
+            self.send_roster();
+        }
+        if self.here_due.is_some_and(|d| d <= now) {
+            self.here_due = None;
+            self.last_here = None;
+            self.say_here();
+        }
     }
 
     fn on_message(&mut self, id: u64, bytes: &[u8]) {
@@ -972,9 +1072,13 @@ impl<T: Transport> Actor<T> {
         };
         let listed = s.members.contains(&p.key) && !s.banned.contains(&p.key);
         let Some(p) = self.links.get_mut(&id) else { return };
-        if !listed || std::mem::replace(&mut p.catch_up, CatchUp::Done) != CatchUp::Sent {
+        // A second one comes when its chain changed during the exchange (it answered a takeover in ours); each costs
+        // up to 256 signature checks.
+        let ours_first = p.catch_up != CatchUp::None;
+        if !listed || !ours_first || !p.link.allow(Rated::Chain, CHAT_BURST, Instant::now()) {
             return self.close(id, false);
         }
+        p.catch_up = CatchUp::Done;
         // Nothing goes back on this link until it proves the secret: a chain behind ours is answered by our CatchUp.
         if !self.adopt(chain, None) {
             return self.close(id, false);
@@ -1128,8 +1232,18 @@ impl<T: Transport> Actor<T> {
                 self.send(id, &Wire::Code(code));
             }
         }
-        // slice 9 sends the roster here, slice 10 our ready state and a clock ping.
+        if let Some(p) = self.links.get_mut(&id) {
+            p.synced = true;
+        }
+        // A member who joined after the host left needs the host's last roster (`index.js:352`).
+        if self.state().is_some_and(|s| s.host != self.me)
+            && let Some(r) = self.roster.clone()
+        {
+            self.send(id, &Wire::Roster(r));
+        }
+        // slice 10 sends our ready state and a clock ping here.
         self.reconcile();
+        self.send_roster();
     }
 
     /// A peer's chain: take it if it wins ([`choose`]), send ours back if theirs is behind. `false`: not a valid
@@ -1140,7 +1254,7 @@ impl<T: Transport> Actor<T> {
         };
         let room = self
             .room
-            .as_mut()
+            .as_ref()
             .unwrap_or_else(|| unreachable!("adopt runs in a room"));
         match choose(&room.chain, &theirs) {
             Choice::OtherRoom => false,
@@ -1159,23 +1273,18 @@ impl<T: Transport> Actor<T> {
                 true
             }
             Choice::Ours { send_back } => {
-                if send_back && let Some(from) = from {
-                    let ours = Wire::Chain(room.chain.entries().to_vec());
+                let ours = send_back.then(|| Wire::Chain(room.chain.entries().to_vec()));
+                self.note_lost_claim(&theirs);
+                if let (Some(ours), Some(from)) = (ours, from) {
                     self.send(from, &ours);
                 }
                 true
             }
             Choice::Theirs { from: d } => {
-                // slice 9: takeovers are judged against who is linked (`judge_takeover`); until then none is taken.
-                if theirs.entries().iter().skip(d).any(|e| matches!(e.op, Op::Succeed(_))) {
-                    if let Some(from) = from {
-                        let ours = Wire::Chain(room.chain.entries().to_vec());
-                        self.send(from, &ours);
-                    }
-                    return true;
+                if self.believe(&theirs, d, from) {
+                    self.take_chain(theirs, from);
+                    self.changed();
                 }
-                self.take_chain(theirs, from);
-                self.changed();
                 true
             }
         }
@@ -1197,12 +1306,44 @@ impl<T: Transport> Actor<T> {
         for id in to {
             self.send_bytes(id, Arc::clone(&bytes));
         }
+        // A listed member still proving another secret hears it too: the exchange settles on the chain that wins
+        // now, not the one each side started with (our transports don't reconnect a link the engine closed, so a
+        // stalled catch-up wouldn't be retried as the C++ swarm did).
+        let catching: Vec<u64> = self
+            .links
+            .iter()
+            .filter(|(_, p)| p.catch_up != CatchUp::None && p.link.state() == State::Unproven)
+            .filter(|(_, p)| !banned.contains(&p.key))
+            .map(|(id, _)| *id)
+            .collect();
+        if !catching.is_empty() {
+            let room = self.in_room();
+            let msg = Wire::CatchUp {
+                chain: room.chain.entries().to_vec(),
+                rekey: room.rekey.as_ref().map(dup_rekey),
+            };
+            let bytes: Arc<[u8]> = to_bytes(&msg).into();
+            for id in catching {
+                self.send_bytes(id, Arc::clone(&bytes));
+            }
+        }
     }
 
     /// After the room's state changed: tell the app, end the room if it ended for us, refuse banned keys, drop links
     /// that can never be listed, follow the secret and the invite topic, and (host) list who members let in.
     fn changed(&mut self) {
         self.emit_room();
+        let Some(s) = self.state() else { return };
+        // A new host: a new election state, and its own rosters from now (`index.js:798-805`).
+        let new_host = self.host_before.is_some_and(|h| h != s.host);
+        self.host_before = Some(s.host);
+        if new_host {
+            self.roster = None;
+            self.candidacy = None;
+            self.last_attempt = None;
+            self.voted_for.clear();
+            self.last_saw_host = Instant::now();
+        }
         let Some(s) = self.state() else { return };
         if s.banned.contains(&self.me) || s.closed {
             let why = if s.closed { ENDED } else { KICKED };
@@ -1239,6 +1380,9 @@ impl<T: Transport> Actor<T> {
         }
         self.listen();
         self.reconcile();
+        if new_host {
+            self.send_roster();
+        }
     }
 
     /// Moves to the room topic of `secret`; links waiting on a catch-up prove it, and are let in if their proof
@@ -1452,8 +1596,34 @@ impl<T: Transport> Actor<T> {
             }
             Wire::Chain(entries) => {
                 // Each costs up to 256 signature checks.
-                if p.link.allow(Rated::Chain, CHAT_BURST, now) && !self.adopt(entries, Some(id)) {
-                    self.misbehaved(id, "sent a forged room state");
+                if p.link.allow(Rated::Chain, CHAT_BURST, now) {
+                    let ok = self.adopt(entries, Some(id));
+                    // From now on, anything this member signs was signed while linked to us (`index.js:430`).
+                    if let Some(p) = self.links.get_mut(&id) {
+                        p.synced = true;
+                    }
+                    if ok {
+                        // Linked and in step with a member again (`index.js:432`).
+                        self.alone_since = None;
+                    } else {
+                        self.misbehaved(id, "sent a forged room state");
+                    }
+                }
+            }
+            Wire::Roster(r) => {
+                // Each costs a signature check.
+                if p.link.allow(Rated::Roster, ROSTER_BURST, now) {
+                    self.on_roster(id, r);
+                }
+            }
+            Wire::Elect(ask) => {
+                if p.link.allow(Rated::Elect, ELECT_BURST, now) {
+                    self.on_elect(id, &ask);
+                }
+            }
+            Wire::Vote { d, attempt, sig } => {
+                if p.link.allow(Rated::Vote, VOTE_BURST, now) {
+                    self.on_vote(id, d, attempt, sig);
                 }
             }
             Wire::Rekey(r) => {
@@ -1469,6 +1639,340 @@ impl<T: Transport> Actor<T> {
             Wire::Bye => self.close(id, false),
             // Late first messages (an answer or a proof that lost a race) are ignored; slices 8-10 handle the rest.
             _ => {}
+        }
+    }
+
+    // ── Succession (PLAN.md section 3.9, `index.js:864-949`) ─────────────────────────────────────────────────
+
+    /// What the takeover rules need to know about who we can see right now.
+    fn view(&self) -> PresenceView {
+        let now = Instant::now();
+        let host = self.state().map(|s| s.host);
+        let links = self
+            .peers
+            .iter()
+            .filter_map(|(k, id)| self.links.get(id).map(|p| (*k, p.synced)))
+            .collect();
+        let linked = host.is_some_and(|h| self.peers.contains_key(&h));
+        PresenceView {
+            me: self.me,
+            links,
+            host_seen_ago: if linked {
+                Duration::ZERO
+            } else {
+                now.saturating_duration_since(self.last_saw_host)
+            },
+            alone_for: self.alone_since.map(|t| now.saturating_duration_since(t)),
+            newest_roster_seq: self.roster.as_ref().map(|r| r.seq),
+        }
+    }
+
+    /// Whether to take `theirs`, a chain that wins over ours from entry `d` on: each takeover in it judged against
+    /// who is linked right now (`index.js:700-748`); what to do instead happens here.
+    fn believe(&mut self, theirs: &Chain, d: usize, from: Option<u64>) -> bool {
+        let sender = from.and_then(|id| self.links.get(&id)).map(|p| p.key);
+        let view = self.view();
+        for i in d.max(1)..theirs.entries().len() {
+            let (Some(entry), Some(prev)) = (theirs.entries().get(i), theirs.state_at(i - 1)) else {
+                break;
+            };
+            let verdict = judge_takeover(self.in_room().chain.state(), prev, entry, sender.as_ref(), &view);
+            match verdict {
+                TakeoverVerdict::Accept => {}
+                TakeoverVerdict::StepDown => break,
+                TakeoverVerdict::SendOurs => {
+                    if let Some(from) = from {
+                        let ours = Wire::Chain(self.in_room().chain.entries().to_vec());
+                        self.send(from, &ours);
+                    }
+                    return false;
+                }
+                TakeoverVerdict::Misbehaved => {
+                    // On this link or another one still open (`index.js:715`).
+                    if let Some(link) = self.peers.get(&entry.by).copied().or(from) {
+                        self.misbehaved(link, CLAIMED_HOST);
+                    }
+                    return false;
+                }
+                TakeoverVerdict::AnswerHere => {
+                    let entry = entry.clone();
+                    self.answer_takeover(&entry);
+                    return false;
+                }
+                TakeoverVerdict::AskOldHost => {
+                    // Not our call to replace a host we can still see: it answers (`index.js:742`).
+                    if let Some(&old) = self.peers.get(&prev.host) {
+                        self.send(old, &Wire::Chain(theirs.entries().to_vec()));
+                    }
+                    return false;
+                }
+                TakeoverVerdict::WaitHostless => return false,
+            }
+        }
+        true
+    }
+
+    /// A takeover of us that lost to our own later entries still counts against its author (`index.js:694-698`).
+    fn note_lost_claim(&mut self, theirs: &Chain) {
+        let Some(room) = &self.room else { return };
+        let ours = &room.chain;
+        let d = ours
+            .entries()
+            .iter()
+            .zip(theirs.entries())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let Some(entry) = theirs.entries().get(d) else { return };
+        let of_us = d > 0
+            && matches!(entry.op, Op::Succeed(_))
+            && theirs.state_at(d - 1).is_some_and(|s| s.host == self.me)
+            && ours.state().host == self.me;
+        if of_us {
+            let entry = entry.clone();
+            self.note_claim(&entry);
+        }
+    }
+
+    /// Someone claimed our host role while we were still here for others: a `Here` entry beats it
+    /// ([`choose`]), at most one per [`HERE_INTERVAL`], the next one when it's due (`index.js:758-773`).
+    fn answer_takeover(&mut self, entry: &Entry) {
+        self.note_claim(entry);
+        let Some(s) = self.state() else { return };
+        // A kick already answers it.
+        if s.host != self.me || s.banned.contains(&entry.by) {
+            return;
+        }
+        if let Some(last) = self.last_here
+            && Instant::now() < last + HERE_INTERVAL
+        {
+            self.here_due.get_or_insert(last + HERE_INTERVAL);
+            return;
+        }
+        self.say_here();
+    }
+
+    /// Host: appends a `Here` entry and sends it to everyone.
+    fn say_here(&mut self) {
+        if self.state().is_none_or(|s| s.host != self.me || s.closed) {
+            return;
+        }
+        self.last_here = Some(Instant::now());
+        // A full chain can't take it; a later claim is answered by its author's removal instead.
+        if let Ok(next) = self.in_room().chain.append(&self.key, Op::Here) {
+            self.take_chain(next, None);
+            self.changed();
+        }
+    }
+
+    /// A member that claims our role [`CLAIMS_REPORTED`] times while we're here is removed: an honest member cut off
+    /// from us claims once per time it loses us. Counted by entry, since one claim reaches us on many links
+    /// (`index.js:775-785`).
+    fn note_claim(&mut self, entry: &Entry) {
+        let seen = self.claims.entry(entry.by).or_default();
+        if seen.len() < CLAIMS_REPORTED {
+            seen.insert(entry.sig);
+        }
+        let reported = seen.len() == CLAIMS_REPORTED;
+        let listed = self
+            .state()
+            .is_some_and(|s| s.host == self.me && s.members.contains(&entry.by));
+        if !(reported && listed) {
+            return;
+        }
+        self.out.emit(RoomEvent::Error(format!(
+            "removed {}: {KEPT_CLAIMING}",
+            short(&entry.by)
+        )));
+        // A full chain can't take the kick; the claims still lose to our entries.
+        let _ = self.kick(entry.by);
+    }
+
+    /// Host: signs who is linked to us now and sends it to every member (`index.js:875-881`).
+    fn send_roster(&mut self) {
+        let Some(s) = self.state() else { return };
+        if s.host != self.me || s.closed {
+            return;
+        }
+        let members: Vec<MemberKey> = s
+            .members
+            .iter()
+            .filter(|k| **k != self.me && self.peers.contains_key(k))
+            .copied()
+            .collect();
+        let room = s.room;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.roster_seq = now_ms.max(self.roster_seq.saturating_add(1));
+        let roster = Roster::sign(&self.key, &room, self.roster_seq, members);
+        self.roster = Some(roster.clone());
+        self.next_roster = Instant::now() + ROSTER_INTERVAL;
+        self.pass_on(None, |_| Some(Wire::Roster(roster)));
+    }
+
+    /// The host's roster, passed on by a member: kept if it's newer and signed for our state, and passed on to the
+    /// members not linked to the host (`index.js:885-889`).
+    fn on_roster(&mut self, from: u64, roster: Roster) {
+        let Some(s) = self.state() else { return };
+        if !takes_roster(s, &self.view(), &roster) {
+            return;
+        }
+        self.roster = Some(roster.clone());
+        self.pass_on(Some(from), |_| Some(Wire::Roster(roster)));
+    }
+
+    /// Once a second (`index.js:893-911`): while the host is linked, nothing; without it, the n-th member of the
+    /// host's roster asks for votes in its turn and again every `ELECTION_TIMEOUT`, and with no majority for
+    /// `HOSTLESS` the first in line takes over on its own word.
+    fn election_tick(&mut self) {
+        let now = Instant::now();
+        let Some(s) = self.state() else { return };
+        if s.closed || s.host == self.me {
+            return;
+        }
+        if self.peers.contains_key(&s.host) {
+            self.last_saw_host = now;
+            self.candidacy = None;
+            return;
+        }
+        let view = self.view();
+        let chain = &self.in_room().chain;
+        let d = u16::try_from(chain.entries().len()).unwrap_or(u16::MAX);
+        let last_ask = self
+            .candidacy
+            .as_ref()
+            .filter(|c| c.d == d)
+            .map(|c| now.saturating_duration_since(c.at));
+        let due = election_due(chain, self.roster.as_ref(), &view, last_ask);
+        if due.elect
+            && let Some(roster) = self.roster.clone()
+        {
+            let attempt = self.last_attempt.map_or(0, |a| a.saturating_add(1));
+            self.last_attempt = Some(attempt);
+            let ask = Elect { d, attempt, roster };
+            let mut votes = BTreeMap::new();
+            let me = self.me;
+            if let Some(sig) = self.vote(&me, &ask) {
+                votes.insert(me, sig);
+            }
+            self.candidacy = Some(Candidacy {
+                d,
+                attempt,
+                roster: ask.roster.clone(),
+                votes,
+                at: now,
+            });
+            self.pass_on(None, |_| Some(Wire::Elect(ask)));
+            self.tally();
+        }
+        if due.fallback
+            && let Ok(next) = self
+                .in_room()
+                .chain
+                .append(&self.key, Op::Succeed(TakeoverProof::Fallback))
+        {
+            self.take_chain(next, None);
+            self.changed();
+        }
+    }
+
+    /// Our vote for `candidate`'s `ask`, if we may give it (`may_vote`, `index.js:913-927`).
+    fn vote(&mut self, candidate: &MemberKey, ask: &Elect) -> Option<[u8; 64]> {
+        let room = self.room.as_ref()?;
+        let voted = self.voted_for.get(&(ask.d, ask.attempt));
+        if !may_vote(&room.chain, &self.view(), voted, candidate, ask) {
+            return None;
+        }
+        let s = room.chain.state();
+        let ballot = Ballot {
+            room: s.room,
+            host: s.host,
+            i: ask.d,
+            attempt: ask.attempt,
+            roster_seq: ask.roster.seq,
+            candidate: *candidate,
+        };
+        let sig = Vote::sign(&self.key, &ballot).sig;
+        if self.voted_for.len() >= VOTES_KEPT {
+            // Only votes for the entry we're on can matter.
+            self.voted_for.retain(|(d, _), _| *d == ask.d);
+        }
+        self.voted_for.insert((ask.d, ask.attempt), *candidate);
+        self.last_attempt = Some(self.last_attempt.map_or(ask.attempt, |a| a.max(ask.attempt)));
+        Some(sig)
+    }
+
+    /// A candidate asks for our vote.
+    fn on_elect(&mut self, from: u64, ask: &Elect) {
+        let Some(candidate) = self.links.get(&from).map(|p| p.key) else {
+            return;
+        };
+        if let Some(sig) = self.vote(&candidate, ask) {
+            let vote = Wire::Vote {
+                d: ask.d,
+                attempt: ask.attempt,
+                sig,
+            };
+            self.send(from, &vote);
+        }
+    }
+
+    /// A vote for our candidacy: counted if it's for this entry and attempt, from the roster, and signed
+    /// (`index.js:933-939`).
+    fn on_vote(&mut self, from: u64, d: u16, attempt: u32, sig: [u8; 64]) {
+        let (Some(by), Some(s)) = (self.links.get(&from).map(|p| p.key), self.state()) else {
+            return;
+        };
+        let len = self.in_room().chain.entries().len();
+        let Some(c) = &self.candidacy else { return };
+        if d != c.d || attempt != c.attempt || usize::from(c.d) != len || !c.roster.members.contains(&by) {
+            return;
+        }
+        let ballot = Ballot {
+            room: s.room,
+            host: s.host,
+            i: c.d,
+            attempt: c.attempt,
+            roster_seq: c.roster.seq,
+            candidate: self.me,
+        };
+        if !(Vote { by, sig }).verify(&ballot) {
+            return;
+        }
+        if let Some(c) = &mut self.candidacy {
+            c.votes.insert(by, sig);
+        }
+        self.tally();
+    }
+
+    /// Enough votes, one per group of the roster: take over, with exactly those as the proof (`index.js:943-949`).
+    fn tally(&mut self) {
+        let (Some(c), Some(s)) = (&self.candidacy, self.state()) else {
+            return;
+        };
+        if usize::from(c.d) != self.in_room().chain.entries().len() {
+            return;
+        }
+        let needed = s.needed(&c.roster.members);
+        let mut roots = BTreeSet::new();
+        let mut votes = Vec::new();
+        for (by, sig) in &c.votes {
+            if roots.len() < needed && roots.insert(s.root(by)) {
+                votes.push(Vote { by: *by, sig: *sig });
+            }
+        }
+        if roots.len() < needed {
+            return;
+        }
+        let proof = TakeoverProof::Elected {
+            attempt: c.attempt,
+            roster: c.roster.clone(),
+            votes,
+        };
+        self.candidacy = None;
+        if let Ok(next) = self.in_room().chain.append(&self.key, Op::Succeed(proof)) {
+            self.take_chain(next, None);
+            self.changed();
         }
     }
 
@@ -1501,6 +2005,8 @@ impl<T: Transport> Actor<T> {
                 // A moment for the other members' proofs, so a fake room can't win just by answering first.
                 l.settle.get_or_insert(Instant::now() + SECRET_SETTLE);
             }
+            // The host's roster, sent as soon as we were let in: the next one comes once we're in.
+            Wire::Roster(_) => {}
             Wire::Denied => {
                 // One member's answer, not the room's: others can still let us in.
                 let first = self
@@ -1638,6 +2144,11 @@ impl<T: Transport> Actor<T> {
             }
             RoomCommand::End => {
                 if let Err(why) = self.act(Op::Close, NOT_HOST) {
+                    self.out.emit(RoomEvent::Error(why.to_owned()));
+                }
+            }
+            RoomCommand::Handover(key) => {
+                if let Err(why) = self.act(Op::Handover(key), NOT_HOST) {
                     self.out.emit(RoomEvent::Error(why.to_owned()));
                 }
             }
