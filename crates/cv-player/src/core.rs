@@ -332,6 +332,9 @@ pub struct PlayerCore {
     subtitle_delay: i64,
     /// The secondary subtitle track's own delay, this open's as `subtitle_delay`.
     secondary_subtitle_delay: i64,
+    /// After opening the same video again here (another device, video track, deinterlacing or mix): the audio track
+    /// it was playing, chosen again once the tracks are listed (their ids are the file's stream indices).
+    reselect_audio: Option<u32>,
     /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
     audio_delay: i64,
     /// The pause screen (`PlayerView.qml:68-70`): the features' card sources, the card for what's open (fetched once
@@ -531,6 +534,7 @@ impl PlayerCore {
             snapshot_task: None,
             subtitle_delay: 0,
             secondary_subtitle_delay: 0,
+            reselect_audio: None,
             audio_delay: 0,
             pause_sources: Vec::new(),
             pause_card: None,
@@ -1423,6 +1427,7 @@ impl PlayerCore {
         // The delays, the loop and the bookmarks are this open's, and a new open clears them; the same video
         // opening again keeps them.
         let delays = (self.subtitle_delay, self.audio_delay, self.secondary_subtitle_delay);
+        let audio = self.state.audio_tracks.iter().find(|t| t.selected).map(|t| t.id);
         let (ab, bookmarks) = (self.ab, self.bookmarks.clone());
         // Through the close inside the open, to the start that reads it.
         self.next_stream = self.video_stream;
@@ -1438,6 +1443,7 @@ impl PlayerCore {
                     p.set_audio_delay(delays.1);
                     p.set_secondary_subtitle_delay(delays.2);
                 });
+                self.reselect_audio = audio;
             }
             Err(e) => {
                 // Not carried to some later, different open.
@@ -1702,6 +1708,7 @@ impl PlayerCore {
         self.video_stream = self.next_stream.take();
         self.subtitle_delay = 0;
         self.secondary_subtitle_delay = 0;
+        self.reselect_audio = None;
         self.audio_delay = 0;
         self.pause_card = None;
         self.card_task = None;
@@ -2194,6 +2201,15 @@ impl PlayerCore {
             self.state.audio_tracks = audio;
             self.state.subtitle_tracks = subtitles;
             self.state.secondary_subtitle = secondary;
+            if let Some(id) = self.reselect_audio.filter(|_| !self.state.audio_tracks.is_empty()) {
+                self.reselect_audio = None;
+                let listed = self.state.audio_tracks.iter().find(|t| t.id == id);
+                if listed.is_some_and(|t| !t.selected)
+                    && let Err(e) = self.select_audio(id, cx)
+                {
+                    log::warn!("player: the audio track after opening again: {e}");
+                }
+            }
             self.chapters = chapters;
             self.state.qualities = qualities;
             self.state.quality = quality;

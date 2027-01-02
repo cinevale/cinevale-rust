@@ -3121,6 +3121,37 @@ fn the_stereo_mode_menu_is_instant_and_kept() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Opening again here (a mix change, as for another device or video track) keeps the audio track chosen.
+#[test]
+fn opening_again_keeps_the_audio_track() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["audio_tracks"].as_array().is_some_and(|a| a.len() == 2)
+    });
+    menu_when_ready(&mut client, "Audio/Audio Track/fr · High tone", Duration::from_secs(5));
+    let before = player_until(&mut client, Duration::from_secs(5), |p| {
+        p["audio"].as_str().is_some_and(|a| a.contains("High tone"))
+    });
+    menu_when_ready(
+        &mut client,
+        "Audio/Mix Mode/Binaural (Headphones)",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["open"] != before["open"]
+            && p["opening"] == false
+            && p["audio"].as_str().is_some_and(|a| a.contains("High tone"))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 /// Audio ▸ Mix Mode: Binaural on a 5.1 clip opens it again where it was, with all six channels decoded and folded to
 /// the two this machine's device takes; kept in `settings.toml`; the menu offers only what the device can use.
 #[test]
