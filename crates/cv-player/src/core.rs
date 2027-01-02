@@ -804,6 +804,10 @@ impl PlayerCore {
     }
 
     /// The audio output devices (id, name) last listed, and the one chosen (`None`: the system's default).
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(dead_code, reason = "read by the test hooks' state")
+    )]
     pub(crate) fn audio_devices(&self) -> (&[(String, String)], Option<&str>) {
         (&self.devices, self.settings.audio_device.as_deref())
     }
@@ -2064,6 +2068,10 @@ impl PlayerCore {
     }
 
     /// The playlist, for the panel, the menus and the hooks.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(dead_code, reason = "read by the test hooks' state")
+    )]
     pub(crate) fn playlist(&self) -> &Playlist {
         &self.playlist
     }
@@ -2086,6 +2094,10 @@ impl PlayerCore {
     }
 
     /// The View menu's switches.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(dead_code, reason = "read by the test hooks' state")
+    )]
     pub(crate) fn view(&self) -> ViewFlags {
         self.view
     }
@@ -2106,11 +2118,19 @@ impl PlayerCore {
     }
 
     /// The open's chapters.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(dead_code, reason = "read by the test hooks' state")
+    )]
     pub(crate) fn chapters(&self) -> &[Chapter] {
         &self.chapters
     }
 
     /// The A→B loop.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(dead_code, reason = "read by the test hooks' state")
+    )]
     pub(crate) fn ab(&self) -> AbLoop {
         self.ab
     }
@@ -2425,6 +2445,10 @@ impl PlayerCore {
     }
 
     /// The bookmarks, for the menus and the test hooks.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(dead_code, reason = "read by the test hooks' state")
+    )]
     pub(crate) fn bookmarks(&self) -> &[Duration] {
         self.bookmarks.list()
     }

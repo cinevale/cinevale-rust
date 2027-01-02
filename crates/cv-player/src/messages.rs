@@ -84,6 +84,13 @@ pub fn forget(window: &mut Window, cx: &mut App) {
 }
 
 impl Render for MessagesWindow {
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        allow(
+            unused_variables,
+            reason = "the window is read only for the test hooks' frame marker"
+        )
+    )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "test-hooks")]
         cv_ui::test_ids::begin_frame(window, cx);
