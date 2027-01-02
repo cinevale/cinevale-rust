@@ -22,7 +22,7 @@ gpui_platform = { git = "https://github.com/cinevale/gpui", rev = "330c43a372587
 # Our video playback crate (GPL-3.0): lumina-video's decoding, sound and sync drawn through our GPUI fork, at the
 # rev that pins the same GPUI. **C code**: FFmpeg (LGPL/GPL) and libass (ISC), linked from the system; `hwdec` adds
 # hardware decoding (VideoToolbox, VA-API, NVDEC), loaded at run time.
-gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "8004224c768a3728cb8887e684e80a09f23e5716", features = ["hwdec"] }
+gpui-video = { git = "https://github.com/cinevale/gpui-video", rev = "e2fab05bf736e5cc96f9102f53225bcaa07f046b", features = ["hwdec"] }
 
 # Small crates, each already in the tree through GPUI (so no new code is built), at the versions it uses.
 thiserror = "2"

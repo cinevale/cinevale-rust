@@ -65,6 +65,8 @@ actions!(
         ToggleRecord,
         /// Shows the next frame, paused (VLC's E).
         StepFrame,
+        /// Shows the previous frame, paused (VLC 4's Shift+E).
+        StepBack,
         /// Subtitles 50 ms earlier (VLC's G).
         SubtitlesEarlier,
         /// Subtitles 50 ms later (VLC's H).
@@ -73,6 +75,9 @@ actions!(
         CloseList
     ]
 );
+
+/// What Previous Frame says at the first frame.
+const FIRST_FRAME: &str = "This is the first frame.";
 
 /// The player's keys, the C++ app's (`PlayerView.qml:253-272`): they act while the player has the keyboard.
 pub fn bind_keys(cx: &mut App) {
@@ -89,6 +94,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f", ToggleFullscreen, context),
         KeyBinding::new("r", ToggleRecord, context),
         KeyBinding::new("e", StepFrame, context),
+        KeyBinding::new("shift-e", StepBack, context),
         KeyBinding::new("g", SubtitlesEarlier, context),
         KeyBinding::new("h", SubtitlesLater, context),
         KeyBinding::new("escape", CloseList, Some("Player")),
@@ -2147,6 +2153,17 @@ impl PlayerCore {
         }
     }
 
+    /// Playback ▸ Previous Frame (Shift+E): paused, one frame back. At the first frame it says so; a step that
+    /// found no earlier frame after its retries says so when it ends (`take_step_back_result`, read with the state).
+    pub(crate) fn step_back(&mut self, cx: &mut Context<Self>) {
+        if self.state.open.is_some() && self.live.is_none() && !self.room_refuses(cx) {
+            if self.with_player(cx, gpui_video::Player::step_back) == Some(gpui_video::StepBack::AtStart) {
+                cv_app_api::notify_user(FIRST_FRAME, cx);
+            }
+            self.wake(cx);
+        }
+    }
+
     /// Video ▸ Snapshot (⌥⌘S): the picture showing, saved as a PNG in the snapshots folder off the UI thread; a
     /// toast says where, with Show in folder.
     pub(crate) fn snapshot(&mut self, cx: &mut Context<Self>) {
@@ -3335,6 +3352,10 @@ impl PlayerCore {
             DecodePath::Software => format!("software: {}", software_reason(&p.reason)),
         });
         self.take_tracks(tracks, position, cx);
+        if self.with_player(cx, gpui_video::Player::take_step_back_result) == Some(Some(gpui_video::StepBack::AtStart))
+        {
+            cv_app_api::notify_user(FIRST_FRAME, cx);
+        }
         if state == State::Ended && !self.ended {
             self.on_ended(id, cx);
         }
@@ -3618,6 +3639,7 @@ impl Render for PlayerCore {
             .on_action(cx.listener(|core, _: &ToggleFullscreen, w, cx| core.run(Control::Fullscreen, w, cx)))
             .on_action(cx.listener(|core, _: &ToggleRecord, w, cx| core.run(Control::Record, w, cx)))
             .on_action(cx.listener(|core, _: &StepFrame, _, cx| core.step_frame(cx)))
+            .on_action(cx.listener(|core, _: &StepBack, _, cx| core.step_back(cx)))
             .on_action(cx.listener(|core, _: &SubtitlesEarlier, _, cx| {
                 core.nudge_subtitle_delay(-SUBTITLE_DELAY_STEP, cx);
             }))

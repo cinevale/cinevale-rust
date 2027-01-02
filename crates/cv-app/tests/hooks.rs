@@ -1965,6 +1965,67 @@ fn a_folder_plays_as_a_playlist_and_moves_on_by_itself() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Previous Frame (Shift+E and Playback ▸ Previous Frame): paused, one frame back each time, on the frames ffprobe
+/// lists for the clip (25 fps: `ffprobe -show_entries frame=pts_time testsrc-4s.mp4` gives …, 1.920, 1.960, 2.000);
+/// at the first frame it says so.
+#[test]
+fn previous_frame_steps_back_one_frame_paused_and_says_so_at_the_start() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["2"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2_000);
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("key", &["shift-e"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        ms(p, "position_ms") == 1_960 && p["paused"] == true
+    });
+    menu_when_ready(&mut client, "Playback/Previous Frame", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        ms(p, "position_ms") == 1_920 && p["paused"] == true
+    });
+    // At the first frame: nothing earlier, and the toast says so.
+    client.ok("player.seek", &["0"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 0);
+    client.ok("key", &["shift-e"]).unwrap();
+    toast_until(&mut client, "This is the first frame.", Duration::from_secs(5));
+    assert_eq!(ms(&player(&mut client), "position_ms"), 0);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// In a room Previous Frame is refused as Next Frame is: it would put this viewer out of step.
+#[cfg(feature = "demo")]
+#[test]
+fn previous_frame_is_refused_in_a_room() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start_in_demo_room(home.path(), "control");
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    client.ok("player.seek", &["2"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2_000);
+    client.ok("hover", &["player"]).unwrap();
+    client.ok("key", &["shift-e"]).unwrap();
+    toast_until(&mut client, "out of step", Duration::from_secs(5));
+    assert_eq!(ms(&player(&mut client), "position_ms"), 2_000);
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 #[test]
 fn chapters_jump_to_time_a_b_loop_and_next_frame_from_the_playback_menu() {
     if !has_display() {

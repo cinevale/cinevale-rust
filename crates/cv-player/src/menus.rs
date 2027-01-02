@@ -75,6 +75,8 @@ actions!(
         ShowPlaylist,
         /// Playback ▸ Next Frame.
         NextFrame,
+        /// Playback ▸ Previous Frame.
+        PreviousFrame,
         /// Playback ▸ Jump to Time….
         JumpToTime,
         /// Playback ▸ A→B Loop.
@@ -820,6 +822,7 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::action("Jump Back", JumpBack).disabled(!open),
             MenuItem::action("Jump to Time…", JumpToTime).disabled(!open || view.live),
             MenuItem::action("Next Frame", NextFrame).disabled(!open || view.live),
+            MenuItem::action("Previous Frame", PreviousFrame).disabled(!open || view.live),
             MenuItem::action(ab_label(view.ab), AbLoopPress)
                 .checked(view.ab.0)
                 .disabled(!open || view.live),
@@ -1038,6 +1041,7 @@ fn bind_playlist(handle: &Rc<PlayerHandle>, cx: &mut App) {
         .edit_view(|v| v.shuffle_repeat = !v.shuffle_repeat, cx));
     on!(ShowPlaylist, |h, a, cx| h.edit_view(|v| v.playlist = !v.playlist, cx));
     on!(NextFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_frame));
+    on!(PreviousFrame, |h, a, cx| h.with_core(cx, PlayerCore::step_back));
     on!(Snapshot, |h, a, cx| h.with_core(cx, PlayerCore::snapshot));
     on!(MediaInformation, |h, a, cx| h.with_core(cx, |core, cx| core
         .show_info(crate::dialogs::InfoKind::Media, cx)));

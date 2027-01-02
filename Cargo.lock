@@ -2412,7 +2412,7 @@ dependencies = [
 [[package]]
 name = "gpui-video"
 version = "0.1.0"
-source = "git+https://github.com/cinevale/gpui-video?rev=8004224c768a3728cb8887e684e80a09f23e5716#8004224c768a3728cb8887e684e80a09f23e5716"
+source = "git+https://github.com/cinevale/gpui-video?rev=e2fab05bf736e5cc96f9102f53225bcaa07f046b#e2fab05bf736e5cc96f9102f53225bcaa07f046b"
 dependencies = [
  "ffmpeg-next",
  "gpui",
