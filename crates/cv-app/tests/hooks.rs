@@ -3005,6 +3005,123 @@ fn the_subtitle_look_applies_and_is_kept_for_the_next_start() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Subtitles ▸ Secondary Subtitle Track shows a second track with the primary; the primary's own track is greyed
+/// there; its delay is its own (with a notice); choosing it as the primary turns the secondary off.
+#[test]
+fn the_secondary_subtitle_menu_picks_a_second_track_with_its_own_delay() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["subtitle_tracks"].as_array().is_some_and(|t| t.len() == 1)
+    });
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.subfile", &[&media("a-line.srt")]).unwrap();
+    let p = player_until(&mut client, Duration::from_secs(5), |p| {
+        p["subtitle"].as_str().is_some_and(|s| s.contains("a-line"))
+    });
+    assert!(p["secondary_subtitle"].is_null(), "none at first: {p}");
+    assert_eq!(p["secondary_subtitle_position"], "above");
+    let primary = p["subtitle"].as_str().unwrap().to_owned();
+    // The primary's own track can't be the secondary: greyed, so the menu command finds nothing to press.
+    assert!(
+        client
+            .call("menu", &[&format!("Subtitles/Secondary Subtitle Track/{primary}")])
+            .unwrap()
+            .is_err(),
+        "the primary's row is greyed"
+    );
+    menu_when_ready(
+        &mut client,
+        "Subtitles/Secondary Subtitle Track/eng · Embedded",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["secondary_subtitle"] == "eng · Embedded" && p["subtitle"] == primary.as_str()
+    });
+    client.ok("player.seek", &["1"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 1000);
+    client.ok("hover", &["player"]).unwrap();
+    let shot = home.path().join("secondary.png");
+    client.ok("screenshot", &[&shot.display().to_string()]).unwrap();
+    for _ in 0..2 {
+        menu_when_ready(
+            &mut client,
+            "Subtitles/Secondary Subtitle Delay/Later",
+            Duration::from_secs(5),
+        );
+    }
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["secondary_subtitle_delay_ms"] == 100 && p["subtitle_delay_ms"] == 0
+    });
+    toast_until(&mut client, "Secondary subtitles 100 ms later", Duration::from_secs(5));
+    menu_when_ready(
+        &mut client,
+        "Subtitles/Secondary Subtitle Delay/Reset",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["secondary_subtitle_delay_ms"] == 0
+    });
+    // The newest choice wins: the secondary's track as the primary turns the secondary off.
+    menu_when_ready(
+        &mut client,
+        "Subtitles/Subtitle Track/eng · Embedded",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["subtitle"] == "eng · Embedded" && p["secondary_subtitle"].is_null()
+    });
+    // And by hook, refused for the primary's own track with a plain message.
+    let refused = client.call("player.sub2", &["1"]).unwrap();
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("already showing")),
+        "{refused:?}"
+    );
+    assert!(shot.metadata().is_ok_and(|m| m.len() > 0), "a screenshot");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// Subtitles ▸ Secondary Position: above the primary by default; Top is kept in `settings.toml` for the next start.
+#[test]
+fn the_secondary_position_is_kept_for_the_next_start() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64()
+    });
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["secondary_subtitle_position"] == "above"
+    });
+    menu_when_ready(&mut client, "Subtitles/Secondary Position/Top", Duration::from_secs(5));
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["secondary_subtitle_position"] == "top"
+    });
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml"))
+            .is_ok_and(|s| s.contains("secondary_subtitle_position = \"top\""))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| {
+        p["secondary_subtitle_position"] == "top"
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 #[test]
 fn the_subtitle_text_size_applies_and_is_kept_for_the_next_start() {
     if !has_display() {

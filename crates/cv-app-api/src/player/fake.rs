@@ -329,6 +329,36 @@ impl PlayerApi for FakePlayer {
                 t.selected = Some(t.id) == id;
             }
         }
+        {
+            let mut s = self.state.borrow_mut();
+            if id.is_some() && s.secondary_subtitle == id {
+                // The newest choice wins, as the player does.
+                s.secondary_subtitle = None;
+            }
+        }
+        self.emit(&PlayerEvent::Changed, cx);
+        Ok(())
+    }
+
+    fn select_secondary_subtitle(&self, id: Option<u32>, cx: &mut App) -> Result<(), PlayerError> {
+        self.log(format!("select_secondary_subtitle {id:?}"));
+        {
+            let mut s = self.state.borrow_mut();
+            if s.open.is_none() {
+                return Err(PlayerError::NothingOpen);
+            }
+            if let Some(id) = id {
+                let track = s
+                    .subtitle_tracks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .ok_or(PlayerError::NoSuchTrack(id))?;
+                if track.selected {
+                    return Err(PlayerError::SameTrack(id));
+                }
+            }
+            s.secondary_subtitle = id;
+        }
         self.emit(&PlayerEvent::Changed, cx);
         Ok(())
     }
@@ -662,6 +692,37 @@ mod tests {
             );
             api.select_subtitle(None, cx).unwrap();
             assert!(!api.state(cx).subtitle_tracks[0].selected);
+        });
+    }
+
+    #[test]
+    fn a_secondary_subtitle_is_never_the_selected_track() {
+        TestAppContext::single().update(|cx| {
+            let (_fake, api, _seen, _sub) = player(cx);
+            assert_eq!(
+                api.select_secondary_subtitle(Some(1), cx),
+                Err(PlayerError::NothingOpen)
+            );
+            let (src, opts) = file("a");
+            api.open(src, opts, cx).unwrap();
+            let en = api.add_subtitle(Path::new("/subs/film.en.srt"), cx).unwrap();
+            let fr = api.add_subtitle(Path::new("/subs/film.fr.srt"), cx).unwrap();
+            assert_eq!(
+                api.select_secondary_subtitle(Some(fr), cx),
+                Err(PlayerError::SameTrack(fr))
+            );
+            assert_eq!(
+                api.select_secondary_subtitle(Some(9), cx),
+                Err(PlayerError::NoSuchTrack(9))
+            );
+            api.select_secondary_subtitle(Some(en), cx).unwrap();
+            assert_eq!(api.state(cx).secondary_subtitle, Some(en));
+            // Picking the secondary's track as the primary turns the secondary off.
+            api.select_subtitle(Some(en), cx).unwrap();
+            assert_eq!(api.state(cx).secondary_subtitle, None);
+            api.select_secondary_subtitle(Some(fr), cx).unwrap();
+            api.select_secondary_subtitle(None, cx).unwrap();
+            assert_eq!(api.state(cx).secondary_subtitle, None);
         });
     }
 

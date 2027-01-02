@@ -45,6 +45,14 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   where it was last (kept in the settings as `equalizer_window`, `adjust_image_window` and `playlist_window`, screen
   points; a place on a screen unplugged since, or nonsense, is ignored and the window opens in the middle).
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
+- A secondary subtitle track (VLC's): Subtitles ▸ Secondary Subtitle Track shows a second track at the same time (two
+  languages at once); the primary's own track is greyed there, and choosing the secondary's track as the primary
+  turns the secondary off. Its text shows just above the primary's (Secondary Position ▸ Above the Primary, the
+  default) or at the top (Top), kept in the settings as `secondary_subtitle_position` (`"above"` or `"top"`); a
+  bitmap track (PGS, DVD, DVB) keeps the place its stream gives it. Secondary Subtitle Delay moves it on its own (50 ms
+  steps, no key, for this open; kept when the same video opens again on another device or video track, the track
+  itself isn't). Text size, font, colour and background apply to both. A secondary track on a stream reads the stream
+  once more, as the primary's does.
 - A stream with more than one quality (HLS) shows a quality button on the bar with the quality playing ("720p"); its
   list has Auto (chosen from the connection) and each quality, best first ("2160p (4K)", "1440p (2K)", "1080p"…). The
   choice is this viewer's own (never sent to a room) and lasts for this open. Sizes the stream's playlist declares are

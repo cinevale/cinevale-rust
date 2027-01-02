@@ -75,6 +75,8 @@ pub struct PlayerSettings {
     /// How far above the bottom they sit, in percent of the picture's height (Subtitles ▸ Position): one of
     /// [`SUBTITLE_POSITIONS`].
     pub subtitle_position: u8,
+    /// Subtitles ▸ Secondary Position: where a secondary text track shows.
+    pub secondary_subtitle_position: SecondaryPosition,
     /// Video ▸ Float on Top: the window stays above other apps' windows (where the platform can).
     pub float_on_top: bool,
     /// Audio ▸ Equalizer: one of VLC's presets by name, or [`CUSTOM_EQUALIZER`]; not written: off.
@@ -162,6 +164,7 @@ impl Default for PlayerSettings {
             subtitle_colour: "white".into(),
             subtitle_background: SubtitleBackground::Outline,
             subtitle_position: 0,
+            secondary_subtitle_position: SecondaryPosition::Above,
             equalizer: None,
             equalizer_custom: None,
             deinterlace: DeinterlaceMode::Auto,
@@ -203,6 +206,28 @@ pub enum SubtitleBackground {
     Outline,
     /// A dark, see-through box behind it.
     Box,
+}
+
+/// Subtitles ▸ Secondary Position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecondaryPosition {
+    /// Just above the primary's text (decided 2027-01-02).
+    #[default]
+    Above,
+    /// At the top of the picture.
+    Top,
+}
+
+impl SecondaryPosition {
+    /// The player's name for it.
+    #[must_use]
+    pub fn for_player(self) -> gpui_video::SecondaryPlace {
+        match self {
+            Self::Above => gpui_video::SecondaryPlace::AbovePrimary,
+            Self::Top => gpui_video::SecondaryPlace::Top,
+        }
+    }
 }
 
 /// Subtitles ▸ Font: the family libass asks the system for, and its name.

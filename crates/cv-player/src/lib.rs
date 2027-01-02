@@ -306,6 +306,10 @@ impl PlayerApi for PlayerHandle {
         self.run(cx, |core, cx| core.select_subtitle(id, cx))
     }
 
+    fn select_secondary_subtitle(&self, id: Option<u32>, cx: &mut App) -> Result<(), PlayerError> {
+        self.run(cx, |core, cx| core.select_secondary_subtitle(id, cx))
+    }
+
     fn add_subtitle(&self, path: &Path, cx: &mut App) -> Result<u32, PlayerError> {
         self.run(cx, |core, cx| core.add_subtitle(path, cx))
     }
@@ -495,6 +499,10 @@ impl Feature for PlayerFeature {
         state["audio_devices"] = devices.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().into();
         state["audio_device"] = device.into();
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
+        state["secondary_subtitle_delay_ms"] = core.secondary_subtitle_delay().into();
+        state["secondary_subtitle_position"] = format!("{:?}", core.settings().secondary_subtitle_position)
+            .to_lowercase()
+            .into();
         state["audio_delay_ms"] = core.audio_delay().into();
         state["equalizer"] = core.settings().equalizer.clone().into();
         let (tuners, values) = core.tuner_state();

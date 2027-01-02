@@ -330,6 +330,8 @@ pub struct PlayerCore {
     messages_open: Option<Task<()>>,
     /// How much later subtitles show, in ms (for this open only, as VLC's).
     subtitle_delay: i64,
+    /// The secondary subtitle track's own delay, this open's as `subtitle_delay`.
+    secondary_subtitle_delay: i64,
     /// Audio ▸ Audio Delay, in ms (later when positive), for this open.
     audio_delay: i64,
     /// The pause screen (`PlayerView.qml:68-70`): the features' card sources, the card for what's open (fetched once
@@ -379,6 +381,12 @@ const HIDDEN_POLL: Duration = Duration::from_millis(100);
 
 /// One press of G or H: 50 ms, as VLC's.
 pub const SUBTITLE_DELAY_STEP: i64 = 50;
+
+/// "Secondary subtitles 150 ms later", "… earlier", or "Secondary subtitles in time".
+#[must_use]
+pub fn secondary_subtitle_delay_text(delay_ms: i64) -> String {
+    subtitle_delay_text(delay_ms).replacen("Subtitles", "Secondary subtitles", 1)
+}
 
 /// "Subtitles 150 ms later", "… earlier", or "Subtitles in time".
 #[must_use]
@@ -522,6 +530,7 @@ impl PlayerCore {
             messages_open: None,
             snapshot_task: None,
             subtitle_delay: 0,
+            secondary_subtitle_delay: 0,
             audio_delay: 0,
             pause_sources: Vec::new(),
             pause_card: None,
@@ -768,6 +777,7 @@ impl PlayerCore {
             .with_devices(&self.devices, self.settings.audio_device.as_deref())
             .with_subtitle_size(self.settings.subtitle_size)
             .with_subtitle_style(self.settings.subtitle_style())
+            .with_secondary_position(self.settings.secondary_subtitle_position)
             .with_audio_effects(&self.settings.audio_effects)
             .with_equalizer(self.settings.equalizer.as_deref())
             .with_float_on_top(self.settings.float_on_top)
@@ -1349,7 +1359,7 @@ impl PlayerCore {
         let queued = self.queued_from == Some(id);
         // The delays, the loop and the bookmarks are this open's, and a new open clears them; the same video
         // opening again keeps them.
-        let delays = (self.subtitle_delay, self.audio_delay);
+        let delays = (self.subtitle_delay, self.audio_delay, self.secondary_subtitle_delay);
         let (ab, bookmarks) = (self.ab, self.bookmarks.clone());
         // Through the close inside the open, to the start that reads it.
         self.next_stream = self.video_stream;
@@ -1358,11 +1368,12 @@ impl PlayerCore {
                 if queued {
                     self.queued_from = Some(new);
                 }
-                (self.subtitle_delay, self.audio_delay) = delays;
+                (self.subtitle_delay, self.audio_delay, self.secondary_subtitle_delay) = delays;
                 (self.ab, self.bookmarks) = (ab, bookmarks);
                 self.with_player(cx, |p| {
                     p.set_subtitle_delay(delays.0);
                     p.set_audio_delay(delays.1);
+                    p.set_secondary_subtitle_delay(delays.2);
                 });
             }
             Err(e) => {
@@ -1627,6 +1638,7 @@ impl PlayerCore {
         self.bookmarks.clear();
         self.video_stream = self.next_stream.take();
         self.subtitle_delay = 0;
+        self.secondary_subtitle_delay = 0;
         self.audio_delay = 0;
         self.pause_card = None;
         self.card_task = None;
@@ -1837,6 +1849,8 @@ impl PlayerCore {
                 player.set_audio_effects(self.settings.audio_effects_values());
                 // Zero for a new open; what the last one had when it opens again (another audio device).
                 player.set_subtitle_delay(self.subtitle_delay);
+                player.set_secondary_subtitle_delay(self.secondary_subtitle_delay);
+                player.set_secondary_subtitle_place(self.settings.secondary_subtitle_position.for_player());
                 player.set_audio_delay(self.audio_delay);
                 apply_speed(&mut player, self.state.speed * self.nudge);
                 if options.play_when_open {
@@ -2110,9 +2124,10 @@ impl PlayerCore {
 
     /// Keeps the tracks and chapters just read, and loops A→B once playback reaches B.
     fn take_tracks(&mut self, tracks: Option<TrackLists>, at: Duration, cx: &mut Context<Self>) {
-        if let Some((audio, subtitles, chapters, (qualities, quality))) = tracks {
+        if let Some((audio, (subtitles, secondary), chapters, (qualities, quality))) = tracks {
             self.state.audio_tracks = audio;
             self.state.subtitle_tracks = subtitles;
+            self.state.secondary_subtitle = secondary;
             self.chapters = chapters;
             self.state.qualities = qualities;
             self.state.quality = quality;
@@ -2408,6 +2423,44 @@ impl PlayerCore {
     #[cfg(feature = "test-hooks")]
     pub(crate) fn subtitle_delay(&self) -> i64 {
         self.subtitle_delay
+    }
+
+    /// Subtitles ▸ Secondary Subtitle Delay: as [`PlayerCore::nudge_subtitle_delay`], for the secondary track.
+    pub(crate) fn nudge_secondary_subtitle_delay(&mut self, by_ms: i64, cx: &mut Context<Self>) {
+        if self.state.open.is_none() {
+            return;
+        }
+        let delay = if by_ms == 0 {
+            0
+        } else {
+            self.secondary_subtitle_delay.saturating_add(by_ms)
+        }
+        .clamp(-gpui_video::MAX_SUBTITLE_DELAY_MS, gpui_video::MAX_SUBTITLE_DELAY_MS);
+        self.secondary_subtitle_delay = delay;
+        self.with_player(cx, |p| p.set_secondary_subtitle_delay(delay));
+        cv_app_api::notify_user_as("secondary subtitle delay", secondary_subtitle_delay_text(delay), cx);
+    }
+
+    /// The secondary subtitle delay, in ms.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn secondary_subtitle_delay(&self) -> i64 {
+        self.secondary_subtitle_delay
+    }
+
+    /// Subtitles ▸ Secondary Position ▸ one: at once, and kept in the settings.
+    pub(crate) fn set_secondary_position(
+        &mut self,
+        position: crate::settings::SecondaryPosition,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.secondary_subtitle_position == position {
+            return;
+        }
+        self.settings.secondary_subtitle_position = position;
+        self.with_player(cx, |p| p.set_secondary_subtitle_place(position.for_player()));
+        self.save_player_settings("the secondary subtitle position", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
     }
 
     /// Playback ▸ A→B Loop: sets A, then B, then clears.
@@ -2810,6 +2863,25 @@ impl PlayerCore {
         self.with_player(cx, |p| p.select_subtitle_track(id))
             .ok_or(PlayerError::NothingOpen)?
             .map_err(|_| PlayerError::NoSuchTrack(id.unwrap_or_default()))?;
+        self.tracks_read = None;
+        self.changed(cx);
+        Ok(())
+    }
+
+    /// Shows the subtitle track `id` as the secondary, or none.
+    pub(crate) fn select_secondary_subtitle(
+        &mut self,
+        id: Option<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), PlayerError> {
+        self.with_player(cx, |p| p.select_secondary_subtitle_track(id))
+            .ok_or(PlayerError::NothingOpen)?
+            .map_err(|e| match e {
+                gpui_video::PlayerError::Subtitle(gpui_video::SubtitleError::SameTrack(id)) => {
+                    PlayerError::SameTrack(id)
+                }
+                _ => PlayerError::NoSuchTrack(id.unwrap_or_default()),
+            })?;
         self.tracks_read = None;
         self.changed(cx);
         Ok(())
@@ -3462,7 +3534,12 @@ fn apply_speed(player: &mut gpui_video::Player, rate: f64) {
 
 /// What's read from the player every [`TRACKS_EVERY`]: the audio and subtitle tracks, the chapters, and the
 /// qualities with the one chosen by hand.
-type TrackLists = (Vec<Track>, Vec<Track>, Vec<Chapter>, (Vec<Quality>, Option<u32>));
+type TrackLists = (
+    Vec<Track>,
+    (Vec<Track>, Option<u32>),
+    Vec<Chapter>,
+    (Vec<Quality>, Option<u32>),
+);
 
 /// An adaptive stream's qualities, best first, the one playing marked; and the one chosen by hand (`None`: Auto).
 fn read_qualities(p: &gpui_video::Player) -> (Vec<Quality>, Option<u32>) {
@@ -3496,9 +3573,10 @@ fn read_audio(p: &gpui_video::Player) -> Vec<Track> {
         .collect()
 }
 
-fn read_subtitles(p: &gpui_video::Player) -> Vec<Track> {
+/// The subtitle tracks, and the secondary one shown.
+fn read_subtitles(p: &gpui_video::Player) -> (Vec<Track>, Option<u32>) {
     let selected = p.selected_subtitle_track();
-    (1..)
+    let tracks = (1..)
         .zip(p.subtitle_tracks())
         .map(|(n, t)| Track {
             id: t.id,
@@ -3513,7 +3591,8 @@ fn read_subtitles(p: &gpui_video::Player) -> Vec<Track> {
             stream_index: None,
             file: t.file,
         })
-        .collect()
+        .collect();
+    (tracks, p.selected_secondary_subtitle_track())
 }
 
 /// Now, by the wall clock.
@@ -3706,5 +3785,10 @@ mod delay_tests {
         assert_eq!(super::audio_delay_text(0), "Sound in time");
         assert_eq!(super::subtitle_delay_text(-50), "Subtitles 50 ms earlier");
         assert_eq!(super::subtitle_delay_text(0), "Subtitles in time");
+        assert_eq!(
+            super::secondary_subtitle_delay_text(-50),
+            "Secondary subtitles 50 ms earlier"
+        );
+        assert_eq!(super::secondary_subtitle_delay_text(0), "Secondary subtitles in time");
     }
 }

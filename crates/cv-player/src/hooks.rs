@@ -30,6 +30,7 @@ pub fn state(s: &PlayerState, ui: &crate::core::Ui) -> Value {
         "error": s.error.as_ref().map(|e| e.message.what.clone()),
         "audio": s.audio_tracks.iter().find(|t| t.selected).map(|t| t.label.clone()),
         "subtitle": s.subtitle_tracks.iter().find(|t| t.selected).map(|t| t.label.clone()),
+        "secondary_subtitle": s.secondary_subtitle.and_then(|id| s.subtitle_tracks.iter().find(|t| t.id == id)).map(|t| t.label.clone()),
         "controls": ui.controls,
         "fullscreen": ui.fullscreen,
         "remaining": ui.remaining,
@@ -171,6 +172,16 @@ fn tracks(handle: &crate::PlayerHandle, name: &str, args: &[String], cx: &mut Ap
                 .map_err(|_| format!("sub takes a track id or off, not {id:?}")),
         }
         .and_then(|id| player.select_subtitle(id, cx).map_err(|e| e.to_string()))
+        .map(|()| Value::Null),
+        // The secondary subtitle track, as Subtitles ▸ Secondary Subtitle Track.
+        "sub2" => match arg() {
+            "off" => Ok(None),
+            id => id
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("sub2 takes a track id or off, not {id:?}")),
+        }
+        .and_then(|id| player.select_secondary_subtitle(id, cx).map_err(|e| e.to_string()))
         .map(|()| Value::Null),
         // A subtitle file, as from "Load from file…" (a failure shows as a toast, as there).
         "subfile" => {

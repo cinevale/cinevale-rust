@@ -294,6 +294,8 @@ pub struct PlayerState {
     pub audio_tracks: Vec<Track>,
     /// The subtitle tracks.
     pub subtitle_tracks: Vec<Track>,
+    /// A second subtitle track shown with the selected one, by [`Track::id`] (never the selected track).
+    pub secondary_subtitle: Option<u32>,
     /// The aspect ratio forced, if any.
     pub aspect: Option<Shape>,
     /// The crop, if any.
@@ -333,6 +335,7 @@ impl Default for PlayerState {
             live: None,
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
+            secondary_subtitle: None,
             aspect: None,
             crop: None,
             fill: false,
@@ -407,6 +410,9 @@ pub enum PlayerError {
     /// No track has that id.
     #[error("That track isn't in this video.")]
     NoSuchTrack(u32),
+    /// That subtitle track is already shown as the other one (primary or secondary).
+    #[error("That track is already showing.")]
+    SameTrack(u32),
     /// A value outside what the player takes (a speed outside 0.25–4).
     #[error("That value is outside what the player takes.")]
     OutOfRange,
@@ -530,6 +536,13 @@ pub trait PlayerApi {
     /// # Errors
     /// [`PlayerError::NoSuchTrack`].
     fn select_subtitle(&self, id: Option<u32>, cx: &mut App) -> Result<(), PlayerError>;
+    /// Shows the subtitle track `id` as a second track with the selected one, or none. Selecting the secondary's
+    /// track with [`PlayerApi::select_subtitle`] later turns the secondary off.
+    ///
+    /// # Errors
+    /// [`PlayerError::NothingOpen`], [`PlayerError::NoSuchTrack`], or [`PlayerError::SameTrack`] for the selected
+    /// track.
+    fn select_secondary_subtitle(&self, id: Option<u32>, cx: &mut App) -> Result<(), PlayerError>;
     /// Loads subtitles from a file and shows them; returns the new track's id.
     ///
     /// # Errors

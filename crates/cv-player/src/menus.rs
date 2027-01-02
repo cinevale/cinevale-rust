@@ -132,6 +132,22 @@ pub struct SubtitleDelay {
     pub by_ms: i64,
 }
 
+/// Subtitles ▸ Secondary Subtitle Delay ▸ later by `by_ms` (earlier when negative; 0 resets it).
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SecondarySubtitleDelay {
+    /// How much later, in ms; 0 is back in time.
+    pub by_ms: i64,
+}
+
+/// Subtitles ▸ Secondary Position ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetSecondaryPosition {
+    /// Above the primary or at the top.
+    pub position: crate::settings::SecondaryPosition,
+}
+
 /// Audio ▸ Audio Delay ▸ the sound later by `by_ms` (earlier when negative; 0 resets it).
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -261,6 +277,14 @@ pub struct SelectSubtitle {
     pub id: Option<u32>,
 }
 
+/// Subtitles ▸ Secondary Subtitle Track ▸ one, or Off.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SelectSecondarySubtitle {
+    /// The track's id; `None` is Off.
+    pub id: Option<u32>,
+}
+
 /// Video ▸ Aspect Ratio ▸ one (`""` is Default).
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -289,6 +313,8 @@ pub struct MenuView {
     speed: f64,
     audio: Vec<(u32, String, bool)>,
     subtitles: Vec<(u32, String, bool)>,
+    secondary_subtitle: Option<u32>,
+    secondary_position: crate::settings::SecondaryPosition,
     aspect: Option<Shape>,
     crop: Option<Shape>,
     queued: usize,
@@ -334,6 +360,8 @@ impl MenuView {
             speed: state.speed,
             audio: tracks(&state.audio_tracks),
             subtitles: tracks(&state.subtitle_tracks),
+            secondary_subtitle: state.secondary_subtitle,
+            secondary_position: crate::settings::SecondaryPosition::Above,
             aspect: state.aspect,
             crop: state.crop,
             queued: playlist.items().len(),
@@ -387,6 +415,13 @@ impl MenuView {
     #[must_use]
     pub fn with_subtitle_style(mut self, style: gpui_video::SubtitleStyle) -> Self {
         self.subtitle_style = style;
+        self
+    }
+
+    /// With where a secondary subtitle track shows.
+    #[must_use]
+    pub fn with_secondary_position(mut self, position: crate::settings::SecondaryPosition) -> Self {
+        self.secondary_position = position;
         self
     }
 
@@ -739,9 +774,36 @@ fn subtitles_menu(view: &MenuView) -> Menu {
             })),
         ),
     );
+    // The primary's own track can't be the secondary too: greyed.
+    let secondary_tracks = MenuItem::submenu(
+        Menu::new("Secondary Subtitle Track").items(
+            std::iter::once(
+                MenuItem::action("Off", SelectSecondarySubtitle { id: None })
+                    .checked(view.secondary_subtitle.is_none())
+                    .disabled(!open),
+            )
+            .chain(view.subtitles.iter().map(|(id, label, selected)| {
+                MenuItem::action(label.clone(), SelectSecondarySubtitle { id: Some(*id) })
+                    .checked(view.secondary_subtitle == Some(*id))
+                    .disabled(!open || *selected)
+            })),
+        ),
+    );
+    let secondary_position = MenuItem::submenu(
+        Menu::new("Secondary Position").items(
+            [
+                (crate::settings::SecondaryPosition::Above, "Above the Primary"),
+                (crate::settings::SecondaryPosition::Top, "Top"),
+            ]
+            .map(|(position, name)| {
+                MenuItem::action(name, SetSecondaryPosition { position }).checked(view.secondary_position == position)
+            }),
+        ),
+    );
     Menu::new("Subtitles").items([
         MenuItem::action("Add Subtitle File…", AddSubtitleFile).disabled(!open),
         subtitle_tracks,
+        secondary_tracks,
         MenuItem::submenu(Menu::new("Text Size").items(crate::settings::SUBTITLE_SIZES.iter().map(
             |(percent, name)| {
                 MenuItem::action(*name, SubtitleSize { percent: *percent }).checked(view.subtitle_size == *percent)
@@ -770,6 +832,27 @@ fn subtitles_menu(view: &MenuView) -> Menu {
                 MenuItem::action("Reset", SubtitleDelay { by_ms: 0 }).disabled(!open),
             ]),
         ),
+        // No keys: G and H stay the primary's, as VLC's.
+        MenuItem::submenu(
+            Menu::new("Secondary Subtitle Delay").items([
+                MenuItem::action(
+                    "Earlier",
+                    SecondarySubtitleDelay {
+                        by_ms: -SUBTITLE_DELAY_STEP,
+                    },
+                )
+                .disabled(!open || view.secondary_subtitle.is_none()),
+                MenuItem::action(
+                    "Later",
+                    SecondarySubtitleDelay {
+                        by_ms: SUBTITLE_DELAY_STEP,
+                    },
+                )
+                .disabled(!open || view.secondary_subtitle.is_none()),
+                MenuItem::action("Reset", SecondarySubtitleDelay { by_ms: 0 }).disabled(!open),
+            ]),
+        ),
+        secondary_position,
     ])
 }
 
@@ -973,11 +1056,37 @@ pub fn bind(handle: &Rc<PlayerHandle>, cx: &mut App) {
             cv_app_api::notify_user(e.to_string(), cx);
         }
     });
+    on!(SelectSecondarySubtitle, |h, a, cx| {
+        if let Err(e) = h.select_secondary_subtitle(a.id, cx) {
+            cv_app_api::notify_user(e.to_string(), cx);
+        }
+    });
     on!(SetAspect, |h, a, cx| h
         .set_aspect(Shape::parse(a.name).ok().flatten(), cx));
     on!(SetCrop, |h, a, cx| h.set_crop(Shape::parse(a.name).ok().flatten(), cx));
     bind_playlist(handle, cx);
     bind_extras(handle, cx);
+    bind_secondary_subtitles(handle, cx);
+}
+
+/// Subtitles ▸ Secondary Subtitle Delay and Secondary Position.
+fn bind_secondary_subtitles(handle: &Rc<PlayerHandle>, cx: &mut App) {
+    macro_rules! on {
+        ($action:ty, |$h:ident, $a:ident, $cx:ident| $body:expr) => {{
+            let $h = Rc::clone(handle);
+            cx.on_action(move |$a: &$action, $cx: &mut App| {
+                $body;
+            });
+        }};
+    }
+    on!(SecondarySubtitleDelay, |h, a, cx| {
+        let by = a.by_ms;
+        h.with_core(cx, move |core, cx| core.nudge_secondary_subtitle_delay(by, cx));
+    });
+    on!(SetSecondaryPosition, |h, a, cx| {
+        let position = a.position;
+        h.with_core(cx, move |core, cx| core.set_secondary_position(position, cx));
+    });
 }
 
 /// The Messages window's, the audio effects' and the subtitle look's menu actions.
