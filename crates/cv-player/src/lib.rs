@@ -499,6 +499,12 @@ impl Feature for PlayerFeature {
         state["audio_devices"] = devices.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>().into();
         state["audio_device"] = device.into();
         state["subtitle_delay_ms"] = core.subtitle_delay().into();
+        state["mix_mode"] = cv_app_api::serde_json::to_value(core.settings().mix_mode).unwrap_or_default();
+        let (modes, out, decoded) = core.sound_channels(cx);
+        state["mix_modes"] = modes.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>().into();
+        state["audio_channels_out"] = out.into();
+        state["audio_channels_decoded"] = decoded.into();
+        state["stereo_mode"] = format!("{:?}", core.settings().stereo_mode).to_lowercase().into();
         state["subtitle_duration"] = core.settings().subtitle_duration.clone().into();
         state["secondary_subtitle_delay_ms"] = core.secondary_subtitle_delay().into();
         state["secondary_subtitle_position"] = format!("{:?}", core.settings().secondary_subtitle_position)

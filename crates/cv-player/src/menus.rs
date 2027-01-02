@@ -277,6 +277,22 @@ pub struct SelectSubtitle {
     pub id: Option<u32>,
 }
 
+/// Audio ▸ Stereo Mode ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetStereoMode {
+    /// Which channel each speaker plays.
+    pub mode: crate::settings::StereoMode,
+}
+
+/// Audio ▸ Mix Mode ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetMixMode {
+    /// How the sound's channels reach the device.
+    pub mode: crate::settings::MixMode,
+}
+
 /// Subtitles ▸ Subtitle Duration ▸ one.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -324,6 +340,12 @@ pub struct MenuView {
     secondary_subtitle: Option<u32>,
     secondary_position: crate::settings::SecondaryPosition,
     subtitle_duration: String,
+    stereo_mode: crate::settings::StereoMode,
+    mix_mode: crate::settings::MixMode,
+    /// The mix modes the device can use (empty before the sound starts: Original, Stereo, Binaural then).
+    mix_modes: Vec<gpui_video::MixMode>,
+    /// More than two channels reach the device: stereo modes don't apply.
+    surround_out: bool,
     aspect: Option<Shape>,
     crop: Option<Shape>,
     queued: usize,
@@ -372,6 +394,10 @@ impl MenuView {
             secondary_subtitle: state.secondary_subtitle,
             secondary_position: crate::settings::SecondaryPosition::Above,
             subtitle_duration: "normal".to_owned(),
+            stereo_mode: crate::settings::StereoMode::Stereo,
+            mix_mode: crate::settings::MixMode::Stereo,
+            mix_modes: Vec::new(),
+            surround_out: false,
             aspect: state.aspect,
             crop: state.crop,
             queued: playlist.items().len(),
@@ -425,6 +451,27 @@ impl MenuView {
     #[must_use]
     pub fn with_subtitle_style(mut self, style: gpui_video::SubtitleStyle) -> Self {
         self.subtitle_style = style;
+        self
+    }
+
+    /// With the stereo mode.
+    #[must_use]
+    pub fn with_stereo_mode(mut self, mode: crate::settings::StereoMode) -> Self {
+        self.stereo_mode = mode;
+        self
+    }
+
+    /// With the mix mode chosen, and the sound's channels now (the modes the device can use, the channels reaching
+    /// it, and those decoded).
+    #[must_use]
+    pub fn with_mix(
+        mut self,
+        mode: crate::settings::MixMode,
+        (modes, out, _): (Vec<gpui_video::MixMode>, Option<u32>, Option<u16>),
+    ) -> Self {
+        self.mix_mode = mode;
+        self.mix_modes = modes;
+        self.surround_out = out.is_some_and(|n| n > 2);
         self
     }
 
@@ -569,6 +616,45 @@ fn device_menu(view: &MenuView) -> MenuItem {
                     MenuItem::action(name.clone(), SetAudioDevice { id: Some(id.clone()) })
                         .checked(chosen == Some(id.as_str()))
                 })),
+        ),
+    )
+}
+
+/// Audio ▸ Stereo Mode, only for stereo out: on 5.1 or 7.1 there's no left and right pair to pick from.
+fn stereo_menu(view: &MenuView) -> MenuItem {
+    MenuItem::submenu(
+        Menu::new("Stereo Mode").items(crate::settings::STEREO_MODES.iter().map(|&(mode, name)| {
+            MenuItem::action(name, SetStereoMode { mode })
+                .checked(view.stereo_mode == mode)
+                .disabled(view.surround_out)
+        })),
+    )
+}
+
+/// Audio ▸ Mix Mode: what the device can use (5.1 and 7.1 only when it takes that many channels); a mode kept in the
+/// settings that this device can't use shows greyed (it plays as stereo).
+fn mix_menu(view: &MenuView) -> MenuItem {
+    let offered = |mode: crate::settings::MixMode| {
+        let player = mode.for_player();
+        if view.mix_modes.is_empty() {
+            matches!(
+                player,
+                gpui_video::MixMode::Original | gpui_video::MixMode::Stereo | gpui_video::MixMode::Binaural
+            )
+        } else {
+            view.mix_modes.contains(&player)
+        }
+    };
+    MenuItem::submenu(
+        Menu::new("Mix Mode").items(
+            crate::settings::MIX_MODES
+                .iter()
+                .filter(|(mode, _)| offered(*mode) || view.mix_mode == *mode)
+                .map(|&(mode, name)| {
+                    MenuItem::action(name, SetMixMode { mode })
+                        .checked(view.mix_mode == mode)
+                        .disabled(!offered(mode))
+                }),
         ),
     )
 }
@@ -971,6 +1057,8 @@ pub fn menus(view: &MenuView) -> Vec<Menu> {
             MenuItem::separator(),
             audio_tracks,
             device_menu(view),
+            stereo_menu(view),
+            mix_menu(view),
             audio_delay_menu(open),
             equalizer_menu(view),
             MenuItem::submenu(
@@ -1109,6 +1197,14 @@ fn bind_secondary_subtitles(handle: &Rc<PlayerHandle>, cx: &mut App) {
             });
         }};
     }
+    on!(SetMixMode, |h, a, cx| {
+        let mode = a.mode;
+        h.with_core(cx, move |core, cx| core.set_mix_mode(mode, cx));
+    });
+    on!(SetStereoMode, |h, a, cx| {
+        let mode = a.mode;
+        h.with_core(cx, move |core, cx| core.set_stereo_mode(mode, cx));
+    });
     on!(SetSubtitleDuration, |h, a, cx| {
         let index = a.index;
         h.with_core(cx, move |core, cx| core.set_subtitle_duration(index, cx));

@@ -10,7 +10,7 @@ pub type Row = (&'static str, String);
 /// Media Information for what's open: its title, where it comes from (a link with its query values hidden), its
 /// length, picture, decoding and tracks. Empty when nothing is open.
 #[must_use]
-pub fn media_rows(state: &PlayerState, source: Option<&Source>, chapters: usize) -> Vec<Row> {
+pub fn media_rows(state: &PlayerState, source: Option<&Source>, chapters: usize, sound: Option<String>) -> Vec<Row> {
     let Some(media) = state.media.as_ref() else {
         return Vec::new();
     };
@@ -37,11 +37,32 @@ pub fn media_rows(state: &PlayerState, source: Option<&Source>, chapters: usize)
         rows.push(("Decoding", decoding(path)));
     }
     rows.push(("Audio", tracks(&state.audio_tracks)));
+    if let Some(sound) = sound {
+        rows.push(("Sound", sound));
+    }
     rows.push(("Subtitles", tracks(&state.subtitle_tracks)));
     if chapters > 0 {
         rows.push(("Chapters", chapters.to_string()));
     }
     rows
+}
+
+/// How the sound reaches the device: "Stereo", "5.1", or "5.1 → Stereo (binaural)" when `decoded` channels are
+/// folded to `out`; `None` for counts the player doesn't make.
+#[must_use]
+pub fn sound(decoded: u16, out: u16) -> Option<String> {
+    let name = |n: u16| match n {
+        1 => Some("Mono"),
+        2 => Some("Stereo"),
+        6 => Some("5.1"),
+        8 => Some("7.1"),
+        _ => None,
+    };
+    Some(if decoded == out {
+        name(out)?.to_owned()
+    } else {
+        format!("{} → {} (binaural)", name(decoded)?, name(out)?)
+    })
 }
 
 /// "Hardware (hwmedia:apple)" or "Software".
@@ -164,7 +185,7 @@ mod tests {
             audio_tracks: vec![track("en · Stereo", "aac", true), track("fr", "", false)],
             ..PlayerState::default()
         };
-        let rows = media_rows(&state, None, 3);
+        let rows = media_rows(&state, None, 3, Some("5.1 → Stereo (binaural)".to_owned()));
         let get = |name: &str| rows.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
         assert_eq!(get("File"), Some("/films/Big Buck Bunny.mp4"));
         assert_eq!(get("Size"), Some("1.4 GB"));
@@ -172,9 +193,13 @@ mod tests {
         assert_eq!(get("Picture"), Some("1920 × 1080"));
         assert_eq!(get("Decoding"), Some("Hardware (hwmedia:apple)"));
         assert_eq!(get("Audio"), Some("en · Stereo (aac, playing); fr"));
+        assert_eq!(get("Sound"), Some("5.1 → Stereo (binaural)"));
+        assert_eq!(super::sound(2, 2).as_deref(), Some("Stereo"));
+        assert_eq!(super::sound(8, 8).as_deref(), Some("7.1"));
+        assert_eq!(super::sound(3, 2), None, "a count the player doesn't make");
         assert_eq!(get("Subtitles"), Some("None"));
         assert_eq!(get("Chapters"), Some("3"));
-        assert_eq!(media_rows(&PlayerState::default(), None, 0).len(), 0);
+        assert_eq!(media_rows(&PlayerState::default(), None, 0, None).len(), 0);
     }
 
     /// Software decoding said only "Software", so a user with hardware decoding on couldn't tell why (it was
@@ -213,7 +238,7 @@ mod tests {
             }),
             ..PlayerState::default()
         };
-        let rows = media_rows(&state, Some(&Source::Url(url)), 0);
+        let rows = media_rows(&state, Some(&Source::Url(url)), 0, None);
         let link = rows.iter().find(|(n, _)| *n == "Link").unwrap();
         assert!(!link.1.contains("secret"), "{}", link.1);
         assert_eq!(rows.iter().find(|(n, _)| *n == "Length").unwrap().1, "Live");

@@ -779,6 +779,8 @@ impl PlayerCore {
             .with_subtitle_style(self.settings.subtitle_style())
             .with_secondary_position(self.settings.secondary_subtitle_position)
             .with_subtitle_duration(&self.settings.subtitle_duration)
+            .with_stereo_mode(self.settings.stereo_mode)
+            .with_mix(self.settings.mix_mode, self.sound_channels(cx))
             .with_audio_effects(&self.settings.audio_effects)
             .with_equalizer(self.settings.equalizer.as_deref())
             .with_float_on_top(self.settings.float_on_top)
@@ -861,6 +863,50 @@ impl PlayerCore {
         let effects = self.settings.audio_effects_values();
         self.with_player(cx, move |p| p.set_audio_effects(effects));
         self.save_player_settings("the audio effects", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Audio ▸ Mix Mode ▸ one: kept in the settings; what's playing opens again with it, where it was (the device and
+    /// the decoder's channels are set when the sound starts).
+    pub(crate) fn set_mix_mode(&mut self, mode: crate::settings::MixMode, cx: &mut Context<Self>) {
+        if self.settings.mix_mode == mode {
+            return;
+        }
+        self.settings.mix_mode = mode;
+        self.save_player_settings("the mix mode", cx);
+        self.reopen_here(cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// The sound's channels: the mix modes the device can use, how many channels reach it, and how many are decoded
+    /// (more with binaural); empty and `None` before the sound starts.
+    pub(crate) fn sound_channels(&self, cx: &App) -> (Vec<gpui_video::MixMode>, Option<u32>, Option<u16>) {
+        self.video.as_ref().map_or((Vec::new(), None, None), |v| {
+            let player = v.read(cx).player();
+            (
+                player.available_mix_modes(),
+                player.audio_channels_out(),
+                player.audio_channels_decoded(),
+            )
+        })
+    }
+
+    /// Media Information's Sound row: "5.1 → Stereo (binaural)", "Stereo"…; `None` before the sound starts.
+    fn sound_text(&self, cx: &App) -> Option<String> {
+        let (_, out, decoded) = self.sound_channels(cx);
+        crate::info::sound(decoded?, u16::try_from(out?).ok()?)
+    }
+
+    /// Audio ▸ Stereo Mode ▸ one: at once (no reopen), and kept in the settings.
+    pub(crate) fn set_stereo_mode(&mut self, mode: crate::settings::StereoMode, cx: &mut Context<Self>) {
+        if self.settings.stereo_mode == mode {
+            return;
+        }
+        self.settings.stereo_mode = mode;
+        self.with_player(cx, |p| p.set_stereo_mode(mode.for_player()));
+        self.save_player_settings("the stereo mode", cx);
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
     }
@@ -1852,6 +1898,7 @@ impl PlayerCore {
         let video = gpui_video::VideoOptions {
             stream: self.video_stream,
             deinterlace: self.settings.deinterlace.for_player(),
+            mix: self.settings.mix_mode.for_player(),
         };
         match gpui_video::Player::open_with_video(source, options.start, None, decoding, network, cushion, video) {
             Ok(mut player) => {
@@ -1865,6 +1912,7 @@ impl PlayerCore {
                 }
                 player.set_equalizer(self.settings.equalizer_values());
                 player.set_audio_effects(self.settings.audio_effects_values());
+                player.set_stereo_mode(self.settings.stereo_mode.for_player());
                 // Zero for a new open; what the last one had when it opens again (another audio device).
                 player.set_subtitle_delay(self.subtitle_delay);
                 player.set_secondary_subtitle_delay(self.secondary_subtitle_delay);
@@ -3503,7 +3551,12 @@ impl PlayerCore {
             let (title, rows) = match self.dialogs.info_kind {
                 dialogs::InfoKind::Media => (
                     "Media information",
-                    crate::info::media_rows(&self.state, self.source.as_ref(), self.chapters.len()),
+                    crate::info::media_rows(
+                        &self.state,
+                        self.source.as_ref(),
+                        self.chapters.len(),
+                        self.sound_text(cx),
+                    ),
                 ),
                 dialogs::InfoKind::Shortcuts => ("Keyboard shortcuts", crate::info::shortcut_rows()),
             };

@@ -33,6 +33,15 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   later in 50 ms steps, up to 10 s, for this open: later holds the sound back while the picture keeps time), and
   Equalizer (Off, Custom or one of VLC's 18 presets, VLC's own filter; Equalizer… opens the Equalizer window: the preamp and ten bands, each a slider with − and +, and Reset; moving one makes it Custom;
   kept in the settings as `equalizer` and `equalizer_custom`).
+- Audio ▸ Stereo Mode (VLC's): Stereo, Mono (both channels mixed on both speakers), Left or Right (that channel on
+  both: one language of a dual-language broadcast, a karaoke voice), Reverse (left and right swapped). At once, no
+  reopen; on stereo sound (a mono device mixes both anyway); a bitstream passed to a receiver is left alone. Kept in
+  the settings as `stereo_mode`. Greyed when more than two channels reach the device.
+- Audio ▸ Mix Mode (VLC's): Original (the source's own channels, up to what the device takes), Stereo (the default:
+  everything on two), Binaural (Headphones: 5.1 or 7.1 placed around you as speakers in a room, VLC's headphone model,
+  with speech kept in time; stereo is unchanged), and 5.1 / 7.1 only when the device takes that many channels (no 4.0:
+  the player has no such layout). Changing it opens what's playing again where it was; kept in the settings as
+  `mix_mode`. Media Information's Sound row says what reaches the device ("5.1 → Stereo (binaural)").
 - Video: Half/Normal/Double Size and Fit to Screen (the window to the video's pixels), full screen, Float on Top
   (macOS for now: the window stays above other apps', kept in the settings), Snapshot (⌥⌘S), Video Track (a file's
   video streams; choosing one opens it again on it where it was, for this open), Deinterlace (Off, Automatic, On; kept

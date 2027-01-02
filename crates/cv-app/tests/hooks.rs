@@ -3087,6 +3087,119 @@ fn the_secondary_subtitle_menu_picks_a_second_track_with_its_own_delay() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Audio ▸ Stereo Mode: at once (the same open, no reopen), kept in `settings.toml` for the next start.
+#[test]
+fn the_stereo_mode_menu_is_instant_and_kept() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("testsrc-4s.mp4")]).unwrap();
+    let opened = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64() && p["stereo_mode"] == "stereo"
+    });
+    for (item, want) in [("Left", "left"), ("Reverse", "reverse"), ("Mono", "mono")] {
+        menu_when_ready(
+            &mut client,
+            &format!("Audio/Stereo Mode/{item}"),
+            Duration::from_secs(5),
+        );
+        let p = player_until(&mut client, Duration::from_secs(5), |p| p["stereo_mode"] == want);
+        assert_eq!(p["open"], opened["open"], "no reopen for {item}");
+    }
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("stereo_mode = \"mono\""))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| p["stereo_mode"] == "mono");
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
+/// Audio ▸ Mix Mode: Binaural on a 5.1 clip opens it again where it was, with all six channels decoded and folded to
+/// the two this machine's device takes; kept in `settings.toml`; the menu offers only what the device can use.
+#[test]
+fn binaural_mix_reopens_where_it_was_and_decodes_all_channels() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let clip = home.path().join("front-left-5.1.mkv");
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=4",
+            "-f",
+            "lavfi",
+        ])
+        .args([
+            "-i",
+            "aevalsrc=0.3*sin(440*2*PI*t)|0|0|0|0|0:c=5.1:s=48000:d=4",
+            "-c:v",
+            "libx264",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "flac"])
+        .arg(&clip)
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no ffmpeg to make the 5.1 clip");
+        return;
+    }
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&clip.display().to_string()]).unwrap();
+    let before = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["audio_channels_decoded"] == 2 && p["mix_mode"] == "stereo"
+    });
+    let modes = before["mix_modes"].as_array().unwrap().clone();
+    assert_eq!(
+        &modes[..3],
+        ["Original", "Stereo", "Binaural"].map(Value::from),
+        "{modes:?}"
+    );
+    client.ok("player.pause", &[]).unwrap();
+    client.ok("player.seek", &["2"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| ms(p, "position_ms") == 2000);
+    menu_when_ready(
+        &mut client,
+        "Audio/Mix Mode/Binaural (Headphones)",
+        Duration::from_secs(5),
+    );
+    let after = player_until(&mut client, Duration::from_secs(20), |p| {
+        p["open"] != before["open"] && p["opening"] == false && p["audio_channels_decoded"].is_u64()
+    });
+    assert!(ms(&after, "position_ms").abs_diff(2000) <= 200, "where it was: {after}");
+    assert_eq!(after["mix_mode"], "binaural");
+    if modes.len() == 3 {
+        // A stereo device: six decoded, two out.
+        assert_eq!(
+            (
+                after["audio_channels_decoded"].clone(),
+                after["audio_channels_out"].clone()
+            ),
+            (6.into(), 2.into())
+        );
+        // Stereo modes still apply: two channels reach the device.
+        menu_when_ready(&mut client, "Audio/Stereo Mode/Reverse", Duration::from_secs(5));
+        player_until(&mut client, Duration::from_secs(5), |p| p["stereo_mode"] == "reverse");
+    }
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml")).is_ok_and(|s| s.contains("mix_mode = \"binaural\""))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 /// Subtitles ▸ Subtitle Duration: applies at once, kept in `settings.toml` for the next start; a value not offered,
 /// written there by hand, goes back to Normal (and is logged).
 #[test]

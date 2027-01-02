@@ -89,6 +89,10 @@ pub struct PlayerSettings {
     pub equalizer_custom: Option<Vec<f32>>,
     /// Video ▸ Deinterlace.
     pub deinterlace: DeinterlaceMode,
+    /// Audio ▸ Stereo Mode: which channel each speaker plays.
+    pub stereo_mode: StereoMode,
+    /// Audio ▸ Mix Mode: how the sound's channels reach the device.
+    pub mix_mode: MixMode,
     /// Audio ▸ Effects: the ones on, by name (of [`AUDIO_EFFECTS`]).
     pub audio_effects: Vec<String>,
     /// Where the Equalizer window was last, `[x, y, width, height]` in screen points; not written: never moved.
@@ -171,6 +175,8 @@ impl Default for PlayerSettings {
             equalizer: None,
             equalizer_custom: None,
             deinterlace: DeinterlaceMode::Auto,
+            stereo_mode: StereoMode::Stereo,
+            mix_mode: MixMode::Stereo,
             audio_effects: Vec::new(),
             float_on_top: false,
             equalizer_window: None,
@@ -209,6 +215,90 @@ pub enum SubtitleBackground {
     Outline,
     /// A dark, see-through box behind it.
     Box,
+}
+
+/// Audio ▸ Stereo Mode (VLC's `stereo-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StereoMode {
+    /// As it is.
+    #[default]
+    Stereo,
+    /// Both channels mixed, on both speakers.
+    Mono,
+    /// The left channel on both.
+    Left,
+    /// The right channel on both.
+    Right,
+    /// Left and right swapped.
+    Reverse,
+}
+
+/// Audio ▸ Stereo Mode's items: the mode and its name, in VLC's order.
+pub const STEREO_MODES: [(StereoMode, &str); 5] = [
+    (StereoMode::Stereo, "Stereo"),
+    (StereoMode::Mono, "Mono"),
+    (StereoMode::Left, "Left"),
+    (StereoMode::Right, "Right"),
+    (StereoMode::Reverse, "Reverse"),
+];
+
+impl StereoMode {
+    /// The player's name for it.
+    #[must_use]
+    pub fn for_player(self) -> gpui_video::StereoMode {
+        match self {
+            Self::Stereo => gpui_video::StereoMode::Stereo,
+            Self::Mono => gpui_video::StereoMode::Mono,
+            Self::Left => gpui_video::StereoMode::Left,
+            Self::Right => gpui_video::StereoMode::Right,
+            Self::Reverse => gpui_video::StereoMode::Reverse,
+        }
+    }
+}
+
+/// Audio ▸ Mix Mode (VLC's `mix-mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MixMode {
+    /// The source's own channels, up to what the device takes.
+    #[serde(rename = "original")]
+    Original,
+    /// Everything on two channels.
+    #[default]
+    #[serde(rename = "stereo")]
+    Stereo,
+    /// Surround on headphones: speakers placed around you.
+    #[serde(rename = "binaural")]
+    Binaural,
+    /// 5.1 (when the device takes six channels).
+    #[serde(rename = "5.1")]
+    Surround51,
+    /// 7.1 (when it takes eight).
+    #[serde(rename = "7.1")]
+    Surround71,
+}
+
+/// Audio ▸ Mix Mode's items: the mode and its name, in VLC's order.
+pub const MIX_MODES: [(MixMode, &str); 5] = [
+    (MixMode::Original, "Original"),
+    (MixMode::Stereo, "Stereo"),
+    (MixMode::Binaural, "Binaural (Headphones)"),
+    (MixMode::Surround51, "5.1"),
+    (MixMode::Surround71, "7.1"),
+];
+
+impl MixMode {
+    /// The player's name for it.
+    #[must_use]
+    pub fn for_player(self) -> gpui_video::MixMode {
+        match self {
+            Self::Original => gpui_video::MixMode::Original,
+            Self::Stereo => gpui_video::MixMode::Stereo,
+            Self::Binaural => gpui_video::MixMode::Binaural,
+            Self::Surround51 => gpui_video::MixMode::Surround51,
+            Self::Surround71 => gpui_video::MixMode::Surround71,
+        }
+    }
 }
 
 /// Subtitles ▸ Secondary Position.
