@@ -167,8 +167,9 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         // Runs a menu bar item by its path ("Playback/Playback Speed/1.5×"), as a click on it would.
         "menu" => menu_command(command, window, cx),
 
-        // Closes the window holding an element (or the main window), as its title bar's button would.
         "activate" => activate_command(window, cx).await,
+        "window" => window_command(command, window, cx).await,
+        // Closes the window holding an element (or the main window), as its title bar's button would.
         "closewindow" => {
             let target = target_window(command, 0, window, cx)?;
             on_any(target, cx, |window, _| window.remove_window())?;
@@ -339,6 +340,26 @@ fn current_state(handle: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value
 /// from it.
 async fn activate_command(window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
     on_window(window, cx, |window, _| window.activate_window())?;
+    fresh_frame(window, cx).await?;
+    Ok(Value::Null)
+}
+
+/// `window <x> <y> <width> <height>` (points): moves and sizes the main window, to lay two apps side by side for one
+/// screen capture (the sync measurement), then waits for a frame from it.
+async fn window_command(command: &Command, window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
+    let mut n = [0.0_f32; 4];
+    for (i, v) in n.iter_mut().enumerate() {
+        *v = arg(command, i, "x y width height")?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=20_000.0).contains(v))
+            .ok_or_else(|| "expected four numbers: x y width height".to_owned())?;
+    }
+    let bounds = gpui::Bounds::new(
+        gpui::point(gpui::px(n[0]), gpui::px(n[1])),
+        gpui::size(gpui::px(n[2]), gpui::px(n[3])),
+    );
+    on_window(window, cx, |window, _| window.set_bounds(bounds, None))?;
     fresh_frame(window, cx).await?;
     Ok(Value::Null)
 }
