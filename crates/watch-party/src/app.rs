@@ -130,6 +130,9 @@ impl Feature for WatchParty {
     fn shutdown(&self, cx: &mut App) {
         if let Some(service) = self.service.borrow().as_ref() {
             service.update(cx, RoomService::leave);
+            // The goodbye goes out before the runtime stops (which would cut it off), bounded by the engine's own
+            // shutdown bound: the others see us go at once instead of by timeouts.
+            service.read(cx).wait_for_goodbye();
         }
     }
 
@@ -275,9 +278,17 @@ pub struct PeerRow {
 struct Active {
     handle: RoomHandle,
     generation: u64,
-    /// Reads the room's events; dropping it drops the room.
-    _events: Task<()>,
+    /// Reads the room's events; dropping it drops the room (at once, with no goodbye).
+    events: Task<()>,
     _tick: Task<()>,
+    finished: tokio::sync::watch::Receiver<bool>,
+}
+
+/// A room we left, kept until it has said goodbye and ended on its own (the engine bounds that, `SHUTDOWN_TIMEOUT`):
+/// dropping its events task before would drop the room mid-goodbye, and the others would only notice by timeouts.
+struct Leaving {
+    _events: Task<()>,
+    finished: tokio::sync::watch::Receiver<bool>,
 }
 
 /// One room at a time, and the sync controller for the app's player.
@@ -287,6 +298,8 @@ pub struct RoomService {
     dht: Dht,
     read_player: PlayerCell,
     active: Option<Active>,
+    /// The room left last, until it ends (a newer leave replaces it: by then it has long ended).
+    leaving: Option<Leaving>,
     generation: u64,
     core: SyncCore,
     room: RoomView,
@@ -354,6 +367,7 @@ impl RoomService {
             dht,
             read_player: player,
             active: None,
+            leaving: None,
             generation: 0,
             core: SyncCore::new(),
             room: RoomView::solo(me),
@@ -465,6 +479,7 @@ impl RoomService {
         self.ended = None;
         self.notice = None;
         let handle = room.handle();
+        let finished = room.finished();
         let events = cx.spawn(async move |this, cx| {
             while let Some(e) = room.next_event().await {
                 // The service is gone: the room goes with this task.
@@ -486,8 +501,9 @@ impl RoomService {
         self.active = Some(Active {
             handle,
             generation,
-            _events: events,
+            events,
             _tick: tick,
+            finished,
         });
         if self.player_events.is_none()
             && let Some(player) = self.player()
@@ -518,8 +534,27 @@ impl RoomService {
         if let Some(active) = self.active.take() {
             // Gone already: nothing to say goodbye to.
             let _ = active.handle.send(RoomCommand::Leave);
+            self.leaving = Some(Leaving {
+                _events: active.events,
+                finished: active.finished,
+            });
         }
         self.reset(cx);
+    }
+
+    /// At quit: waits (at most the engine's shutdown bound) for the room just left to say goodbye and end. Blocks the
+    /// calling thread: only for the quit path, which stops everything after.
+    fn wait_for_goodbye(&self) {
+        let Some(mut finished) = self.leaving.as_ref().map(|l| l.finished.clone()) else {
+            return;
+        };
+        let bound = crate::engine::SHUTDOWN_TIMEOUT + Duration::from_millis(500);
+        let waited = self.runtime.block_on(async move {
+            tokio::time::timeout(bound, async { finished.wait_for(|done| *done).await.map(|_| ()) }).await
+        });
+        if waited.is_err() {
+            log::warn!("watch-party: the room didn't finish its goodbye in time");
+        }
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
@@ -1351,6 +1386,8 @@ impl RoomService {
             "members": self.members.len(),
             "peers": self.room.peers.iter().map(short).collect::<Vec<_>>(),
             "chat": self.chat.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
+            // The room left last ended on its own (its goodbye out), rather than being cut off.
+            "left_cleanly": self.leaving.as_ref().map(|l| *l.finished.borrow()),
             "catching_up": self.core.catching_up(now_ms()),
             "followed": self.core.last_followed().map(|f| serde_json::json!({
                 "drift_ms": f.drift_ms, "seek": f.seek, "speed": f.speed,

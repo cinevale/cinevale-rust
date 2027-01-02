@@ -109,7 +109,8 @@ free play. Inside one:
   invite code, close invitations, end the room. Each that can't be undone asks first.
 - **Chat**, names shown as `name (a1b2c3)`, the last 500 lines; the room's notes (connected, disconnected) dim.
 - **Synced playback:** everyone opens their own copy; the host's player is the room's clock, and the room waits while
-  someone buffers (for half a second or more: shorter blips don't stop everyone). Late joiners land where the room is.
+  someone buffers (for half a second or more: shorter blips don't stop everyone). Late joiners land where the room is. Leaving the room or quitting the app tells the others at once (a goodbye, sent before the
+  app stops); someone whose connection drops is noticed by timeouts.
 - **Sharing a title** (with a part that downloads and one that links files to titles): a card in the chat with
   **You have it** or **Add to collection**; a file added is linked to its title once downloaded, even across a
   restart. Only whoever may control playback shares.

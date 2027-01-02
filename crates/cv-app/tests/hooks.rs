@@ -3528,6 +3528,23 @@ mod rooms {
         r.quit();
     }
 
+    /// Leaving says goodbye: the room runs to its own end (its `Bye` sent and flushed) instead of being cut off when
+    /// the service lets go of it, so the host sees the guest go at once, not by a timeout.
+    #[test]
+    fn leaving_a_room_says_goodbye_and_the_host_sees_it_at_once() {
+        if !has_display() {
+            return;
+        }
+        let (at, _dht) = local_dht();
+        let mut r = pair(&at, "host");
+        r.g.ok("watch-party.leave", &[]).unwrap();
+        party_until(&mut r.g, Duration::from_secs(5), |p| p["left_cleanly"] == true);
+        party_until(&mut r.h, Duration::from_secs(5), |p| {
+            p["people"].as_array().is_some_and(Vec::is_empty)
+        });
+        r.quit();
+    }
+
     /// `room_quit`: a guest that quits while asking to join, and a host that quits while a guest follows: every app
     /// exits in time with success, and the guest left behind stays up.
     #[test]

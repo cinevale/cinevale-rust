@@ -36,7 +36,7 @@ use cv_room_protocol::takeover::{PresenceView, TakeoverVerdict, election_due, ju
 use cv_room_protocol::text;
 use cv_room_protocol::wire::{Elect, Hello, Wire};
 use ed25519_dalek::SigningKey;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use zeroize::Zeroize;
@@ -328,6 +328,8 @@ pub struct Room {
     commands: mpsc::Sender<RoomCommand>,
     events: mpsc::Receiver<RoomEvent>,
     task: JoinHandle<()>,
+    /// Set once the room's task has ended on its own (after a leave: its goodbye sent and flushed).
+    finished: watch::Receiver<bool>,
 }
 
 impl Drop for Room {
@@ -388,6 +390,7 @@ impl Room {
         let (commands, command_rx) = mpsc::channel(COMMANDS);
         let (event_tx, events) = mpsc::channel(EVENTS);
         let name = text::clean(name, MAX_NAME);
+        let (done, finished) = watch::channel(false);
         let task = tokio::spawn(async move {
             let banned: Arc<RwLock<HashSet<[u8; 32]>>> = Arc::default();
             let refused = Arc::clone(&banned);
@@ -406,8 +409,22 @@ impl Room {
                 out.emit(RoomEvent::Failed(NETWORK.to_owned()));
                 out.flush_all().await;
             }
+            // Nobody may be waiting for it (the app only waits at quit).
+            let _ = done.send(true);
         });
-        Self { commands, events, task }
+        Self {
+            commands,
+            events,
+            task,
+            finished,
+        }
+    }
+
+    /// Becomes `true` once the room's task has ended on its own: after [`RoomCommand::Leave`], its goodbye went out
+    /// (within [`SHUTDOWN_TIMEOUT`]). A room dropped before that is stopped at once and never says goodbye.
+    #[must_use]
+    pub fn finished(&self) -> watch::Receiver<bool> {
+        self.finished.clone()
     }
 
     /// Queues `command`.
