@@ -10,5 +10,8 @@ pub mod app;
 pub mod engine;
 pub mod identity;
 pub mod link;
+pub mod panel;
+pub mod profile;
+pub mod share;
 pub mod sync;
 pub mod transport;

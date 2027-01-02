@@ -1492,6 +1492,7 @@ dependencies = [
  "blake2",
  "cv-app-api",
  "cv-core",
+ "cv-db",
  "cv-room-protocol",
  "cv-ui",
  "ed25519-dalek",

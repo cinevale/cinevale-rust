@@ -168,6 +168,7 @@ async fn run_inner(command: &Command, window: WindowHandle<Shell>, cx: &mut Asyn
         "menu" => menu_command(command, window, cx),
 
         // Closes the window holding an element (or the main window), as its title bar's button would.
+        "activate" => activate_command(window, cx).await,
         "closewindow" => {
             let target = target_window(command, 0, window, cx)?;
             on_any(target, cx, |window, _| window.remove_window())?;
@@ -327,10 +328,19 @@ fn current_state(handle: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value
             },
             "toast": shell.toast(cx),
             "menu_bar": shell.menu_bar_state(cx),
+            "dock": shell.dock_state(window, cx),
             "elements": cv_ui::test_ids::on_screen(cx),
             "features": features,
         }))
     })?
+}
+
+/// Brings the window forward (two app instances side by side: the one behind doesn't draw), then waits for a frame
+/// from it.
+async fn activate_command(window: WindowHandle<Shell>, cx: &mut AsyncApp) -> Result<Value, String> {
+    on_window(window, cx, |window, _| window.activate_window())?;
+    fresh_frame(window, cx).await?;
+    Ok(Value::Null)
 }
 
 /// Waits until the window has drawn a frame that started after this call.

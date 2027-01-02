@@ -17,6 +17,20 @@ use cv_room_protocol::media::{Control, MediaFile, MediaState, ReadyState};
 
 /// The tick while in a room (`SyncController.cpp:24`).
 pub const TICK: Duration = Duration::from_millis(500);
+
+/// How long the player must buffer before the room waits for it. The player also reports blips of a few milliseconds
+/// (a read-ahead briefly short, the audio clock catching up) that would pause everyone each time; mpv's
+/// `paused-for-cache`, which the Qt app waited on, means a real underrun.
+pub const BUFFERING_HOLD_MS: i64 = 500;
+
+/// Whether the player has buffered for [`BUFFERING_HOLD_MS`] without a break; `since` keeps when it started.
+pub fn held_buffering(buffering: bool, since: &mut Option<i64>, now_ms: i64) -> bool {
+    if !buffering {
+        *since = None;
+        return false;
+    }
+    now_ms.saturating_sub(*since.get_or_insert(now_ms)) >= BUFFERING_HOLD_MS
+}
 /// The host sends its state at least this often, every fourth tick (`SyncController.cpp:23`).
 pub const HEARTBEAT: Duration = Duration::from_millis(2000);
 /// After a jump, a member lets the player land before measuring again (`SyncController.cpp:25`).
@@ -56,7 +70,9 @@ impl RoomView {
         }
     }
 
-    fn free_play(&self) -> bool {
+    /// In a free-play room: everyone drives their own player.
+    #[must_use]
+    pub fn free_play(&self) -> bool {
         self.in_room && self.media == MediaPolicy::FreePlay
     }
 
@@ -215,6 +231,21 @@ impl SyncCore {
     #[must_use]
     pub fn can_control(&self, room: &RoomView) -> bool {
         room.leading() || room.media == MediaPolicy::Anyone
+    }
+
+    /// Paused just for us (a member without control): play catches up with the room.
+    #[must_use]
+    pub fn paused_alone(&self) -> bool {
+        self.local_pause
+    }
+
+    /// What the host plays, as its last state said (a member's view).
+    #[must_use]
+    pub fn host_file(&self, room: &RoomView) -> Option<&MediaFile> {
+        if room.leading() {
+            return None;
+        }
+        self.remote.as_ref().and_then(|r| r.state.file.as_ref())
     }
 
     /// Free play, not the host, with the host's state heard: "Sync to host" is offered.
@@ -980,5 +1011,20 @@ mod tests {
         assert_eq!(permille(0.1), 250);
         assert_eq!(permille(f64::NAN), 1000);
         assert_eq!(permille(1.25), 1250);
+    }
+
+    /// Blips of buffering don't reach the room; buffering that lasts does, and ends at once.
+    #[test]
+    fn only_buffering_that_lasts_holds_the_room() {
+        let mut since = None;
+        assert!(!held_buffering(true, &mut since, 1_000));
+        assert!(!held_buffering(true, &mut since, 1_499));
+        assert!(!held_buffering(false, &mut since, 1_510), "a blip ends");
+        assert!(
+            !held_buffering(true, &mut since, 1_520),
+            "a new blip starts the wait again"
+        );
+        assert!(held_buffering(true, &mut since, 2_020));
+        assert!(!held_buffering(false, &mut since, 2_030), "ready again at once");
     }
 }

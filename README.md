@@ -19,7 +19,10 @@ cargo build --release          # the player
 ./target/release/cinevale
 ```
 
-Build features will be listed here as they land (`cargo build --release --features ...`).
+Build features will be listed here as they land (`cargo build --release --features ...`):
+
+- `watch-party`: rooms to watch together over the internet, peer to peer, with a docked panel, chat and synced
+  playback.
 
 On macOS no Xcode is needed: the Command Line Tools are enough (GPUI's shaders are compiled when the app starts).
 

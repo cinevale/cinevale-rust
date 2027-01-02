@@ -22,13 +22,13 @@ use cv_room_protocol::ledger::{
 };
 use cv_room_protocol::limits::MAX_BROUGHT;
 use cv_room_protocol::limits::{HOSTLESS, HOSTLESS_ACCEPT, VOTE_AFTER};
-use cv_room_protocol::media::{Control, MediaState, ReadyState};
+use cv_room_protocol::media::{Control, MediaState, ReadyState, Share, TitleLink};
 use cv_room_protocol::roster::{Ballot, Rekey, Ticket, Vote};
 use cv_room_protocol::wire::{Hello, Wire};
 use cv_watch_party::engine::{
     CLAIMED_HOST, DECLINED, ENDED, GETTING_CODE, HERE_INTERVAL, HOST_AWAY, KEPT_CLAIMING, KICKED, NO_ROOM,
     NOBODY_ANSWERED, NOT_A_CODE, NOT_A_MEMBER, NOT_HOST, ONE_DECLINED, ONLY_HOST, ONLY_HOST_CODE, ONLY_HOST_INVITES,
-    ONLY_HOST_MEDIA, ONLY_HOST_PLAYBACK, Room, RoomCommand, RoomError, RoomEvent, TWO_ROOMS,
+    ONLY_HOST_MEDIA, ONLY_HOST_PLAYBACK, ONLY_HOST_SHARE, Room, RoomCommand, RoomError, RoomEvent, TWO_ROOMS,
 };
 use cv_watch_party::transport::memory::{MemoryNetwork, MemoryTransport};
 use cv_watch_party::transport::{KeyFirewall, Link, LinkReceiver, LinkSender, Transport, TransportError};
@@ -1981,4 +1981,72 @@ async fn members_of_a_media_anyone_room_ask_the_host() {
     assert_eq!(a.left().await, hk);
     a.send(RoomCommand::Control(Control::Play));
     assert_eq!(a.error().await, HOST_AWAY);
+}
+
+// ── Sharing titles (PLAN.md 3.11) ───────────────────────────────────────────────────────────────────────────
+
+fn offer(n: u8) -> Share {
+    use cv_core::ids::{Fingerprint, InfoHash, MediaKind, TmdbId};
+    Share {
+        title: TitleLink {
+            kind: MediaKind::Movie,
+            tmdb: TmdbId::new(603).unwrap(),
+            episode: None,
+            fingerprint: Fingerprint([n; 32]),
+        },
+        info_hash: InfoHash([n; 20]),
+        size: 1000,
+        name: format!("Film {n}.mkv"),
+        title_text: "Film".to_owned(),
+        year: Some(1999),
+    }
+}
+
+/// The host's offer reaches a member; in a host-only room a member may not offer (`index.js:1172`), and an offer
+/// a modified app sends anyway is dropped (`index.js:397`).
+#[tokio::test(start_paused = true)]
+async fn the_hosts_offer_reaches_members_and_a_members_is_refused_in_a_host_only_room() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", HOST_ONLY).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    let (hk, ak) = (key(1, &code), key(2, &code));
+    h.send(RoomCommand::Share(offer(1)));
+    let (from, got) = a
+        .next(|e| match e {
+            RoomEvent::Share { from, share, .. } => Ok((from, share)),
+            e => Err(e),
+        })
+        .await;
+    assert_eq!((from, got), (hk, offer(1)));
+    a.send(RoomCommand::Share(offer(2)));
+    assert_eq!(a.error().await, ONLY_HOST_SHARE);
+    sleep(Duration::from_secs(1)).await;
+    let (_r, mut links, _, _) = raw_member(&net, 100, &code, &mut h, &mut [(&mut a, ak)]).await;
+    sleep(Duration::from_secs(3)).await;
+    send(&mut links[0], &Wire::Share(offer(3))).await;
+    sleep(Duration::from_secs(2)).await;
+    h.drain().await;
+    assert_eq!(
+        h.count("Share"),
+        0,
+        "the host took a member's offer in a host-only room: {:#?}",
+        h.log
+    );
+}
+
+/// Where anyone controls playback, anyone may offer, at most five per five seconds (`index.js:83`).
+#[tokio::test(start_paused = true)]
+async fn anyone_may_offer_where_anyone_controls_playback_five_per_window() {
+    let net = MemoryNetwork::new();
+    let (mut h, code, _) = create(&net, 1, "Hana", ANYONE_MEDIA).await;
+    let mut a = join(&net, 2, "A", code.as_str());
+    admit(&mut h, &mut a).await;
+    h.drain().await;
+    for i in 0..7 {
+        a.send(RoomCommand::Share(offer(i)));
+    }
+    sleep(Duration::from_secs(1)).await;
+    h.drain().await;
+    assert_eq!(h.count("Share"), 5, "{:#?}", h.log);
 }

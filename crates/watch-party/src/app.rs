@@ -13,18 +13,27 @@ use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::Duration;
 
-use cv_app_api::player::{MediaIdentity, PlaybackSync, PlayerApi, PlayerEvent, SeekMode, SyncView};
-use cv_app_api::{Feature, InitContext, InitError, Services, UiContributions};
+use cv_app_api::media::{
+    DownloadClient, LiveChannels, OpenDownloadError, RoomShare, ShareOffer, TitleLinks, WebVideos,
+};
+use cv_app_api::player::{
+    CachePolicy, MediaIdentity, OpenOptions, PlaybackSync, PlayerApi, PlayerEvent, RecordKind, SeekMode, Source,
+    SyncView,
+};
+use cv_app_api::{
+    Db, DockSpec, Feature, InitContext, InitError, Migration, Services, SettingsTabSpec, UiContributions,
+};
+use cv_core::error::UserMessage;
+use cv_core::ids::InfoHash;
 use cv_room_protocol::code::InviteCode;
 use cv_room_protocol::keys::Secret32;
-#[cfg(feature = "test-hooks")]
-use cv_room_protocol::ledger::{InvitePolicy, MediaPolicy};
-use cv_room_protocol::ledger::{MemberKey, RoomOptions};
-use cv_room_protocol::media::MediaFile;
+use cv_room_protocol::ledger::{InvitePolicy, MediaPolicy, MemberKey, RoomOptions};
+use cv_room_protocol::media::{Channel, Control, MediaFile, MediaSource, Share};
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Task};
 
 use crate::engine::{Room, RoomCommand, RoomEvent, RoomHandle};
-use crate::sync::{Action, PlayerView, RoomView, SyncCore, TICK};
+use crate::share::{Follower, Pending};
+use crate::sync::{Action, PlayerView, RoomView, SyncCore, TICK, held_buffering};
 use crate::transport::peeroxide::{Dht, PeeroxideTransport};
 
 /// Shown when the identity file can't be read (PLAN.md section 3.12).
@@ -35,11 +44,26 @@ const CHAT_KEPT: usize = 500;
 /// The player's service, set once every feature has started; shared by the feature and its room service.
 type PlayerCell = Rc<RefCell<Option<Rc<dyn PlayerApi>>>>;
 
+/// Other features' services the room uses, each optional (PLAN.md section 3.11); set once every feature has started.
+#[derive(Default, Clone)]
+struct Providers {
+    titles: Option<Rc<dyn TitleLinks>>,
+    downloads: Option<Rc<dyn DownloadClient>>,
+    channels: Option<Rc<dyn LiveChannels>>,
+    videos: Option<Rc<dyn WebVideos>>,
+}
+
+type ProvidersCell = Rc<RefCell<Providers>>;
+
+/// How often offers taken are checked for a finished download (and once shortly after start).
+const RESUME_EVERY: Duration = Duration::from_secs(30);
+
 /// The watch-party feature.
 #[derive(Default)]
 pub struct WatchParty {
     service: RefCell<Option<Entity<RoomService>>>,
     player: PlayerCell,
+    providers: ProvidersCell,
 }
 
 impl Feature for WatchParty {
@@ -47,22 +71,59 @@ impl Feature for WatchParty {
         "watch-party"
     }
 
+    fn migrations(&self) -> &'static [Migration] {
+        crate::share::MIGRATIONS
+    }
+
     fn init(&self, ctx: &mut InitContext<'_>, cx: &mut App) -> Result<(), InitError> {
         let identity = crate::identity::load_or_create(ctx.home);
         let runtime = ctx.runtime.clone();
         let player = Rc::clone(&self.player);
-        let service = cx.new(|_| RoomService::new(identity, runtime, dht(), player));
+        let providers = Rc::clone(&self.providers);
+        let db = ctx.db.cloned();
+        let service = cx.new(|cx| RoomService::new(identity, runtime, dht(), player, providers, db, cx));
         ctx.services
             .provide::<dyn PlaybackSync>(Rc::new(Sync(service.clone())))
+            .map_err(|e| InitError(e.to_string().into()))?;
+        ctx.services
+            .provide::<dyn RoomShare>(Rc::new(Shares(service.clone())))
             .map_err(|e| InitError(e.to_string().into()))?;
         *self.service.borrow_mut() = Some(service);
         Ok(())
     }
 
     fn ui(&self, services: &Services) -> UiContributions {
-        // Every feature has started by now, so the player's service is there.
+        // Every feature has started by now, so the player's and the providers' services are there.
         *self.player.borrow_mut() = services.get::<dyn PlayerApi>();
-        UiContributions::default()
+        *self.providers.borrow_mut() = Providers {
+            titles: services.get::<dyn TitleLinks>(),
+            downloads: services.get::<dyn DownloadClient>(),
+            channels: services.get::<dyn LiveChannels>(),
+            videos: services.get::<dyn WebVideos>(),
+        };
+        let Some(service) = self.service.borrow().clone() else {
+            return UiContributions::default();
+        };
+        UiContributions {
+            dock: Some(DockSpec {
+                icon: cv_ui::Icon::Door,
+                label: "Room".into(),
+                order: 900,
+                view: Rc::new(move |_, cx| {
+                    let service = service.clone();
+                    cx.new(|cx| crate::panel::RoomPanel::new(service, cx)).into()
+                }),
+            }),
+            settings_tabs: vec![SettingsTabSpec {
+                title: "Profile".into(),
+                order: 10,
+                view: Rc::new(|_, cx| {
+                    let settings = cv_app_api::read_settings::<crate::profile::ProfileSettings>(cx);
+                    cx.new(|cx| crate::profile::ProfileTab::new(&settings, cx)).into()
+                }),
+            }],
+            ..UiContributions::default()
+        }
     }
 
     fn shutdown(&self, cx: &mut App) {
@@ -124,6 +185,19 @@ impl PlaybackSync for Sync {
     }
 }
 
+/// The room for a title page's Share button.
+struct Shares(Entity<RoomService>);
+
+impl RoomShare for Shares {
+    fn can_share(&self, cx: &App) -> bool {
+        self.0.read(cx).can_share()
+    }
+
+    fn share(&self, offer: ShareOffer, cx: &mut App) -> Result<(), UserMessage> {
+        self.0.update(cx, |s, cx| s.share(&offer, cx))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Intent {
     Play,
@@ -133,15 +207,67 @@ enum Intent {
     SyncToHost,
 }
 
+/// What kind of line the chat shows (`RoomDock.qml:21-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    /// Ours: on the right.
+    Me,
+    /// A member's: on the left, their name above.
+    Peer,
+    /// A note from the app (connected, disconnected): dim and centred.
+    System,
+    /// A title a member offered: its card.
+    Share,
+}
+
 /// A chat line, as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLine {
-    /// The sender (ours: [`RoomService::me`]).
-    pub from: MemberKey,
-    /// Their name when it was said.
-    pub name: String,
+    /// Its kind.
+    pub kind: LineKind,
+    /// The sender's label when it was said (`name (a1b2c3)`); empty for ours and the app's.
+    pub who: String,
     /// The text.
     pub text: String,
+    /// The offer, on a [`LineKind::Share`] line.
+    pub share: Option<Share>,
+}
+
+/// Where the service stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// In no room.
+    Idle,
+    /// Opening a room.
+    Creating,
+    /// Asking to join one.
+    Joining,
+    /// In a room.
+    InRoom,
+}
+
+/// A join request waiting for an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The guest's key.
+    pub key: MemberKey,
+    /// The name they typed (cleaned).
+    pub name: String,
+    /// We answered; waiting for the room to close it.
+    pub answering: bool,
+}
+
+/// A member linked to us, as the room menu lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRow {
+    /// Their key.
+    pub key: MemberKey,
+    /// `name (a1b2c3)`.
+    pub label: String,
+    /// They're the host.
+    pub host: bool,
+    /// Their messages are hidden, for us alone.
+    pub muted: bool,
 }
 
 /// The room we're in or getting into.
@@ -168,17 +294,36 @@ pub struct RoomService {
     members: Vec<MemberKey>,
     host: Option<MemberKey>,
     code: Option<InviteCode>,
-    joining: bool,
+    phase: Phase,
+    options: Option<RoomOptions>,
+    invites_open: bool,
     chat: Vec<ChatLine>,
-    requests: Vec<(MemberKey, String)>,
-    /// The last notice or error to show, and why a room ended or failed.
+    requests: Vec<Request>,
+    /// Members whose messages we hide (not told; ours alone).
+    muted: Vec<MemberKey>,
+    /// The panel's error line: the last notice or error, and why a room ended or failed.
     notice: Option<String>,
     ended: Option<String>,
     /// The player as the controller last saw it: loaded, buffering, paused.
     last_player: (bool, bool, bool),
+    /// When the player started buffering (ms), for [`held_buffering`].
+    buffering_since: Option<i64>,
     /// The player as last read outside its own update: `view()` runs while the player renders, so it can't read it.
     seen: PlayerView,
     player_events: Option<Subscription>,
+    providers: ProvidersCell,
+    db: Option<Db>,
+    /// Offers seen in this room, by file (PLAN.md section 3.11).
+    offers: Vec<Share>,
+    /// What pressing Add on a card did, by torrent: why not (the button stays), or that it's on its way.
+    outcomes: Vec<(InfoHash, String, bool)>,
+    follower: Follower,
+    /// The host's source we last opened by following (a member's own open of something else is asked of the host).
+    followed: Option<MediaSource>,
+    /// What we last asked the host to open (a media-Anyone room), so it's asked once.
+    asked: Option<MediaSource>,
+    /// Checks offers taken for a finished download.
+    _resume: Task<()>,
 }
 
 impl RoomService {
@@ -187,6 +332,9 @@ impl RoomService {
         runtime: tokio::runtime::Handle,
         dht: Dht,
         player: PlayerCell,
+        providers: ProvidersCell,
+        db: Option<Db>,
+        cx: &mut Context<Self>,
     ) -> Self {
         let identity = identity.map_err(|e| {
             log::warn!("watch-party: identity: {e}");
@@ -207,14 +355,35 @@ impl RoomService {
             members: Vec::new(),
             host: None,
             code: None,
-            joining: false,
+            phase: Phase::Idle,
+            options: None,
+            invites_open: true,
             chat: Vec::new(),
             requests: Vec::new(),
+            muted: Vec::new(),
             notice: None,
             ended: None,
             last_player: (false, false, true),
+            buffering_since: None,
             seen: PlayerView::default(),
             player_events: None,
+            providers,
+            db,
+            offers: Vec::new(),
+            outcomes: Vec::new(),
+            follower: Follower::default(),
+            followed: None,
+            asked: None,
+            _resume: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                loop {
+                    // The service is gone: nothing left to resume.
+                    if this.update(cx, RoomService::resume_taken).is_err() {
+                        return;
+                    }
+                    cx.background_executor().timer(RESUME_EVERY).await;
+                }
+            }),
         }
     }
 
@@ -231,7 +400,7 @@ impl RoomService {
         let dht = self.dht.clone();
         let _inside = self.runtime.enter();
         let room = Room::create(spawner(dht), identity, name, options).map_err(|e| e.to_string())?;
-        self.start(room, cx);
+        self.start(room, Phase::Creating, cx);
         Ok(())
     }
 
@@ -244,15 +413,46 @@ impl RoomService {
         let dht = self.dht.clone();
         let _inside = self.runtime.enter();
         let room = Room::join(spawner(dht), identity, name, code).map_err(|e| e.to_string())?;
-        self.start(room, cx);
+        self.start(room, Phase::Joining, cx);
         Ok(())
     }
 
-    fn start(&mut self, mut room: Room, cx: &mut Context<Self>) {
+    /// Creates a room with the panel's switches, under the Profile name; a failure shows in the panel.
+    pub fn create_from_panel(&mut self, invite_all: bool, media: MediaPolicy, cx: &mut Context<Self>) {
+        let options = RoomOptions {
+            invite: if invite_all {
+                InvitePolicy::Anyone
+            } else {
+                InvitePolicy::HostOnly
+            },
+            media,
+        };
+        let name = username(cx);
+        if let Err(e) = self.create(&name, options, cx) {
+            self.fail_now(e, cx);
+        }
+    }
+
+    /// Joins with the code typed in the panel, under the Profile name; a failure shows in the panel.
+    pub fn join_from_panel(&mut self, code: &str, cx: &mut Context<Self>) {
+        let name = username(cx);
+        if let Err(e) = self.join(&name, code, cx) {
+            self.fail_now(e, cx);
+        }
+    }
+
+    /// A create or join that failed before reaching the network.
+    fn fail_now(&mut self, why: String, cx: &mut Context<Self>) {
+        self.notice = Some(why.clone());
+        tell_if_closed(why, cx);
+        cx.notify();
+    }
+
+    fn start(&mut self, mut room: Room, phase: Phase, cx: &mut Context<Self>) {
         self.leave(cx);
         self.generation += 1;
         let generation = self.generation;
-        self.joining = true;
+        self.phase = phase;
         self.ended = None;
         self.notice = None;
         let handle = room.handle();
@@ -320,10 +520,35 @@ impl RoomService {
         self.names.clear();
         self.host = None;
         self.code = None;
-        self.joining = false;
+        self.phase = Phase::Idle;
+        self.options = None;
+        self.invites_open = true;
         self.requests.clear();
+        // Each room starts with an empty chat and nobody hidden (`RoomDock.qml:34`), and its own offers.
+        self.chat.clear();
+        self.muted.clear();
+        self.offers.clear();
+        self.outcomes.clear();
+        self.follower.reset();
+        self.followed = None;
+        self.asked = None;
+        self.publish(cx);
         self.room_changed(cx);
         cx.notify();
+    }
+
+    /// The header's number (requests waiting) and line (peers, while in a room).
+    fn publish(&self, cx: &mut App) {
+        cv_app_api::set_dock_badge(self.requests.len(), cx);
+        let status = (self.phase == Phase::InRoom).then(|| {
+            let n = self.room.peers.len();
+            if n == 1 {
+                "1 peer connected".into()
+            } else {
+                format!("{n} peers connected").into()
+            }
+        });
+        cv_app_api::set_dock_status(status, cx);
     }
 
     fn send(&mut self, command: RoomCommand) {
@@ -338,14 +563,23 @@ impl RoomService {
     pub fn chat(&mut self, text: &str, cx: &mut Context<Self>) {
         self.send(RoomCommand::Chat(text.to_owned()));
         if self.active.is_some() {
-            let me = self.room.me;
             self.push_chat(ChatLine {
-                from: me,
-                name: String::new(),
+                kind: LineKind::Me,
+                who: String::new(),
                 text: text.to_owned(),
+                share: None,
             });
             cx.notify();
         }
+    }
+
+    fn system_line(&mut self, text: String) {
+        self.push_chat(ChatLine {
+            kind: LineKind::System,
+            who: String::new(),
+            text,
+            share: None,
+        });
     }
 
     fn push_chat(&mut self, line: ChatLine) {
@@ -355,11 +589,377 @@ impl RoomService {
         self.chat.push(line);
     }
 
-    /// Answers a join request.
-    pub fn approve(&mut self, guest: MemberKey, allow: bool) {
+    /// Answers a join request; its buttons wait until the room closes it.
+    pub fn approve(&mut self, guest: MemberKey, allow: bool, cx: &mut Context<Self>) {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.key == guest) {
+            r.answering = true;
+        }
         self.send(RoomCommand::Approve { guest, allow });
+        cx.notify();
     }
 
+    /// Host: removes `member` (and, where anyone may let people in, everyone they brought in).
+    pub fn kick(&mut self, member: MemberKey) {
+        self.send(RoomCommand::Kick(member));
+    }
+
+    /// Host: hands the host role to `member`.
+    pub fn make_host(&mut self, member: MemberKey) {
+        self.send(RoomCommand::Handover(member));
+    }
+
+    /// Host: a new invite code (the old one stops working).
+    pub fn new_code(&mut self) {
+        self.send(RoomCommand::NewCode);
+    }
+
+    /// Host: nobody new can ask to join until a new code.
+    pub fn close_invites(&mut self) {
+        self.send(RoomCommand::CloseInvites);
+    }
+
+    /// Host: ends the room for everyone.
+    pub fn end_room(&mut self) {
+        self.send(RoomCommand::End);
+    }
+
+    /// Hides or shows `member`'s messages, for us alone (they aren't told and still see ours).
+    pub fn set_muted(&mut self, member: MemberKey, muted: bool, cx: &mut Context<Self>) {
+        self.muted.retain(|k| *k != member);
+        if muted {
+            self.muted.push(member);
+        }
+        cx.notify();
+    }
+
+    /// Where the service stands.
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// We're the host.
+    #[must_use]
+    pub fn is_host(&self) -> bool {
+        self.room.in_room && self.room.host
+    }
+
+    /// The invite code to show.
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_ref().map(InviteCode::as_str)
+    }
+
+    /// Whether invitations are open.
+    #[must_use]
+    pub fn invites_open(&self) -> bool {
+        self.invites_open
+    }
+
+    /// The room's options, once in it.
+    #[must_use]
+    pub fn options(&self) -> Option<RoomOptions> {
+        self.options
+    }
+
+    /// Members linked to us, in the order they came.
+    #[must_use]
+    pub fn peers(&self) -> Vec<PeerRow> {
+        self.room
+            .peers
+            .iter()
+            .map(|k| PeerRow {
+                key: *k,
+                label: self.label(k),
+                host: self.host == Some(*k),
+                muted: self.muted.contains(k),
+            })
+            .collect()
+    }
+
+    /// The host's label, or "away" while the room waits for someone to take over.
+    #[must_use]
+    pub fn host_label(&self) -> String {
+        match self.host {
+            Some(h) if self.room.peers.contains(&h) => self.label(&h),
+            _ => "away".to_owned(),
+        }
+    }
+
+    /// Join requests waiting, oldest first.
+    #[must_use]
+    pub fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
+    /// The chat, oldest first (the last [`CHAT_KEPT`]).
+    #[must_use]
+    pub fn chat_lines(&self) -> &[ChatLine] {
+        &self.chat
+    }
+
+    /// The panel's error line.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.notice.as_deref().or(self.ended.as_deref())
+    }
+
+    /// Clears the error line (a new attempt).
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.ended = None;
+        cx.notify();
+    }
+
+    /// Whether we may offer a title: in a room, as the host or where anyone controls playback (`index.js:124`).
+    #[must_use]
+    pub fn can_share(&self) -> bool {
+        self.phase == Phase::InRoom && (self.room.host || self.room.media == MediaPolicy::Anyone)
+    }
+
+    /// Offers a title to every member.
+    ///
+    /// # Errors
+    /// What to show: not in a room, not allowed, or an offer a peer would refuse.
+    pub fn share(&mut self, offer: &ShareOffer, cx: &mut Context<Self>) -> Result<(), UserMessage> {
+        if !self.can_share() {
+            return Err(UserMessage::new(
+                "Only the host can share in this room.",
+                "Ask the host to share it.",
+            ));
+        }
+        let Some(share) = crate::share::offer_to_share(offer) else {
+            return Err(UserMessage::new(
+                "This title can't be shared.",
+                "Check its file, then try again.",
+            ));
+        };
+        let label = crate::share::card_label(&share);
+        self.send(RoomCommand::Share(share));
+        self.system_line(format!("You shared {label}"));
+        cx.notify();
+        Ok(())
+    }
+
+    /// Whether this build can take an offer (it downloads).
+    #[must_use]
+    pub fn can_take(&self) -> bool {
+        self.providers.borrow().downloads.is_some()
+    }
+
+    /// Whether we have the offered file already.
+    #[must_use]
+    pub fn have(&self, share: &Share, cx: &App) -> bool {
+        let titles = self.providers.borrow().titles.clone();
+        titles.is_some_and(|t| t.find(&crate::share::to_title(&share.title), share.size, cx).is_some())
+    }
+
+    /// What pressing Add did for `hash`, and whether it was added.
+    #[must_use]
+    pub fn outcome(&self, hash: InfoHash) -> Option<(&str, bool)> {
+        self.outcomes
+            .iter()
+            .find(|(h, _, _)| *h == hash)
+            .map(|(_, text, added)| (text.as_str(), *added))
+    }
+
+    /// Adds an offered title to our collection: its download starts, and the file is linked to the title once it's
+    /// there (the row in `party_share` survives a restart).
+    pub fn take(&mut self, share: &Share, cx: &mut Context<Self>) {
+        let downloads = self.providers.borrow().downloads.clone();
+        let Some(downloads) = downloads else { return };
+        let result = downloads.add_by_info_hash(share.info_hash, &share.name, cx);
+        let (text, added) = match result {
+            Ok(()) => {
+                if let Some(db) = self.db.clone() {
+                    let share = share.clone();
+                    cx.spawn(async move |_, cx| {
+                        if let Err(e) = crate::share::record(&db, &share, now_ms()).await {
+                            log::warn!("watch-party: offer not recorded: {e}");
+                            cx.update(|cx| {
+                                cv_app_api::notify_user(
+                                    "It's downloading, but won't be added to your collection after a restart.",
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                ("Added: it's downloading.".to_owned(), true)
+            }
+            Err(m) => (m.to_string(), false),
+        };
+        self.outcomes.retain(|(h, _, _)| *h != share.info_hash);
+        self.outcomes.push((share.info_hash, text, added));
+        cx.notify();
+    }
+
+    /// Links offers taken whose download finished, then forgets them (only after the link).
+    fn resume_taken(&mut self, cx: &mut Context<Self>) {
+        let (Some(db), Some(downloads), Some(titles)) = (
+            self.db.clone(),
+            self.providers.borrow().downloads.clone(),
+            self.providers.borrow().titles.clone(),
+        ) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let rows: Vec<Pending> = match crate::share::pending(&db).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    log::warn!("watch-party: offers taken not read: {e}");
+                    return;
+                }
+            };
+            for row in rows {
+                let linked = cx.update(|cx| {
+                    let path = downloads.completed(row.info_hash, row.size, cx)?;
+                    Some(titles.link(&row.title, &path, cx))
+                });
+                match linked {
+                    Some(Ok(())) => {
+                        if let Err(e) = crate::share::forget(&db, row.info_hash).await {
+                            log::warn!("watch-party: linked offer not forgotten: {e}");
+                            continue;
+                        }
+                        let text = format!("{} is in your collection now", row.title_text);
+                        // The service is gone: the file is linked anyway.
+                        let _ = this.update(cx, |s, cx| {
+                            if s.phase == Phase::InRoom {
+                                s.system_line(text);
+                                cx.notify();
+                            } else {
+                                cv_app_api::notify_user(text, cx);
+                            }
+                        });
+                    }
+                    Some(Err(m)) => log::warn!("watch-party: downloaded offer not linked: {m}"),
+                    None => {}
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A member: opens the host's web video, channel or title when it changes (PLAN.md section 3.11).
+    fn follow(&mut self, host: Option<&MediaSource>, size: u64, name: &str, cx: &mut Context<Self>) {
+        if self.room.leading() || self.room.free_play() {
+            return;
+        }
+        let ours = self.seen.file.as_ref().and_then(|f| f.source.clone());
+        let Some(source) = self.follower.step(host, ours.as_ref(), now_ms()) else {
+            return;
+        };
+        self.followed = Some(source.clone());
+        self.open_source(&source, size, name, cx);
+    }
+
+    /// Opens `source` through the feature that owns it; what can't be opened says so (once per source, as the
+    /// follower paces it).
+    fn open_source(&mut self, source: &MediaSource, size: u64, name: &str, cx: &mut Context<Self>) {
+        let p = self.providers.borrow().clone();
+        let result: Result<(), Option<UserMessage>> = match source {
+            MediaSource::WebVideo(id) => match &p.videos {
+                Some(v) => v.open(id, cx).map_err(Some),
+                None => Err(None),
+            },
+            MediaSource::Channel(c) => match &p.channels {
+                Some(ch) => ch.open(&c.id, c.stream, cx).map_err(Some),
+                None => Err(None),
+            },
+            MediaSource::Title(link) => {
+                let title = crate::share::to_title(link);
+                let local = p.titles.as_ref().and_then(|t| t.find(&title, size, cx));
+                if let Some(path) = local {
+                    self.open_file(path, size, name, cx).map_err(Some)
+                } else if let (Some(d), Some(offer)) = (&p.downloads, crate::share::offer_for(&self.offers, link, size))
+                {
+                    // The room waits at the download's edge: the player reports buffering there.
+                    match d.open_streaming(offer.info_hash, size, name, cx) {
+                        Ok(()) | Err(OpenDownloadError::NotYet) => Ok(()),
+                        Err(OpenDownloadError::Failed(m)) => Err(Some(m)),
+                    }
+                } else {
+                    Err(None)
+                }
+            }
+        };
+        if let Err(Some(m)) = result {
+            self.notice = Some(m.to_string());
+            tell_if_closed(m.to_string(), cx);
+            cx.notify();
+        }
+    }
+
+    fn open_file(&self, path: std::path::PathBuf, size: u64, name: &str, cx: &mut App) -> Result<(), UserMessage> {
+        let Some(player) = self.player() else {
+            return Ok(());
+        };
+        let options = OpenOptions {
+            identity: MediaIdentity::File {
+                path: path.clone(),
+                size,
+            },
+            title: name.to_owned(),
+            start: None,
+            play_when_open: false,
+            live: false,
+            referrer: None,
+            user_agent: None,
+            cache: CachePolicy::Default,
+            record_as: RecordKind::File,
+        };
+        player.open(Source::File(path), options, cx).map(|_| ()).map_err(|e| {
+            UserMessage::new(
+                format!("Couldn't open the host's title: {e}."),
+                "Check the file is there.",
+            )
+        })
+    }
+
+    /// A member of a media-Anyone room who opens a web video or channel themselves asks the host to open it for the
+    /// room, once (`SyncController.cpp:522-540`).
+    fn ask_host_to_open(&mut self, view: &PlayerView) {
+        if !self.room.in_room || self.room.leading() || self.room.media != MediaPolicy::Anyone {
+            return;
+        }
+        let Some(ours) = view.file.as_ref().and_then(|f| f.source.clone()) else {
+            return;
+        };
+        let host = self.core_host_source();
+        if Some(&ours) == host.as_ref() || Some(&ours) == self.followed.as_ref() || Some(&ours) == self.asked.as_ref() {
+            return;
+        }
+        let control = match &ours {
+            MediaSource::WebVideo(id) => Control::WebVideo(id.clone()),
+            MediaSource::Channel(c) => Control::Channel(c.clone()),
+            MediaSource::Title(_) => return,
+        };
+        self.asked = Some(ours);
+        self.send(RoomCommand::Control(control));
+    }
+
+    fn core_host_source(&self) -> Option<MediaSource> {
+        self.core.host_file(&self.room).and_then(|f| f.source.clone())
+    }
+
+    /// `name (a1b2c3)`: six characters of key, twelve when another member linked to us has the same name.
+    fn label(&self, k: &MemberKey) -> String {
+        let name = self.names.iter().find(|(key, _)| key == k).map(|(_, n)| n.as_str());
+        let twin = name.is_some_and(|n| {
+            self.names
+                .iter()
+                .any(|(other, m)| other != k && m == n && self.room.peers.contains(other))
+        });
+        let id: String = hex(k).chars().take(if twin { 12 } else { 6 }).collect();
+        match name {
+            Some(n) if !n.is_empty() => format!("{n} ({id})"),
+            _ => id,
+        }
+    }
+
+    #[allow(clippy::too_many_lines, reason = "one arm per room event")]
     fn on_event(&mut self, generation: u64, e: RoomEvent, cx: &mut Context<Self>) {
         if self.active.as_ref().is_none_or(|a| a.generation != generation) {
             return;
@@ -367,19 +967,24 @@ impl RoomService {
         match e {
             RoomEvent::Created { code, .. } | RoomEvent::Joined { code, .. } => {
                 self.code = Some(code);
-                self.joining = false;
+                self.phase = Phase::InRoom;
+                // A new room: earlier errors no longer apply.
+                self.notice = None;
+                self.ended = None;
             }
             RoomEvent::Room {
                 me,
                 host,
                 options,
                 members,
-                ..
+                open,
             } => {
                 self.room.me = me;
                 self.room.in_room = true;
                 self.room.host = host == me;
                 self.room.media = options.media;
+                self.options = Some(options);
+                self.invites_open = open;
                 self.host = Some(host);
                 self.members = members;
                 self.room_changed(cx);
@@ -389,14 +994,24 @@ impl RoomService {
                 self.names.push((key, name));
                 if !self.room.peers.contains(&key) {
                     self.room.peers.push(key);
+                    let label = self.label(&key);
+                    self.system_line(format!("{label} connected"));
                 }
                 self.peers_changed(cx);
             }
             RoomEvent::PeerLeft { key, .. } => {
+                if self.room.peers.contains(&key) {
+                    let label = self.label(&key);
+                    self.system_line(format!("{label} disconnected"));
+                }
                 self.room.peers.retain(|k| *k != key);
                 self.peers_changed(cx);
             }
             RoomEvent::Media { state, at_ms } => {
+                let host_source = state.file.as_ref().and_then(|f| f.source.clone());
+                let host_size = state.file.as_ref().map_or(0, |f| f.size);
+                let host_name = state.file.as_ref().map_or_else(String::new, |f| f.name.clone());
+                self.follow(host_source.as_ref(), host_size, &host_name, cx);
                 let (player, view) = (self.player(), self.player_view(cx));
                 let mut out = Vec::new();
                 self.core.on_media(state, at_ms, now_ms(), &self.room, &view, &mut out);
@@ -409,22 +1024,80 @@ impl RoomService {
                 self.run(player.as_ref(), out, cx);
             }
             RoomEvent::Control { control, .. } => {
+                // A member of a media-Anyone room asks the host to open a web video or channel; the host's next state
+                // brings it to everyone (`SyncController.cpp:381-387`).
+                match &control {
+                    Control::WebVideo(id) if self.is_host() => {
+                        self.open_source(&MediaSource::WebVideo(id.clone()), 0, "", cx);
+                    }
+                    Control::Channel(c) if self.is_host() => {
+                        self.open_source(&MediaSource::Channel(c.clone()), 0, "", cx);
+                    }
+                    _ => {}
+                }
                 let (player, view) = (self.player(), self.player_view(cx));
                 let mut out = Vec::new();
                 self.core.on_control(&control, now_ms(), &self.room, &view, &mut out);
                 self.run(player.as_ref(), out, cx);
             }
-            RoomEvent::Chat { from, name, text } => self.push_chat(ChatLine { from, name, text }),
-            RoomEvent::JoinRequest { guest, name } => self.requests.push((guest, name)),
-            RoomEvent::JoinClosed { guest } => self.requests.retain(|(k, _)| *k != guest),
+            RoomEvent::Chat { from, name, text } => {
+                if !self.muted.contains(&from) {
+                    if !self.names.iter().any(|(k, _)| *k == from) {
+                        self.names.push((from, name));
+                    }
+                    let who = self.label(&from);
+                    self.push_chat(ChatLine {
+                        kind: LineKind::Peer,
+                        who,
+                        text,
+                        share: None,
+                    });
+                }
+            }
+            RoomEvent::Share { from, name, share } => {
+                // A hidden member's offers are hidden like their chat (`P2PBridge.cpp:396-400`).
+                if !self.muted.contains(&from) {
+                    if !self.names.iter().any(|(k, _)| *k == from) {
+                        self.names.push((from, name));
+                    }
+                    let who = self.label(&from);
+                    crate::share::keep_offer(&mut self.offers, share.clone());
+                    self.push_chat(ChatLine {
+                        kind: LineKind::Share,
+                        who,
+                        text: crate::share::card_label(&share),
+                        share: Some(share),
+                    });
+                }
+            }
+            RoomEvent::JoinRequest { guest, name } => {
+                if !self.requests.iter().any(|r| r.key == guest) {
+                    let label = if name.is_empty() { short(&guest) } else { name.clone() };
+                    self.requests.push(Request {
+                        key: guest,
+                        name,
+                        answering: false,
+                    });
+                    tell_if_closed(format!("{label} wants to join. Open the room to answer."), cx);
+                }
+            }
+            RoomEvent::JoinClosed { guest } => {
+                self.requests.retain(|r| r.key != guest);
+            }
             RoomEvent::Code(code) => self.code = code,
-            RoomEvent::Notice(n) | RoomEvent::Error(n) => self.notice = Some(n),
+            RoomEvent::Notice(n) | RoomEvent::Error(n) => {
+                tell_if_closed(n.clone(), cx);
+                self.notice = Some(n);
+            }
             RoomEvent::Closed(why) | RoomEvent::Failed(why) => {
-                self.ended = Some(why);
+                tell_if_closed(why.clone(), cx);
                 self.active = None;
                 self.reset(cx);
+                self.notice = None;
+                self.ended = Some(why);
             }
         }
+        self.publish(cx);
         cx.notify();
     }
 
@@ -455,6 +1128,7 @@ impl RoomService {
         if !self.room.in_room {
             return;
         }
+        self.ask_host_to_open(&view);
         let now = (view.loaded, view.buffering, view.paused);
         if now == self.last_player {
             return;
@@ -471,6 +1145,8 @@ impl RoomService {
         if self.active.as_ref().is_none_or(|a| a.generation != generation) {
             return;
         }
+        // Buffering that has now lasted long enough reaches the room here: the player doesn't change meanwhile.
+        self.player_changed(cx);
         let (player, view) = (self.player(), self.player_view(cx));
         let mut out = Vec::new();
         self.core.tick(now_ms(), &self.room, &view, &mut out);
@@ -549,7 +1225,8 @@ impl RoomService {
 
     /// Reads the player and keeps what it saw for [`Self::sync_view`].
     fn player_view(&mut self, cx: &App) -> PlayerView {
-        let view = self.read_player(cx);
+        let mut view = self.read_player(cx);
+        view.buffering = held_buffering(view.buffering, &mut self.buffering_since, now_ms());
         self.seen = view.clone();
         view
     }
@@ -560,14 +1237,26 @@ impl RoomService {
         };
         let s = p.state(cx);
         let loaded = s.open.is_some() && !s.opening && s.error.is_none();
+        let titles = self.providers.borrow().titles.clone();
         let file = s.media.as_ref().map(|m| MediaFile {
             name: m.title.clone(),
             size: match &m.identity {
                 MediaIdentity::File { size, .. } => *size,
                 _ => 0,
             },
-            // Following the host's web video, channel or title is slice 12's.
-            source: None,
+            // What members can open for themselves, by ID: never a path or URL.
+            source: match &m.identity {
+                MediaIdentity::VideoLink { id } => Some(MediaSource::WebVideo(id.clone())),
+                MediaIdentity::Channel { id, stream } => Some(MediaSource::Channel(Channel {
+                    id: id.clone(),
+                    stream: *stream,
+                })),
+                MediaIdentity::File { path, .. } => titles
+                    .as_ref()
+                    .and_then(|t| t.title_of(path, cx))
+                    .map(|t| MediaSource::Title(crate::share::to_link(&t))),
+                MediaIdentity::Link => None,
+            },
         });
         PlayerView {
             loaded,
@@ -614,7 +1303,13 @@ impl RoomService {
             rate: self.core.rate(&self.room),
             can_control: self.core.can_control(&self.room),
             can_sync_to_host: self.core.can_sync_to_host(&self.room),
-            notice: (!waiting.is_empty()).then(|| format!("Waiting for {}", waiting.join(", "))),
+            notice: bar_notice(
+                &waiting,
+                self.core.host_file(&self.room),
+                view,
+                self.core.paused_alone(),
+                self.core.can_control(&self.room),
+            ),
             open_hint: None,
         }
     }
@@ -631,14 +1326,20 @@ impl RoomService {
         let view = self.read_player(cx);
         serde_json::json!({
             "in_room": self.room.in_room,
-            "joining": self.joining,
+            "joining": matches!(self.phase, Phase::Joining | Phase::Creating),
+            "phase": format!("{:?}", self.phase),
+            "invites_open": self.invites_open,
             "host": self.room.host,
             "me": short(&self.room.me),
             "code": self.code.as_ref().map(InviteCode::as_str),
             "members": self.members.len(),
             "peers": self.room.peers.iter().map(short).collect::<Vec<_>>(),
             "chat": self.chat.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
-            "requests": self.requests.iter().map(|(k, n)| serde_json::json!({"key": hex(k), "name": n})).collect::<Vec<_>>(),
+            "requests": self.requests.iter().map(|r| serde_json::json!({"key": hex(&r.key), "name": r.name, "answering": r.answering})).collect::<Vec<_>>(),
+            "people": self.peers().iter().map(|p| serde_json::json!({"key": hex(&p.key), "label": p.label, "host": p.host, "muted": p.muted})).collect::<Vec<_>>(),
+            "error": self.error(),
+            "offers": self.offers.iter().map(crate::share::card_label).collect::<Vec<_>>(),
+            "can_share": self.can_share(),
             "notice": self.notice,
             "ended": self.ended,
             "playing": self.core.playing(&self.room),
@@ -673,10 +1374,42 @@ impl RoomService {
             }
             "join" => self.join(arg(0), arg(1), cx).map(|()| done),
             "approve" => {
-                let Some((guest, _)) = self.requests.iter().find(|(k, _)| hex(k) == arg(0)).cloned() else {
+                let Some(guest) = self.requests.iter().find(|r| hex(&r.key) == arg(0)).map(|r| r.key) else {
                     return Some(Err(format!("no request from {}", arg(0))));
                 };
-                self.approve(guest, arg(1) != "deny");
+                self.approve(guest, arg(1) != "deny", cx);
+                Ok(done)
+            }
+            // kick|handover|mute|unmute <hexkey>: a member linked to us.
+            "kick" | "handover" | "mute" | "unmute" => {
+                let Some(member) = self.room.peers.iter().copied().find(|k| hex(k) == arg(0)) else {
+                    return Some(Err(format!("no member {}", arg(0))));
+                };
+                match name {
+                    "kick" => self.kick(member),
+                    "handover" => self.make_host(member),
+                    m => self.set_muted(member, m == "mute", cx),
+                }
+                Ok(done)
+            }
+            // share <movie|tv> <tmdb> <season|-> <episode|-> <fingerprint hex> <info-hash hex> <size> <name> <title>
+            "share" => {
+                let offer = match hook_offer(args) {
+                    Ok(o) => o,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.share(&offer, cx).map(|()| done).map_err(|m| m.to_string())
+            }
+            "new-code" => {
+                self.new_code();
+                Ok(done)
+            }
+            "close-invites" => {
+                self.close_invites();
+                Ok(done)
+            }
+            "end" => {
+                self.end_room();
                 Ok(done)
             }
             "chat" => {
@@ -690,6 +1423,89 @@ impl RoomService {
             _ => return None,
         })
     }
+}
+
+/// The bar's line while in a room: why the room isn't playing, or why our copy may not match (`PlayerView.qml:434-451`).
+fn bar_notice(
+    waiting: &[String],
+    host_file: Option<&MediaFile>,
+    ours: &PlayerView,
+    paused_alone: bool,
+    can_control: bool,
+) -> Option<String> {
+    if !waiting.is_empty() {
+        return Some(format!("Waiting for {}", waiting.join(", ")));
+    }
+    let our_size = ours.file.as_ref().map_or(0, |f| f.size);
+    if let Some(host) = host_file.filter(|h| h.size > 0 && our_size > 0 && h.size != our_size) {
+        #[allow(clippy::cast_precision_loss, reason = "shown to two decimals")]
+        let gb = host.size as f64 / 1_073_741_824.0;
+        return Some(format!(
+            "Your file isn't the same size as the host's ({}, {gb:.2} GB): it may be a different version.",
+            host.name
+        ));
+    }
+    if paused_alone {
+        return Some("Paused just for you. Press play to catch up with the room.".to_owned());
+    }
+    (!can_control).then(|| "The host controls playback in this room. You can still pause for yourself.".to_owned())
+}
+
+/// A toast for what the panel shows, while it's closed: the panel never opens by itself, since another member can cause
+/// it, and opening it would move the keys someone is typing (`RoomDock.qml:28-33`).
+fn tell_if_closed(message: String, cx: &mut App) {
+    if !cv_app_api::dock_open(cx) {
+        cv_app_api::notify_user(message, cx);
+    }
+}
+
+/// A share from the hooks' arguments (see `share` in `hook_command`).
+#[cfg(feature = "test-hooks")]
+fn hook_offer(args: &[String]) -> Result<ShareOffer, String> {
+    use cv_core::ids::{Fingerprint, MediaKind, SeasonEpisode, TmdbId};
+    let arg = |i: usize| args.get(i).map_or("", String::as_str);
+    let bytes = |s: &str| -> Result<Vec<u8>, String> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(s.get(i..i + 2).unwrap_or(""), 16).map_err(|e| e.to_string()))
+            .collect()
+    };
+    let kind = match arg(0) {
+        "movie" => MediaKind::Movie,
+        "tv" => MediaKind::Series,
+        k => return Err(format!("not a kind: {k}")),
+    };
+    let tmdb = TmdbId::new(arg(1).parse().map_err(|_| "not a TMDB id")?).map_err(|e| e.to_string())?;
+    let episode = match (arg(2), arg(3)) {
+        ("-", "-") => None,
+        (s, e) => Some(
+            SeasonEpisode::new(
+                s.parse().map_err(|_| "not a season")?,
+                e.parse().map_err(|_| "not an episode")?,
+            )
+            .map_err(|e| e.to_string())?,
+        ),
+    };
+    let fingerprint = Fingerprint(bytes(arg(4))?.try_into().map_err(|_| "a fingerprint is 32 bytes")?);
+    let info_hash = InfoHash(bytes(arg(5))?.try_into().map_err(|_| "an info hash is 20 bytes")?);
+    Ok(ShareOffer {
+        title: cv_app_api::media::TitleFile {
+            kind,
+            tmdb,
+            episode,
+            fingerprint,
+        },
+        info_hash,
+        size: arg(6).parse().map_err(|_| "not a size")?,
+        name: arg(7).to_owned(),
+        title_text: arg(8).to_owned(),
+        year: None,
+    })
+}
+
+/// The name from Settings ▸ Profile.
+fn username(cx: &App) -> String {
+    crate::profile::clean_name(&cv_app_api::read_settings::<crate::profile::ProfileSettings>(cx).username)
 }
 
 /// A transport spawner for rooms on `dht`.
@@ -717,9 +1533,73 @@ fn short(k: &MemberKey) -> String {
     hex(k).chars().take(12).collect()
 }
 
+/// A key in full, as hex.
+#[must_use]
+pub fn key_hex(k: &MemberKey) -> String {
+    hex(k)
+}
+
+/// A torrent's info hash, as hex.
+#[must_use]
+pub fn hash_hex(h: &InfoHash) -> String {
+    h.0.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}"); // Writing to a String can't fail.
+        s
+    })
+}
+
 fn hex(k: &MemberKey) -> String {
     k.as_bytes().iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}"); // Writing to a String can't fail.
         s
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, size: u64) -> MediaFile {
+        MediaFile {
+            name: name.to_owned(),
+            size,
+            source: None,
+        }
+    }
+
+    fn ours(size: u64) -> PlayerView {
+        PlayerView {
+            file: Some(file("mine.mkv", size)),
+            ..PlayerView::default()
+        }
+    }
+
+    #[test]
+    fn the_bar_says_the_most_pressing_thing_first() {
+        let host = file("Film.mkv", 2 * 1_073_741_824);
+        let waiting = ["Sam (a1b2c3)".to_owned()];
+        assert_eq!(
+            bar_notice(&waiting, Some(&host), &ours(5), true, false).as_deref(),
+            Some("Waiting for Sam (a1b2c3)"),
+        );
+        assert_eq!(
+            bar_notice(&[], Some(&host), &ours(5), true, false).as_deref(),
+            Some("Your file isn't the same size as the host's (Film.mkv, 2.00 GB): it may be a different version."),
+        );
+        let same = ours(2 * 1_073_741_824);
+        assert_eq!(
+            bar_notice(&[], Some(&host), &same, true, false).as_deref(),
+            Some("Paused just for you. Press play to catch up with the room."),
+        );
+        assert_eq!(
+            bar_notice(&[], Some(&host), &same, false, false).as_deref(),
+            Some("The host controls playback in this room. You can still pause for yourself."),
+        );
+        assert_eq!(bar_notice(&[], Some(&host), &same, false, true), None);
+        assert_eq!(
+            bar_notice(&[], Some(&file("Stream", 0)), &ours(5), false, true),
+            None,
+            "a size nobody knows isn't a mismatch"
+        );
+    }
 }

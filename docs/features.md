@@ -57,8 +57,10 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
 - View: Previous/Next and Shuffle/Repeat on the bar, Show Playlist (the Playlist window: the queue, the playing
   item marked; a click plays one, × takes it out; the bar's playlist button does the same). Window: Media Information… (⌘I: the file, size, length, picture, tracks, and how it's decoded: hardware and the backend, or software and why: deinterlacing on, hardware decoding off in Settings, no hardware decoder for the video, or the hardware decoder failing), Playlist….
 
-**In a room** (when a part gives one): play, pause, seek and speed go to the room; a viewer who may not control
-is told so. The bar shows the room's status line and, in free play, Sync to host.
+**In a room** (when a part gives one): play, pause, seek and speed go to the room. Without a say over playback,
+pause and play are this viewer's own (play catches up with the room); seek and speed are refused with why. The bar
+shows the room's line (who the room waits for, a file that isn't the same size as the host's, a pause of one's own)
+and, in free play, Sync to host.
 
 **Live TV.** LIVE shows how far behind the edge playback is; a click goes back. What played stays cached (up to a
 minute) so ← goes back within it; the minute bar shows how much. Settings ▸ Playback ▸ Live TV cushion plays about
@@ -90,3 +92,43 @@ The playlist and the View switches last for the session.
 - Subtitle and media files are parsed by FFmpeg and libass; the player's own parsers (links, shapes, times) are
   fuzzed.
 - The player writes only in the app's home, never over a file it didn't make.
+
+## Rooms (build feature `watch-party`)
+
+Watch together over the internet, peer to peer: no server of ours. The room's panel docks on the right of the window
+(the door button in the header, or ⌘B / Ctrl+B; drag its left edge to resize it, 280 px to 60 % of the window; a
+window under 780 px wide gives it the whole width; Esc closes it). Outside a room it joins with an invite code or
+creates a room with three switches, fixed for the room's life: anyone may let people in, anyone may control playback,
+free play. Inside one:
+
+- **Join requests** wait in the panel, never in a dialog over the video, with the name the guest typed and 12
+  characters of their key; the first Allow lets them in, one Decline doesn't end the request. With the panel closed,
+  a toast says someone wants to join, and the door button counts them. Members who come back get straight in.
+- **The room menu** (⋮): the invite code with Copy, who's here (hide someone's messages just for yourself), and the
+  host's actions: make someone host, remove someone (and, where anyone lets people in, those they let in), a new
+  invite code, close invitations, end the room. Each that can't be undone asks first.
+- **Chat**, names shown as `name (a1b2c3)`, the last 500 lines; the room's notes (connected, disconnected) dim.
+- **Synced playback:** everyone opens their own copy; the host's player is the room's clock, and the room waits while
+  someone buffers (for half a second or more: shorter blips don't stop everyone). Late joiners land where the room is.
+- **Sharing a title** (with a part that downloads and one that links files to titles): a card in the chat with
+  **You have it** or **Add to collection**; a file added is linked to its title once downloaded, even across a
+  restart. Only whoever may control playback shares.
+- **Following the host:** a member's player opens the host's web video, channel or linked title when it changes,
+  each through the part that owns it (at most once every 2 s); in a room where anyone controls playback, a member who
+  opens a web video or channel asks the host to open it for the room.
+
+**Settings ▸ Profile** (`[profile]` in `settings.toml`): the name others see, up to 24 characters; without one they
+see only the device ID.
+
+### Where its data is
+
+`identity.key` in the app's home (owner-only, never overwritten: a broken one is reported, not replaced); the
+`party_share` table in the database (offers taken, until their file is linked); `[profile]` in `settings.toml`.
+Rooms, chat, offers and members are kept in memory only.
+
+### Security
+
+- Room peers send IDs only, never a URL or a path; every message is checked as it arrives, with a rate per kind.
+- Nobody gets in without a member's Allow (or the host's, where only the host lets people in), except a member of the
+  room coming back with the same identity; a removed member can't come back with it.
+- A name is the guest's own claim: the panel shows part of their key to check with them.

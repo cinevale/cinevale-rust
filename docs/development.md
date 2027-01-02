@@ -26,9 +26,12 @@ crates/
                    link's state machine (`link`) and the room engine (`engine`: create, join, approve, chat, leave;
                    the host's kicks with their re-keys, catch-up, new invite codes, closing invitations, ending,
                    handing over; succession: rosters, elections, the fallback, takeovers judged against who is linked;
-                   playback: the host's state placed on each member's clock, control requests, ready states), the
-                   playback controller (`sync`, pure) and the app side (`app`: the feature, its room service and the
-                   player's `PlaybackSync`; hook commands `watch-party.create|join|approve|chat|leave` in test builds)
+                   playback: the host's state placed on each member's clock, control requests, ready states; shared
+                   titles), the playback controller (`sync`, pure), sharing and following (`share`: checks, the
+                   follower, `party_share`), the app side (`app`: the feature, its room service, the player's
+                   `PlaybackSync`, the `RoomShare` service), the dock's panel (`panel`) and Settings ▸ Profile
+                   (`profile`); hook commands `watch-party.create|join|approve|chat|kick|handover|mute|unmute|share|
+                   new-code|close-invites|end|leave` in test builds
   cv-app           the `cinevale` binary: starts the shared parts and the features, the window, the quit order
 fuzz/              fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
 scripts/           check.sh (every check a change passes), fuzz.sh

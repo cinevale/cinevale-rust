@@ -65,6 +65,7 @@ impl App {
     }
 
     /// Starts the app with the demo feature standing in for a room (`control` or `watch`).
+    #[cfg(feature = "demo")]
     fn start_in_demo_room(home: &Path, mode: &str) -> Self {
         Self::launch_with(home, Screen::shared(), &[("CINEVALE_DEMO_SYNC", mode)])
     }
@@ -1801,7 +1802,10 @@ fn the_playback_tab_saves_the_live_cushion_and_keeps_it() {
     let mut client = Client::connect(home.path(), START).unwrap();
     client.ok("click", &["header-settings"]).unwrap();
     assert_eq!(page(&mut client), "settings");
-    // The Playback tab is first; its switches show.
+    // Profile comes first in builds with rooms, as in the Qt app; Playback next. Its switches show.
+    if cfg!(feature = "watch-party") {
+        client.ok("click", &["settings-tab-1"]).unwrap();
+    }
     assert!(on_screen(&mut client, "settings-live-cushion") && on_screen(&mut client, "settings-hardware-decoding"));
     client.ok("click", &["settings-live-cushion"]).unwrap();
     let settings = home.path().join("settings.toml");
@@ -1820,6 +1824,9 @@ fn the_playback_tab_saves_the_live_cushion_and_keeps_it() {
     let mut app = App::start(home.path());
     let mut client = Client::connect(home.path(), START).unwrap();
     client.ok("click", &["header-settings"]).unwrap();
+    if cfg!(feature = "watch-party") {
+        client.ok("click", &["settings-tab-1"]).unwrap();
+    }
     client.ok("click", &["settings-live-cushion"]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(&settings).is_ok_and(|s| s.contains("live_cushion = false")) {
@@ -2315,6 +2322,8 @@ fn g_and_h_move_the_subtitles_and_a_new_open_puts_them_back() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+// The card comes from the demo feature (`media-library` will give it).
+#[cfg(feature = "demo")]
 #[test]
 fn the_pause_screen_shows_after_its_delay_untouched_and_a_touch_takes_it_away() {
     if !has_display() {
@@ -2346,6 +2355,7 @@ fn the_pause_screen_shows_after_its_delay_untouched_and_a_touch_takes_it_away() 
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+#[cfg(feature = "demo")]
 #[test]
 fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
     if !has_display() {
@@ -2373,7 +2383,8 @@ fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
     toast_until(&mut client, "out of step", Duration::from_secs(5));
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
-    // Watching: refused with the room's notice; the player doesn't play.
+    // Watching: play and pause still go to the room (it lets this viewer pause alone); a seek is refused with the
+    // room's notice and never reaches it.
     let home = tempfile::tempdir().unwrap();
     let mut app = App::start_in_demo_room(home.path(), "watch");
     let mut client = Client::connect(home.path(), START).unwrap();
@@ -2382,15 +2393,16 @@ fn in_a_room_the_users_playback_goes_to_the_room_or_is_refused() {
         p["opening"] == false && p["open"].is_u64()
     });
     client.ok("hover", &["player"]).unwrap();
-    client.ok("key", &["space"]).unwrap();
+    client.ok("key", &["right"]).unwrap();
     toast_until(
         &mut client,
         "Only the host controls playback here.",
         Duration::from_secs(5),
     );
-    assert_eq!(player(&mut client)["paused"], true);
+    client.ok("key", &["space"]).unwrap();
+    player_until(&mut client, Duration::from_secs(5), |p| p["paused"] == false);
     let calls = client.ok("state", &[]).unwrap()["features"]["demo"]["room_calls"].clone();
-    assert_eq!(calls, serde_json::json!([]));
+    assert_eq!(calls, serde_json::json!(["play"]));
     let _ = client.call("quit", &[]);
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
@@ -2795,6 +2807,7 @@ fn float_on_top_keeps_the_window_above_others_and_is_kept() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+#[cfg(feature = "demo")]
 #[test]
 fn in_free_play_the_bar_says_so_and_sync_to_host_asks_the_room() {
     if !has_display() {
@@ -3074,6 +3087,95 @@ mod rooms {
         (at, Keep(Some(rt), (node, udx)))
     }
 
+    /// The dock driven as a user does: ⌘B opens it, Create, the code typed and Enter, Allow clicked, chat typed,
+    /// the menu's Close invitations; the room's state follows each.
+    #[test]
+    fn the_rooms_panel_creates_joins_allows_and_chats() {
+        if !has_display() {
+            return;
+        }
+        let (at, _dht) = local_dht();
+        let env = [("CINEVALE_ROOM_DHT", at.as_str())];
+        let (host_home, guest_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut host = App::launch_with(host_home.path(), Screen::shared(), &env);
+        let mut guest = App::launch_with(guest_home.path(), Screen::shared(), &env);
+        let mut h = Client::connect(host_home.path(), START).unwrap();
+        let mut g = Client::connect(guest_home.path(), START).unwrap();
+        let dock = |c: &mut Client| c.ok("state", &[]).unwrap()["dock"]["open"].clone();
+
+        h.ok("activate", &[]).unwrap();
+        h.ok("key", &["secondary-b"]).unwrap();
+        assert_eq!(dock(&mut h), true, "⌘B opens the dock");
+        h.ok("click", &["room-create"]).unwrap();
+        let p = party_until(&mut h, Duration::from_secs(60), |p| p["code"].is_string());
+        let code = p["code"].as_str().unwrap().to_owned();
+
+        g.ok("activate", &[]).unwrap();
+        g.ok("key", &["secondary-b"]).unwrap();
+        // The dock gives the code field the keys.
+        g.ok("type", &[&code]).unwrap();
+        g.ok("key", &["enter"]).unwrap();
+        party_until(&mut g, Duration::from_secs(10), |p| p["phase"] == "Joining");
+
+        h.ok("activate", &[]).unwrap();
+        party_until(&mut h, Duration::from_secs(60), |p| {
+            p["requests"].as_array().is_some_and(|r| !r.is_empty())
+        });
+        let waiting = h.ok("state", &[]).unwrap();
+        assert!(
+            waiting["elements"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|x| x == "room-allow-0")),
+            "the request's Allow shows in the panel"
+        );
+        h.ok("click", &["room-allow-0"]).unwrap();
+        party_until(&mut g, Duration::from_secs(60), |p| {
+            p["phase"] == "InRoom" && p["people"].as_array().is_some_and(|x| !x.is_empty())
+        });
+
+        // In the room, the chat field has the keys.
+        g.ok("activate", &[]).unwrap();
+        g.ok("type", &["hello from the panel"]).unwrap();
+        g.ok("key", &["enter"]).unwrap();
+        party_until(&mut h, Duration::from_secs(10), |p| {
+            p["chat"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|t| t == "hello from the panel"))
+        });
+
+        h.ok("activate", &[]).unwrap();
+        h.ok("click", &["room-menu-button"]).unwrap();
+        h.ok("click", &["room-close-invites"]).unwrap();
+        party_until(&mut h, Duration::from_secs(10), |p| {
+            p["invites_open"] == false && p["code"].is_null()
+        });
+        // Esc closes the side dock once the stage is home.
+        h.ok("key", &["escape"]).unwrap();
+        assert_eq!(dock(&mut h), false);
+
+        for c in [&mut h, &mut g] {
+            let _ = c.call("quit", &[]);
+        }
+        assert!(host.wait_exit(Duration::from_secs(20)).success());
+        assert!(guest.wait_exit(Duration::from_secs(20)).success());
+    }
+
+    /// Waits until the guest plays within a second of the host (a jump lands, then the nudge closes the rest).
+    fn in_step(h: &mut Client, g: &mut Client) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (hp, gp) = (ms(&player(h), "position_ms"), ms(&player(g), "position_ms"));
+            if hp.abs_diff(gp) < 1_000 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not in step: host at {hp} ms, guest at {gp} ms"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// `features.watch-party`, once `check` holds for it.
     fn party_until(client: &mut Client, limit: Duration, check: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + limit;
@@ -3148,9 +3250,38 @@ mod rooms {
             p["opening"] == false && p["paused"] == false && ms(p, "position_ms") > 2_000
         });
         // Settled (a jump lands, then the nudge closes the rest): within a second of the host.
-        std::thread::sleep(Duration::from_secs(3));
-        let (hp, gp) = (ms(&player(&mut h), "position_ms"), ms(&player(&mut g), "position_ms"));
-        assert!(hp.abs_diff(gp) < 1_000, "host at {hp} ms, guest at {gp} ms");
+        in_step(&mut h, &mut g);
+        // Without control the guest pauses just for itself: the host plays on, and play catches the guest up.
+        g.ok("hover", &["player"]).unwrap();
+        g.ok("key", &["space"]).unwrap();
+        player_until(&mut g, Duration::from_secs(10), |p| p["paused"] == true);
+        assert_eq!(
+            player(&mut h)["paused"],
+            false,
+            "the guest's own pause reached the host"
+        );
+        g.ok("key", &["space"]).unwrap();
+        player_until(&mut g, Duration::from_secs(10), |p| p["paused"] == false);
+        in_step(&mut h, &mut g);
+        // The host offers a title: the guest's chat shows its card.
+        h.ok(
+            "watch-party.share",
+            &[
+                "movie",
+                "603",
+                "-",
+                "-",
+                &"ab".repeat(32),
+                &"cd".repeat(20),
+                "1000",
+                "Film.1999.mkv",
+                "Film",
+            ],
+        )
+        .unwrap();
+        party_until(&mut g, Duration::from_secs(10), |p| {
+            p["offers"].as_array().is_some_and(|o| o.iter().any(|t| t == "Film"))
+        });
         // The host pauses: the guest pauses too.
         h.ok("hover", &["player"]).unwrap();
         h.ok("key", &["space"]).unwrap();

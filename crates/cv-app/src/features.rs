@@ -82,6 +82,8 @@ pub fn start(
         ui.settings_tabs.extend(more.settings_tabs);
         ui.overlays.extend(more.overlays);
         ui.menus.extend(more.menus);
+        // One dock per window: the first feature's.
+        ui.dock = ui.dock.or(more.dock);
     }
     for p in &problems {
         log::warn!("{p}");

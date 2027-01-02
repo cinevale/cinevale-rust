@@ -30,7 +30,7 @@ use cv_room_protocol::ledger::{
     RoomState, TakeoverProof, choose,
 };
 use cv_room_protocol::limits::{MAX_BROUGHT, MAX_CHAT, MAX_MEMBERS, MAX_NAME, MAX_NAME_SHOWN};
-use cv_room_protocol::media::{Control, MediaState, ReadyState};
+use cv_room_protocol::media::{Control, MediaState, ReadyState, Share};
 use cv_room_protocol::roster::{Ballot, Rekey, Roster, Ticket, Vote};
 use cv_room_protocol::takeover::{PresenceView, TakeoverVerdict, election_due, judge_takeover, may_vote, takes_roster};
 use cv_room_protocol::text;
@@ -43,7 +43,7 @@ use zeroize::Zeroize;
 
 use crate::link::{
     CHAT_BURST, CODE_BURST, CONTROL_BURST, ELECT_BURST, LinkState, MEDIA_BURST, PING_BURST, REKEY_BURST, ROSTER_BURST,
-    Rated, State, VOTE_BURST,
+    Rated, SHARE_BURST, State, VOTE_BURST,
 };
 use crate::transport::{KeyFirewall, Link, LinkInfo, LinkReceiver, LinkSender, Transport, TransportError};
 
@@ -151,6 +151,8 @@ pub const FIRST_SAMPLE_WAIT: Duration = Duration::from_secs(3);
 pub const ONLY_HOST_MEDIA: &str = "only the host sends the playback state";
 /// Asking the host to change playback in a room where only the host does (`index.js:1164`).
 pub const ONLY_HOST_PLAYBACK: &str = "only the host controls playback in this room";
+/// Sharing a title without a say over playback (`index.js:1172`).
+pub const ONLY_HOST_SHARE: &str = "only the host can share in this room";
 /// Asking the host while it isn't linked (`index.js:1167`).
 pub const HOST_AWAY: &str = "The host isn't connected right now";
 
@@ -187,6 +189,8 @@ pub enum RoomCommand {
         /// On a TV.
         casting: bool,
     },
+    /// Offer a title to every member linked to us: whoever may control playback (`index.js:124`, `:1170-1176`).
+    Share(Share),
     /// Leave: say goodbye, flush, close. [`Room::leave`] sends it and waits.
     Leave,
 }
@@ -285,6 +289,15 @@ pub enum RoomEvent {
         state: ReadyState,
         /// On a TV.
         casting: bool,
+    },
+    /// A member offered a title (checked: decoded, whoever may control playback, at most [`SHARE_BURST`] per window).
+    Share {
+        /// Who offered it.
+        from: MemberKey,
+        /// Their name.
+        name: String,
+        /// The title and file.
+        share: Share,
     },
     /// A command was refused, or a peer misbehaved; the room goes on.
     Error(String),
@@ -1308,7 +1321,10 @@ impl<T: Transport> Actor<T> {
 
     /// Lets in the guest on `id` (approved, or listed already): the secret and chain, and our ticket when we aren't
     /// the host and the host hasn't listed it.
+    #[track_caller]
     fn let_in(&mut self, id: u64) {
+        // Who lets a guest in, and from where: the trail to check when someone gets in unexpectedly.
+        log::debug!("room: letting in link {id} ({})", std::panic::Location::caller());
         let (Some(s), Some(p)) = (self.state(), self.links.get(&id)) else {
             return;
         };
@@ -1330,7 +1346,9 @@ impl<T: Transport> Actor<T> {
     }
 
     /// Link `id` is a member's from now on.
+    #[track_caller]
     fn admit(&mut self, id: u64, chain_sent: bool) {
+        log::debug!("room: link {id} is a member now ({})", std::panic::Location::caller());
         let Some(p) = self.links.get_mut(&id) else { return };
         p.link.admit();
         let (key, name) = (p.key, p.name());
@@ -1780,6 +1798,15 @@ impl<T: Transport> Actor<T> {
             Wire::Code(c) => {
                 if p.link.allow(Rated::Code, CODE_BURST, now) {
                     self.on_code(id, c);
+                }
+            }
+            Wire::Share(share) => {
+                let key = p.key;
+                let may = self.state().is_some_and(|s| may_share(s, &key));
+                let Some(p) = self.links.get_mut(&id) else { return };
+                if may && p.link.allow(Rated::Share, SHARE_BURST, now) {
+                    let name = p.name();
+                    self.out.emit(RoomEvent::Share { from: key, name, share });
                 }
             }
             Wire::Bye => self.close(id, false),
@@ -2374,6 +2401,7 @@ impl<T: Transport> Actor<T> {
     fn command(&mut self, command: RoomCommand) {
         match command {
             RoomCommand::Approve { guest, allow } => {
+                log::debug!("room: the app answers a request (allow: {allow})");
                 if let Err(why) = self.approve(guest, allow) {
                     self.out.emit(RoomEvent::Error(why.to_owned()));
                 }
@@ -2384,6 +2412,17 @@ impl<T: Transport> Actor<T> {
                     return;
                 }
                 let bytes: Arc<[u8]> = to_bytes(&Wire::Chat(t)).into();
+                let to: Vec<u64> = self.peers.values().copied().collect();
+                for id in to {
+                    self.send_bytes(id, Arc::clone(&bytes));
+                }
+            }
+            RoomCommand::Share(share) => {
+                if !self.state().is_some_and(|s| may_share(s, &self.me)) {
+                    self.out.emit(RoomEvent::Error(ONLY_HOST_SHARE.to_owned()));
+                    return;
+                }
+                let bytes: Arc<[u8]> = to_bytes(&Wire::Share(share)).into();
                 let to: Vec<u64> = self.peers.values().copied().collect();
                 for id in to {
                     self.send_bytes(id, Arc::clone(&bytes));
@@ -2616,6 +2655,11 @@ fn can_bring(s: &RoomState, unlisted_under_root: usize, unlisted: usize, root: &
 }
 
 /// Whether `me` may let `guest` in now (`index.js:1131-1141`), else the message to show.
+/// Who may offer a title: whoever may control playback, the host or anyone in a media-Anyone room (`index.js:124`).
+fn may_share(s: &RoomState, who: &MemberKey) -> bool {
+    s.host == *who || s.opts.media == MediaPolicy::Anyone
+}
+
 fn may_let_in(
     s: &RoomState,
     me: &MemberKey,

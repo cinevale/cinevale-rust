@@ -49,6 +49,8 @@ pub const MEDIA_BURST: u32 = 20;
 pub const CONTROL_BURST: u32 = 10;
 /// Clock pings one member may send per window: one per `PING_INTERVAL`, with room for jitter (`index.js:401`).
 pub const PING_BURST: u32 = 7;
+/// Titles one member may offer per window (`index.js:83`).
+pub const SHARE_BURST: u32 = 5;
 
 /// Where a link stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,8 @@ pub enum Rated {
     Ready,
     /// A clock ping.
     Ping,
+    /// A title offered.
+    Share,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,7 +106,7 @@ pub struct LinkState {
     state: State,
     deadline: Option<Instant>,
     bytes: usize,
-    rates: [Rate; 11],
+    rates: [Rate; 12],
 }
 
 impl LinkState {
@@ -111,7 +115,7 @@ impl LinkState {
             state,
             deadline,
             bytes: 0,
-            rates: [Rate { since: None, count: 0 }; 11],
+            rates: [Rate { since: None, count: 0 }; 12],
         }
     }
 

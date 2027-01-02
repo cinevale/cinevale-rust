@@ -182,7 +182,10 @@ pub fn switch(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>
                 ),
         )
         .child(
+            // Shrinks and wraps in a narrow column (the room dock) rather than running past its edge.
             div()
+                .flex_1()
+                .min_w_0()
                 .text_size(t.font_body)
                 .text_color(t.text_primary)
                 .font_family(FONT_FAMILY)

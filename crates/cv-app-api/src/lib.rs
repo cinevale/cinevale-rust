@@ -8,6 +8,7 @@
 //! Features never import each other's crates (except where one implies another): they talk through service traits
 //! registered in [`Services`].
 
+pub mod media;
 pub mod player;
 mod services;
 pub mod settings;
@@ -26,8 +27,9 @@ pub use serde_json;
 pub use services::{ServiceError, Services};
 pub use settings::{AppSettings, read_settings, save_settings};
 pub use ui::{
-    HeaderButton, MenuBuilder, MenusChanged, Notices, PageId, PageSpec, SettingsTabSpec, ShowHome, StageCover,
-    StagePage, UiContributions, ViewBuilder, notify_user, notify_user_as, notify_user_with, refresh_menus, show_home,
+    DockBadge, DockOpen, DockSpec, DockStatus, HeaderButton, MenuBuilder, MenusChanged, Notices, PageId, PageSpec,
+    SettingsTabSpec, ShowHome, StageCover, StagePage, UiContributions, ViewBuilder, dock_open, notify_user,
+    notify_user_as, notify_user_with, refresh_menus, set_dock_badge, set_dock_open, set_dock_status, show_home,
 };
 
 /// What [`Feature::init`] gets.

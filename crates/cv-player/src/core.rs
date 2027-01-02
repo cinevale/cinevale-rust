@@ -2215,12 +2215,13 @@ impl PlayerCore {
             return;
         }
         let paused = self.state.paused;
-        match self.route(cx) {
+        // Always the room's, even without control: a member can pause just for themselves, and play catches them up
+        // (watch-party PLAN.md section 1).
+        match self.room(cx) {
             // After this update: the room calls the player back.
-            Ok(Some(sync)) => cx.defer(move |cx| if paused { sync.play(cx) } else { sync.pause(cx) }),
-            Ok(None) if paused => self.play(cx),
-            Ok(None) => self.pause(cx),
-            Err(()) => {}
+            Some((sync, _)) => cx.defer(move |cx| if paused { sync.play(cx) } else { sync.pause(cx) }),
+            None if paused => self.play(cx),
+            None => self.pause(cx),
         }
     }
 
