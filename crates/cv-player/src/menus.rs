@@ -277,6 +277,14 @@ pub struct SelectSubtitle {
     pub id: Option<u32>,
 }
 
+/// Subtitles ▸ Subtitle Duration ▸ one.
+#[derive(Clone, PartialEq, Eq, Debug, Action)]
+#[action(namespace = player_menu, no_json)]
+pub struct SetSubtitleDuration {
+    /// An index into `SUBTITLE_DURATIONS`.
+    pub index: usize,
+}
+
 /// Subtitles ▸ Secondary Subtitle Track ▸ one, or Off.
 #[derive(Clone, PartialEq, Eq, Debug, Action)]
 #[action(namespace = player_menu, no_json)]
@@ -315,6 +323,7 @@ pub struct MenuView {
     subtitles: Vec<(u32, String, bool)>,
     secondary_subtitle: Option<u32>,
     secondary_position: crate::settings::SecondaryPosition,
+    subtitle_duration: String,
     aspect: Option<Shape>,
     crop: Option<Shape>,
     queued: usize,
@@ -362,6 +371,7 @@ impl MenuView {
             subtitles: tracks(&state.subtitle_tracks),
             secondary_subtitle: state.secondary_subtitle,
             secondary_position: crate::settings::SecondaryPosition::Above,
+            subtitle_duration: "normal".to_owned(),
             aspect: state.aspect,
             crop: state.crop,
             queued: playlist.items().len(),
@@ -415,6 +425,13 @@ impl MenuView {
     #[must_use]
     pub fn with_subtitle_style(mut self, style: gpui_video::SubtitleStyle) -> Self {
         self.subtitle_style = style;
+        self
+    }
+
+    /// With how long text subtitles stay (the setting's key).
+    #[must_use]
+    pub fn with_subtitle_duration(mut self, key: &str) -> Self {
+        key.clone_into(&mut self.subtitle_duration);
         self
     }
 
@@ -760,6 +777,18 @@ fn look_menu(view: &MenuView, which: &'static str) -> MenuItem {
     MenuItem::submenu(Menu::new(which).items(items))
 }
 
+/// Subtitles ▸ Subtitle Duration: Normal, then VLC's three modes, each group after a separator.
+fn subtitle_duration_menu(view: &MenuView) -> MenuItem {
+    let mut items = Vec::new();
+    for (index, (key, name, _)) in crate::settings::SUBTITLE_DURATIONS.iter().enumerate() {
+        if matches!(*key, "plus:500" | "times:1.5" | "text:1.5") {
+            items.push(MenuItem::separator());
+        }
+        items.push(MenuItem::action(*name, SetSubtitleDuration { index }).checked(view.subtitle_duration == *key));
+    }
+    MenuItem::submenu(Menu::new("Subtitle Duration").items(items))
+}
+
 fn subtitles_menu(view: &MenuView) -> Menu {
     let open = view.open;
     let subtitle_tracks = MenuItem::submenu(
@@ -813,6 +842,7 @@ fn subtitles_menu(view: &MenuView) -> Menu {
         look_menu(view, "Colour"),
         look_menu(view, "Background"),
         look_menu(view, "Position"),
+        subtitle_duration_menu(view),
         MenuItem::submenu(
             Menu::new("Subtitle Delay").items([
                 MenuItem::action(
@@ -1079,6 +1109,10 @@ fn bind_secondary_subtitles(handle: &Rc<PlayerHandle>, cx: &mut App) {
             });
         }};
     }
+    on!(SetSubtitleDuration, |h, a, cx| {
+        let index = a.index;
+        h.with_core(cx, move |core, cx| core.set_subtitle_duration(index, cx));
+    });
     on!(SecondarySubtitleDelay, |h, a, cx| {
         let by = a.by_ms;
         h.with_core(cx, move |core, cx| core.nudge_secondary_subtitle_delay(by, cx));

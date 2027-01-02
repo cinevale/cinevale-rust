@@ -3087,6 +3087,58 @@ fn the_secondary_subtitle_menu_picks_a_second_track_with_its_own_delay() {
     assert!(app.wait_exit(Duration::from_secs(20)).success());
 }
 
+/// Subtitles ▸ Subtitle Duration: applies at once, kept in `settings.toml` for the next start; a value not offered,
+/// written there by hand, goes back to Normal (and is logged).
+#[test]
+fn the_subtitle_duration_menu_saves_and_applies() {
+    if !has_display() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    client.ok("player.file", &[&media("tracks-4s.mkv")]).unwrap();
+    player_until(&mut client, Duration::from_secs(20), |p| {
+        p["opening"] == false && p["open"].is_u64() && p["subtitle_duration"] == "normal"
+    });
+    menu_when_ready(
+        &mut client,
+        "Subtitles/Subtitle Duration/Longer ×2",
+        Duration::from_secs(5),
+    );
+    player_until(&mut client, Duration::from_secs(5), |p| {
+        p["subtitle_duration"] == "times:2"
+    });
+    state_until(&mut client, Duration::from_secs(5), |_| {
+        std::fs::read_to_string(home.path().join("settings.toml"))
+            .is_ok_and(|s| s.contains("subtitle_duration = \"times:2\""))
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| {
+        p["subtitle_duration"] == "times:2"
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+    // A value written by hand that isn't offered.
+    let path = home.path().join("settings.toml");
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        written.replace("subtitle_duration = \"times:2\"", "subtitle_duration = \"times:99\""),
+    )
+    .unwrap();
+    let mut app = App::start(home.path());
+    let mut client = Client::connect(home.path(), START).unwrap();
+    player_until(&mut client, Duration::from_secs(10), |p| {
+        p["subtitle_duration"] == "normal"
+    });
+    let _ = client.call("quit", &[]);
+    assert!(app.wait_exit(Duration::from_secs(20)).success());
+}
+
 /// Subtitles ▸ Secondary Position: above the primary by default; Top is kept in `settings.toml` for the next start.
 #[test]
 fn the_secondary_position_is_kept_for_the_next_start() {

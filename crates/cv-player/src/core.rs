@@ -778,6 +778,7 @@ impl PlayerCore {
             .with_subtitle_size(self.settings.subtitle_size)
             .with_subtitle_style(self.settings.subtitle_style())
             .with_secondary_position(self.settings.secondary_subtitle_position)
+            .with_subtitle_duration(&self.settings.subtitle_duration)
             .with_audio_effects(&self.settings.audio_effects)
             .with_equalizer(self.settings.equalizer.as_deref())
             .with_float_on_top(self.settings.float_on_top)
@@ -860,6 +861,22 @@ impl PlayerCore {
         let effects = self.settings.audio_effects_values();
         self.with_player(cx, move |p| p.set_audio_effects(effects));
         self.save_player_settings("the audio effects", cx);
+        self.menu_view = None;
+        self.refresh_menus_if_changed(cx);
+    }
+
+    /// Subtitles ▸ Subtitle Duration ▸ one (an index into `SUBTITLE_DURATIONS`): at once, and kept in the settings.
+    pub(crate) fn set_subtitle_duration(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some((key, _, mode)) = crate::settings::SUBTITLE_DURATIONS.get(index) else {
+            return;
+        };
+        if self.settings.subtitle_duration == *key {
+            return;
+        }
+        (*key).clone_into(&mut self.settings.subtitle_duration);
+        let mode = *mode;
+        self.with_player(cx, |p| p.set_subtitle_duration(mode));
+        self.save_player_settings("the subtitle duration", cx);
         self.menu_view = None;
         self.refresh_menus_if_changed(cx);
     }
@@ -1841,6 +1858,7 @@ impl PlayerCore {
                 player.set_volume(u32::from(self.state.volume));
                 player.set_muted(self.state.muted);
                 player.set_subtitle_scale(f64::from(self.settings.subtitle_size) / 100.0);
+                player.set_subtitle_duration(self.settings.subtitle_duration());
                 if let Err(e) = player.set_subtitle_style(self.settings.subtitle_style()) {
                     // Nothing shows yet at the open, so nothing to read again: not expected to fail.
                     log::warn!("player: subtitle style: {e}");

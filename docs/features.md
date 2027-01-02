@@ -45,6 +45,12 @@ keyboard (arrows move, Enter runs, Esc closes). Items show their shortcut and ch
   where it was last (kept in the settings as `equalizer_window`, `adjust_image_window` and `playlist_window`, screen
   points; a place on a screen unplugged since, or nonsense, is ignored and the window opens in the middle).
 - Subtitles: add a file, the track, and Subtitle Delay (50 ms steps, for this open).
+- Subtitles ▸ Subtitle Duration (VLC's): Normal; Longer by 0.5, 1, 2 or 3 s; Longer ×1.5, ×2 or ×3; or By Length of
+  Text (slow, normal or fast reader: each word's length counted as VLC does). Text subtitles only (bitmap ones and
+  closed captions keep their times), both tracks, at once; VLC's rules keep at most three on screen, fill gaps under
+  a second to the next line and cut overlaps under a second, and each ends 0.1 s before its new end. Kept in the
+  settings as `subtitle_duration` (`"normal"`, `"plus:500"`… `"times:2"`… `"text:1"`…); another value goes back to
+  Normal.
 - A secondary subtitle track (VLC's): Subtitles ▸ Secondary Subtitle Track shows a second track at the same time (two
   languages at once); the primary's own track is greyed there, and choosing the secondary's track as the primary
   turns the secondary off. Its text shows just above the primary's (Secondary Position ▸ Above the Primary, the

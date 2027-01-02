@@ -75,6 +75,8 @@ pub struct PlayerSettings {
     /// How far above the bottom they sit, in percent of the picture's height (Subtitles ▸ Position): one of
     /// [`SUBTITLE_POSITIONS`].
     pub subtitle_position: u8,
+    /// Subtitles ▸ Subtitle Duration: how long text subtitles stay, one of [`SUBTITLE_DURATIONS`]' keys.
+    pub subtitle_duration: String,
     /// Subtitles ▸ Secondary Position: where a secondary text track shows.
     pub secondary_subtitle_position: SecondaryPosition,
     /// Video ▸ Float on Top: the window stays above other apps' windows (where the platform can).
@@ -165,6 +167,7 @@ impl Default for PlayerSettings {
             subtitle_background: SubtitleBackground::Outline,
             subtitle_position: 0,
             secondary_subtitle_position: SecondaryPosition::Above,
+            subtitle_duration: "normal".into(),
             equalizer: None,
             equalizer_custom: None,
             deinterlace: DeinterlaceMode::Auto,
@@ -249,7 +252,16 @@ pub const SUBTITLE_COLOURS: [(&str, (u8, u8, u8), &str); 4] = [
 pub const SUBTITLE_POSITIONS: [(u8, &str); 3] = [(0, "Bottom"), (10, "Raised"), (25, "Higher")];
 
 impl PlayerSettings {
-    /// How plain text subtitles look, as gpui-video takes it.
+    /// How long text subtitles stay, as gpui-video takes it.
+    #[must_use]
+    pub fn subtitle_duration(&self) -> gpui_video::SubtitleDuration {
+        SUBTITLE_DURATIONS
+            .iter()
+            .find(|(key, _, _)| *key == self.subtitle_duration)
+            .map_or(gpui_video::SubtitleDuration::Normal, |(_, _, mode)| *mode)
+    }
+
+    /// How plain text subtitles look, for the player.
     #[must_use]
     pub fn subtitle_style(&self) -> gpui_video::SubtitleStyle {
         let colour = SUBTITLE_COLOURS
@@ -264,6 +276,25 @@ impl PlayerSettings {
         }
     }
 }
+
+/// Subtitles ▸ Subtitle Duration: the setting's key, the menu's name, and the player's mode (VLC's three modes, at
+/// its usual values; a separator goes before each group in the menu).
+pub const SUBTITLE_DURATIONS: [(&str, &str, gpui_video::SubtitleDuration); 11] = {
+    use gpui_video::SubtitleDuration::{ByText, LongerBy, LongerTimes, Normal};
+    [
+        ("normal", "Normal", Normal),
+        ("plus:500", "Longer by 0.5 s", LongerBy { ms: 500 }),
+        ("plus:1000", "Longer by 1 s", LongerBy { ms: 1000 }),
+        ("plus:2000", "Longer by 2 s", LongerBy { ms: 2000 }),
+        ("plus:3000", "Longer by 3 s", LongerBy { ms: 3000 }),
+        ("times:1.5", "Longer ×1.5", LongerTimes { factor: 1.5 }),
+        ("times:2", "Longer ×2", LongerTimes { factor: 2.0 }),
+        ("times:3", "Longer ×3", LongerTimes { factor: 3.0 }),
+        ("text:1.5", "By Length of Text, Slow Reader", ByText { factor: 1.5 }),
+        ("text:1", "By Length of Text, Normal Reader", ByText { factor: 1.0 }),
+        ("text:0.75", "By Length of Text, Fast Reader", ByText { factor: 0.75 }),
+    ]
+};
 
 /// The pause screen delays offered.
 pub const PAUSE_SCREEN_DELAYS: [u8; 4] = [5, 7, 10, 20];
@@ -299,6 +330,13 @@ impl SettingsSection for PlayerSettings {
         {
             self.subtitle_colour = "white".into();
             fixes.push(Fix::default_used(Self::NAME, "subtitle_colour"));
+        }
+        if !SUBTITLE_DURATIONS
+            .iter()
+            .any(|(key, _, _)| *key == self.subtitle_duration)
+        {
+            self.subtitle_duration = "normal".into();
+            fixes.push(Fix::default_used(Self::NAME, "subtitle_duration"));
         }
         if !SUBTITLE_POSITIONS
             .iter()
@@ -514,6 +552,28 @@ mod tests {
         let mut s: PlayerSettings = toml::from_str("audio_effects = [\"widening\"]\n").expect("parses");
         assert_eq!(s.validate().len(), 0);
         assert!((s.audio_effects_values().widening - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_subtitle_duration_not_offered_falls_back_to_normal() {
+        let mut s: PlayerSettings = toml::from_str("subtitle_duration = \"times:2\"\n").expect("parses");
+        assert_eq!(s.validate().len(), 0);
+        assert_eq!(
+            s.subtitle_duration(),
+            gpui_video::SubtitleDuration::LongerTimes { factor: 2.0 }
+        );
+        for bad in ["times:20", "plus:-1", "", "normal\n"] {
+            let mut s = PlayerSettings {
+                subtitle_duration: bad.to_owned(),
+                ..PlayerSettings::default()
+            };
+            assert_eq!(s.validate().len(), 1, "{bad:?}");
+            assert_eq!(s.subtitle_duration, "normal");
+        }
+        // Every key offered is its own, and the first is the default.
+        let keys: std::collections::HashSet<_> = SUBTITLE_DURATIONS.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(keys.len(), SUBTITLE_DURATIONS.len());
+        assert_eq!(SUBTITLE_DURATIONS[0].0, PlayerSettings::default().subtitle_duration);
     }
 
     #[test]
