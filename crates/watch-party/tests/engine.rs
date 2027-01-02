@@ -515,6 +515,94 @@ async fn an_unanswered_request_closes_after_60_s_and_the_guest_gives_up() {
     assert_eq!(start.elapsed(), Duration::from_secs(60));
 }
 
+/// On the real network the host is found some seconds after the guest starts looking, so the host's request (60 s from
+/// the knock) ends after the guest's search (60 s from the start) while its asking link (70 s) is still open, and the
+/// network redials at once. Nobody answered: the guest must never get in (seen on the public DHT, 2027-01-02).
+#[tokio::test(start_paused = true)]
+async fn a_request_nobody_answers_never_lets_the_guest_in_even_when_found_late() {
+    for late in 1..60 {
+        found_late(late).await;
+    }
+}
+
+async fn found_late(late: u64) {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", ANYONE).await;
+    let (hk, gk) = (key(1, &code), key(2, &code));
+    net.partition(hk.as_bytes(), gk.as_bytes());
+    let mut g = join(&net, 2, "G", code.as_str());
+    sleep(Duration::from_secs(late)).await;
+    net.heal(hk.as_bytes(), gk.as_bytes());
+    let (asked, _) = host.request().await;
+    assert_eq!(asked, gk);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        tokio::select! {
+            e = host.room.next_event() => match e {
+                Some(RoomEvent::Peer { key, .. }) => panic!("found {late} s late: {} got in with nobody allowing it", short(&key)),
+                Some(_) => {}
+                None => panic!("the host's room ended"),
+            },
+            e = g.room.next_event() => match e {
+                Some(RoomEvent::Joined { .. }) => panic!("found {late} s late: the guest joined with nobody allowing it"),
+                Some(RoomEvent::Failed(_)) | None => break,
+                Some(_) => {}
+            },
+            () = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+}
+
+/// The network can hold two links between the host and the guest; each knock opens a request with its own timer. With
+/// the second link opened around the first request's end, in either direction, nobody answering still lets nobody in.
+#[tokio::test(start_paused = true)]
+async fn a_second_link_never_lets_an_unanswered_guest_in() {
+    for at in [0, 1, 30, 58, 59, 60, 61] {
+        for guest_dials in [true, false] {
+            second_link(at, guest_dials).await;
+        }
+    }
+}
+
+async fn second_link(at: u64, guest_dials: bool) {
+    let net = MemoryNetwork::new();
+    let (mut host, code, _) = create(&net, 1, "Hana", ANYONE).await;
+    let (hk, gk) = (key(1, &code), key(2, &code));
+    let mut g = join(&net, 2, "G", code.as_str());
+    host.request().await;
+    let start = Instant::now();
+    let extra = start + Duration::from_secs(at);
+    let deadline = start + Duration::from_secs(130);
+    let mut opened = false;
+    loop {
+        tokio::select! {
+            e = host.room.next_event() => match e {
+                Some(RoomEvent::Peer { key, .. }) => {
+                    panic!("second link at {at} s (guest dials: {guest_dials}): {} got in unasked", short(&key))
+                }
+                Some(_) => {}
+                None => panic!("the host's room ended"),
+            },
+            e = g.room.next_event() => match e {
+                Some(RoomEvent::Joined { .. }) => {
+                    panic!("second link at {at} s (guest dials: {guest_dials}): the guest joined unasked")
+                }
+                Some(RoomEvent::Failed(_)) | None => break,
+                Some(_) => {}
+            },
+            () = tokio::time::sleep_until(extra), if !opened => {
+                opened = true;
+                if guest_dials {
+                    net.extra_link(gk.as_bytes(), hk.as_bytes());
+                } else {
+                    net.extra_link(hk.as_bytes(), gk.as_bytes());
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => break,
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn nobody_found_ends_after_60_s() {
     let net = MemoryNetwork::new();

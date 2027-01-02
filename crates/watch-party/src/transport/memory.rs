@@ -111,6 +111,13 @@ impl MemoryNetwork {
         self.net().delay = delay;
     }
 
+    /// Opens one more link from `a` to `b` beside any they have: the real network can hold two between one pair for a
+    /// while (both dialled at once).
+    pub fn extra_link(&self, a: &Key, b: &Key) {
+        let downgraded = self.downgrade();
+        self.net().connect(*a, *b, &downgraded);
+    }
+
     /// Loses every link between `a` and `b` now; they reconnect at once if they still share a topic or dialled.
     pub fn drop_links(&self, a: &Key, b: &Key) {
         let mut net = self.net();
