@@ -8,7 +8,8 @@
 //! generation, so a late event from an earlier room is dropped. Main thread only; the room's network work happens on
 //! the tokio runtime, and nothing here waits on it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::Duration;
@@ -324,6 +325,11 @@ pub struct RoomService {
     asked: Option<MediaSource>,
     /// Checks offers taken for a finished download.
     _resume: Task<()>,
+    /// Recording a taken offer in `party_share`, one per torrent (owned here, dropped with the service).
+    recording: HashMap<InfoHash, Task<()>>,
+    /// One run of linking finished offers at a time; `resuming` is set while it runs.
+    resume_run: Option<Task<()>>,
+    resuming: Rc<Cell<bool>>,
 }
 
 impl RoomService {
@@ -374,6 +380,9 @@ impl RoomService {
             follower: Follower::default(),
             followed: None,
             asked: None,
+            recording: HashMap::new(),
+            resume_run: None,
+            resuming: Rc::new(Cell::new(false)),
             _resume: cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 loop {
@@ -773,7 +782,8 @@ impl RoomService {
             Ok(()) => {
                 if let Some(db) = self.db.clone() {
                     let share = share.clone();
-                    cx.spawn(async move |_, cx| {
+                    let hash = share.info_hash;
+                    let task = cx.spawn(async move |_, cx| {
                         if let Err(e) = crate::share::record(&db, &share, now_ms()).await {
                             log::warn!("watch-party: offer not recorded: {e}");
                             cx.update(|cx| {
@@ -783,8 +793,8 @@ impl RoomService {
                                 );
                             });
                         }
-                    })
-                    .detach();
+                    });
+                    self.recording.insert(hash, task);
                 }
                 ("Added: it's downloading.".to_owned(), true)
             }
@@ -804,7 +814,14 @@ impl RoomService {
         ) else {
             return;
         };
-        cx.spawn(async move |this, cx| {
+        // A run still going (a slow disk): the next tick tries again.
+        if self.resuming.get() {
+            return;
+        }
+        self.resuming.set(true);
+        let resuming = self.resuming.clone();
+        self.resume_run = Some(cx.spawn(async move |this, cx| {
+            let _running = Finally(resuming);
             let rows: Vec<Pending> = match crate::share::pending(&db).await {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -838,8 +855,7 @@ impl RoomService {
                     None => {}
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     /// A member: opens the host's web video, channel or title when it changes (PLAN.md section 3.11).
@@ -1335,6 +1351,10 @@ impl RoomService {
             "members": self.members.len(),
             "peers": self.room.peers.iter().map(short).collect::<Vec<_>>(),
             "chat": self.chat.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
+            "catching_up": self.core.catching_up(now_ms()),
+            "followed": self.core.last_followed().map(|f| serde_json::json!({
+                "drift_ms": f.drift_ms, "seek": f.seek, "speed": f.speed,
+            })),
             "requests": self.requests.iter().map(|r| serde_json::json!({"key": hex(&r.key), "name": r.name, "answering": r.answering})).collect::<Vec<_>>(),
             "people": self.peers().iter().map(|p| serde_json::json!({"key": hex(&p.key), "label": p.label, "host": p.host, "muted": p.muted})).collect::<Vec<_>>(),
             "error": self.error(),
@@ -1373,11 +1393,16 @@ impl RoomService {
                 self.create(arg(0), RoomOptions { invite, media }, cx).map(|()| done)
             }
             "join" => self.join(arg(0), arg(1), cx).map(|()| done),
-            "approve" => {
+            // approve <hexkey> [deny]; decline <hexkey>.
+            "approve" | "decline" => {
                 let Some(guest) = self.requests.iter().find(|r| hex(&r.key) == arg(0)).map(|r| r.key) else {
                     return Some(Err(format!("no request from {}", arg(0))));
                 };
-                self.approve(guest, arg(1) != "deny", cx);
+                self.approve(guest, name == "approve" && arg(1) != "deny", cx);
+                Ok(done)
+            }
+            "sync-to-host" => {
+                self.intent(Intent::SyncToHost, cx);
                 Ok(done)
             }
             // kick|handover|mute|unmute <hexkey>: a member linked to us.
@@ -1449,6 +1474,14 @@ fn bar_notice(
         return Some("Paused just for you. Press play to catch up with the room.".to_owned());
     }
     (!can_control).then(|| "The host controls playback in this room. You can still pause for yourself.".to_owned())
+}
+
+/// Clears a "running" flag when dropped, so a run that ends early (or is cancelled) never stays marked as running.
+struct Finally(Rc<Cell<bool>>);
+impl Drop for Finally {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 /// A toast for what the panel shows, while it's closed: the panel never opens by itself, since another member can cause

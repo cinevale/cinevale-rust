@@ -105,6 +105,17 @@ pub struct PlayerView {
     pub file: Option<MediaFile>,
 }
 
+/// One drift decision: how far behind the room we were and what we did about it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Followed {
+    /// How far behind the room (ms; negative = ahead).
+    pub drift_ms: i64,
+    /// Whether it seeked.
+    pub seek: bool,
+    /// The speed nudge chosen (1.0 = none).
+    pub speed: f64,
+}
+
 /// What the glue does for the controller.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -167,6 +178,8 @@ pub struct SyncCore {
     nudging: bool,
     /// The nudge we last set (the player clears it on a seek).
     nudge: f64,
+    /// The last drift decision: how far behind the room we were (ms, positive = behind), and what we did.
+    last: Option<Followed>,
     catch_up_until: Option<i64>,
     ticks: u32,
     /// Host: the last state sent, without its position, to skip sending an unchanged one.
@@ -197,6 +210,7 @@ impl SyncCore {
             settle_until: None,
             nudging: false,
             nudge: 1.0,
+            last: None,
             catch_up_until: None,
             ticks: 0,
             last_sent: None,
@@ -231,6 +245,18 @@ impl SyncCore {
     #[must_use]
     pub fn can_control(&self, room: &RoomView) -> bool {
         room.leading() || room.media == MediaPolicy::Anyone
+    }
+
+    /// Free play right after "Sync to host": following the host until `now_ms` passes the catch-up window.
+    #[must_use]
+    pub fn catching_up(&self, now_ms: i64) -> bool {
+        self.catch_up_until.is_some_and(|t| now_ms < t)
+    }
+
+    /// The last drift decision, for tests and diagnostics.
+    #[must_use]
+    pub fn last_followed(&self) -> Option<Followed> {
+        self.last
     }
 
     /// Paused just for us (a member without control): play catches up with the room.
@@ -579,6 +605,13 @@ impl SyncCore {
         }
         let gap = target.as_secs_f64() - player.position.as_secs_f64();
         let step = drift::decide(gap, playing, self.nudging);
+        self.last = Some(Followed {
+            // A gap of a few hours at most: well inside i64 milliseconds.
+            #[allow(clippy::cast_possible_truncation, reason = "a position gap in ms fits i64")]
+            drift_ms: (gap * 1000.0).round() as i64,
+            seek: step.seek,
+            speed: step.speed,
+        });
         self.nudging = (step.speed - 1.0).abs() > f64::EPSILON;
         if step.seek {
             // Far off on a stream: the nearest keyframe is enough (an exact seek can rebuffer and pause the room); the

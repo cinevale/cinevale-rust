@@ -3293,4 +3293,366 @@ mod rooms {
         assert!(host.wait_exit(Duration::from_secs(20)).success());
         assert!(guest.wait_exit(Duration::from_secs(20)).success());
     }
+
+    /// The reference clip, or `None` (skipped, as the other media tests) when `CINEVALE_MEDIA` isn't set.
+    fn reference_clip() -> Option<String> {
+        let Some(dir) = std::env::var_os("CINEVALE_MEDIA") else {
+            assert!(
+                std::env::var_os("CV_REQUIRE_MEDIA").is_none(),
+                "CV_REQUIRE_MEDIA is set but CINEVALE_MEDIA isn't"
+            );
+            eprintln!("skipped: set CINEVALE_MEDIA to gpui-video's reference media to run it");
+            return None;
+        };
+        Some(Path::new(&dir).join("bbb-1080p-h264-30s.mp4").display().to_string())
+    }
+
+    /// A host that created a room (`media`: host, anyone or free) and a guest it let in, each app with its client.
+    struct Pair {
+        host: App,
+        guest: App,
+        h: Client,
+        g: Client,
+        // Held for the apps' lives; read by the demo tests (restarting the guest in its home).
+        #[cfg_attr(not(feature = "demo"), allow(dead_code, reason = "read only by the demo tests"))]
+        homes: (tempfile::TempDir, tempfile::TempDir),
+    }
+
+    fn pair(at: &str, media: &str) -> Pair {
+        pair_env(at, media, &[], &[])
+    }
+
+    /// As [`pair`], with extra environment for the host and for the guest.
+    fn pair_env(at: &str, media: &str, host_env: &[(&str, &str)], guest_env: &[(&str, &str)]) -> Pair {
+        let with = |extra: &[(&str, &str)]| {
+            let mut env = vec![("CINEVALE_ROOM_DHT".to_owned(), at.to_owned())];
+            env.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+            env
+        };
+        let (he, ge) = (with(host_env), with(guest_env));
+        let as_refs = |e: &[(String, String)]| e.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+        let homes = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let he = as_refs(&he);
+        let ge = as_refs(&ge);
+        let he: Vec<(&str, &str)> = he.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let ge: Vec<(&str, &str)> = ge.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let host = App::launch_with(homes.0.path(), Screen::shared(), &he);
+        let guest = App::launch_with(homes.1.path(), Screen::shared(), &ge);
+        let mut h = Client::connect(homes.0.path(), START).unwrap();
+        let mut g = Client::connect(homes.1.path(), START).unwrap();
+        h.ok("watch-party.create", &["Hana", media]).unwrap();
+        let p = party_until(&mut h, Duration::from_secs(60), |p| p["code"].is_string());
+        let code = p["code"].as_str().unwrap().to_owned();
+        g.ok("watch-party.join", &["Guest", &code]).unwrap();
+        let p = party_until(&mut h, Duration::from_secs(60), |p| {
+            p["requests"].as_array().is_some_and(|r| !r.is_empty())
+        });
+        let key = p["requests"][0]["key"].as_str().unwrap().to_owned();
+        h.ok("watch-party.approve", &[&key]).unwrap();
+        party_until(&mut g, Duration::from_secs(60), |p| {
+            p["in_room"] == true && p["peers"].as_array().is_some_and(|x| !x.is_empty())
+        });
+        Pair {
+            host,
+            guest,
+            h,
+            g,
+            homes,
+        }
+    }
+
+    impl Pair {
+        /// Both open the clip; the host plays it (Space over the player: the room's Play).
+        fn both_play(&mut self, clip: &str) {
+            self.h.ok("player.file", &[clip]).unwrap();
+            player_until(&mut self.h, Duration::from_secs(20), |p| {
+                p["opening"] == false && p["open"].is_u64()
+            });
+            self.h.ok("hover", &["player"]).unwrap();
+            self.h.ok("key", &["space"]).unwrap();
+            player_until(&mut self.h, Duration::from_secs(10), |p| p["paused"] == false);
+            self.g.ok("player.file", &[clip]).unwrap();
+            player_until(&mut self.g, Duration::from_secs(20), |p| {
+                p["opening"] == false && p["open"].is_u64()
+            });
+        }
+
+        fn quit(mut self) {
+            for c in [&mut self.h, &mut self.g] {
+                let _ = c.call("quit", &[]);
+            }
+            assert!(self.host.wait_exit(Duration::from_secs(20)).success());
+            assert!(self.guest.wait_exit(Duration::from_secs(20)).success());
+        }
+    }
+
+    /// `watch_party.sh host`: the host's seek and speed reach the guest (the room's own seek and rate, through the keys
+    /// and the menu as a user does).
+    #[test]
+    fn the_hosts_seek_and_speed_reach_the_guest() {
+        if !has_display() {
+            return;
+        }
+        let Some(clip) = reference_clip() else { return };
+        let (at, _dht) = local_dht();
+        let mut r = pair(&at, "host");
+        r.both_play(&clip);
+        player_until(&mut r.g, Duration::from_secs(20), |p| p["paused"] == false);
+        in_step(&mut r.h, &mut r.g);
+        // → is a 10 s seek, the user's.
+        let before = ms(&player(&mut r.h), "position_ms");
+        r.h.ok("hover", &["player"]).unwrap();
+        r.h.ok("key", &["right"]).unwrap();
+        player_until(&mut r.h, Duration::from_secs(10), |p| {
+            ms(p, "position_ms") >= before + 8_000
+        });
+        player_until(&mut r.g, Duration::from_secs(10), |p| {
+            ms(p, "position_ms") >= before + 8_000
+        });
+        in_step(&mut r.h, &mut r.g);
+        r.h.ok("menu", &["Playback/Playback Speed/1.5×"]).unwrap();
+        player_until(&mut r.g, Duration::from_secs(10), |p| {
+            (p["speed"].as_f64().unwrap_or(0.0) - 1.5).abs() < 0.01
+        });
+        r.h.ok("menu", &["Playback/Playback Speed/Normal"]).unwrap();
+        player_until(&mut r.g, Duration::from_secs(10), |p| {
+            (p["speed"].as_f64().unwrap_or(0.0) - 1.0).abs() < 0.01
+        });
+        in_step(&mut r.h, &mut r.g);
+        // The guest's drift decision is visible in the room's state.
+        party_until(&mut r.g, Duration::from_secs(10), |p| p["followed"].is_object());
+        r.quit();
+    }
+
+    /// `watch_party.sh free`: in free play the guest plays and seeks alone, syncs once on request, and plays on while
+    /// the host pauses.
+    #[test]
+    fn in_free_play_the_guest_goes_alone_and_syncs_once() {
+        if !has_display() {
+            return;
+        }
+        let Some(clip) = reference_clip() else { return };
+        let (at, _dht) = local_dht();
+        let mut r = pair(&at, "free");
+        r.both_play(&clip);
+        // Opening plays at first; the room settles the guest paused (the host wasn't playing when it joined). Space
+        // before that would read as Pause.
+        player_until(&mut r.g, Duration::from_secs(10), |p| p["paused"] == true);
+        r.g.ok("hover", &["player"]).unwrap();
+        r.g.ok("key", &["space"]).unwrap();
+        player_until(&mut r.g, Duration::from_secs(10), |p| p["paused"] == false);
+        // Seeking alone: the guest goes 10 s on, the host doesn't follow.
+        let host_at = ms(&player(&mut r.h), "position_ms");
+        r.g.ok("key", &["right"]).unwrap();
+        r.g.ok("key", &["right"]).unwrap();
+        player_until(&mut r.g, Duration::from_secs(10), |p| {
+            ms(p, "position_ms") >= host_at + 15_000
+        });
+        assert!(
+            ms(&player(&mut r.h), "position_ms") < host_at + 10_000,
+            "the host followed the guest"
+        );
+        // Sync to host, once: it follows the host for the catch-up window, then goes its own way again.
+        r.g.ok("watch-party.sync-to-host", &[]).unwrap();
+        in_step(&mut r.h, &mut r.g);
+        party_until(&mut r.g, Duration::from_secs(15), |p| p["catching_up"] == false);
+        // The host pauses; the guest plays on.
+        r.h.ok("hover", &["player"]).unwrap();
+        r.h.ok("key", &["space"]).unwrap();
+        player_until(&mut r.h, Duration::from_secs(10), |p| p["paused"] == true);
+        let g_at = ms(&player(&mut r.g), "position_ms");
+        player_until(&mut r.g, Duration::from_secs(10), |p| {
+            p["paused"] == false && ms(p, "position_ms") >= g_at + 1_500
+        });
+        r.quit();
+    }
+
+    /// `room_quit`: a guest that quits while asking to join, and a host that quits while a guest follows: every app
+    /// exits in time with success, and the guest left behind stays up.
+    #[test]
+    fn quitting_mid_join_and_as_host_exits_cleanly() {
+        if !has_display() {
+            return;
+        }
+        let (at, _dht) = local_dht();
+        let env = [("CINEVALE_ROOM_DHT", at.as_str())];
+        // A guest quits while asking.
+        let (host_home, asker_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut host = App::launch_with(host_home.path(), Screen::shared(), &env);
+        let mut asker = App::launch_with(asker_home.path(), Screen::shared(), &env);
+        let mut h = Client::connect(host_home.path(), START).unwrap();
+        let mut a = Client::connect(asker_home.path(), START).unwrap();
+        h.ok("watch-party.create", &["Hana"]).unwrap();
+        let p = party_until(&mut h, Duration::from_secs(60), |p| p["code"].is_string());
+        let code = p["code"].as_str().unwrap().to_owned();
+        a.ok("watch-party.join", &["Asker", &code]).unwrap();
+        party_until(&mut h, Duration::from_secs(60), |p| {
+            p["requests"].as_array().is_some_and(|r| !r.is_empty())
+        });
+        let _ = a.call("quit", &[]);
+        assert!(
+            asker.wait_exit(Duration::from_secs(20)).success(),
+            "a guest quitting mid-join"
+        );
+        // Its request goes from the host's list; the host stays in its room.
+        party_until(&mut h, Duration::from_secs(30), |p| {
+            p["requests"].as_array().is_some_and(Vec::is_empty) && p["in_room"] == true
+        });
+        let _ = h.call("quit", &[]);
+        assert!(host.wait_exit(Duration::from_secs(20)).success());
+
+        // A host quits while a guest follows: the host exits in time; the guest stays up and can still answer.
+        let mut r = pair(&at, "host");
+        let _ = r.h.call("quit", &[]);
+        assert!(r.host.wait_exit(Duration::from_secs(20)).success(), "the host quitting");
+        party_until(&mut r.g, Duration::from_secs(60), |p| {
+            p["peers"].as_array().is_some_and(Vec::is_empty)
+        });
+        assert_eq!(r.g.ok("ping", &[]).unwrap(), "pong");
+        let _ = r.g.call("quit", &[]);
+        assert!(
+            r.guest.wait_exit(Duration::from_secs(20)).success(),
+            "the guest left behind"
+        );
+    }
+
+    /// The demo feature's stand-in state (`features.demo.media`).
+    #[cfg(feature = "demo")]
+    fn demo_media(c: &mut Client) -> Value {
+        c.ok("state", &[]).unwrap()["features"]["demo"]["media"].clone()
+    }
+
+    #[cfg(feature = "demo")]
+    fn demo_until(c: &mut Client, limit: Duration, check: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + limit;
+        loop {
+            let m = demo_media(c);
+            if check(&m) {
+                return m;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stand-ins didn't get there in {limit:?}: {m}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `watch_party.sh video` / `channel` / `linked`, through the demo feature's stand-ins: a member opens the host's
+    /// web video and channel through its own providers (never a link from the host), and its own copy of a linked title.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn members_follow_the_hosts_web_video_channel_and_linked_title() {
+        if !has_display() {
+            return;
+        }
+        let Some(clip) = reference_clip() else { return };
+        let (at, _dht) = local_dht();
+        let media = [("CINEVALE_DEMO_MEDIA", clip.as_str())];
+        let mut r = pair_env(&at, "host", &media, &media);
+        r.h.ok("demo.webvideo", &["testclip_01"]).unwrap();
+        demo_until(&mut r.g, Duration::from_secs(20), |m| {
+            m["opened"]
+                .as_array()
+                .is_some_and(|o| o.iter().any(|x| x == "video:testclip_01"))
+        });
+        r.h.ok("demo.channel", &["test.channel"]).unwrap();
+        demo_until(&mut r.g, Duration::from_secs(20), |m| {
+            m["opened"]
+                .as_array()
+                .is_some_and(|o| o.iter().any(|x| x == "channel:test.channel:0"))
+        });
+        // The linked title: the guest has its own copy (the same clip, found by title and size) and opens that.
+        r.g.ok("player.stop", &[]).unwrap();
+        r.h.ok("demo.title", &[]).unwrap();
+        player_until(&mut r.g, Duration::from_secs(20), |p| {
+            p["open"].is_u64() && p["opening"] == false
+        });
+        let opened = demo_media(&mut r.g)["opened"].clone();
+        assert!(
+            opened.as_array().is_some_and(|o| !o.iter().any(|x| x == "title")),
+            "the guest opened its own file, not through the host's: {opened}"
+        );
+        r.quit();
+    }
+
+    /// `party_share`: the host offers a title; the guest (without it) presses Add, the download starts, and after a
+    /// restart with the download finished the file is linked to the title and the offer forgotten.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn an_offer_taken_is_added_and_linked_after_a_restart() {
+        if !has_display() {
+            return;
+        }
+        let Some(clip) = reference_clip() else { return };
+        let size = std::fs::metadata(&clip).unwrap().len().to_string();
+        let (at, _dht) = local_dht();
+        let media = [("CINEVALE_DEMO_MEDIA", clip.as_str())];
+        let guest_env = [("CINEVALE_DEMO_MEDIA", clip.as_str()), ("CINEVALE_DEMO_NO_TITLE", "1")];
+        let mut r = pair_env(&at, "host", &media, &guest_env);
+        let hash = "cd".repeat(20);
+        r.h.ok(
+            "watch-party.share",
+            &[
+                "movie",
+                "603",
+                "-",
+                "-",
+                &"07".repeat(32),
+                &hash,
+                &size,
+                "Film.1999.mkv",
+                "Film",
+            ],
+        )
+        .unwrap();
+        party_until(&mut r.g, Duration::from_secs(10), |p| {
+            p["offers"].as_array().is_some_and(|o| o.iter().any(|t| t == "Film"))
+        });
+        // Add, in the panel, as a user.
+        r.g.ok("activate", &[]).unwrap();
+        r.g.ok("key", &["secondary-b"]).unwrap();
+        r.g.ok("click", &[&format!("room-take-{}", &hash[..12])]).unwrap();
+        demo_until(&mut r.g, Duration::from_secs(10), |m| {
+            m["added"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == hash.as_str()))
+        });
+        assert_eq!(
+            demo_media(&mut r.g)["linked"],
+            0,
+            "not linked before the download finished"
+        );
+        // Restart the guest alone, its download finished: the offer is linked to the title and forgotten.
+        let guest_home = r.homes.1.path().to_owned();
+        let _ = r.g.call("quit", &[]);
+        assert!(r.guest.wait_exit(Duration::from_secs(20)).success());
+        let env = [
+            ("CINEVALE_ROOM_DHT", at.as_str()),
+            ("CINEVALE_DEMO_MEDIA", clip.as_str()),
+            ("CINEVALE_DEMO_NO_TITLE", "1"),
+            ("CINEVALE_DEMO_FINISHED", "1"),
+        ];
+        let mut again = App::launch_with(&guest_home, Screen::shared(), &env);
+        let mut g2 = Client::connect(&guest_home, START).unwrap();
+        // The first check runs 5 s after start.
+        demo_until(&mut g2, Duration::from_secs(30), |m| m["linked"] == 1);
+        toast_until(&mut g2, "Film is in your collection now", Duration::from_secs(10));
+        let _ = g2.call("quit", &[]);
+        assert!(again.wait_exit(Duration::from_secs(20)).success());
+        // Started once more: nothing left to link (the offer was forgotten after the link).
+        let mut third = App::launch_with(&guest_home, Screen::shared(), &env);
+        let mut g3 = Client::connect(&guest_home, START).unwrap();
+        // Nothing must happen here, so this watches a window instead of waiting on a state: the first check runs 5 s
+        // after start, and 8 s covers it.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            assert_eq!(demo_media(&mut g3)["linked"], 0, "linked twice");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = g3.call("quit", &[]);
+        assert!(third.wait_exit(Duration::from_secs(20)).success());
+        let _ = r.h.call("quit", &[]);
+        assert!(r.host.wait_exit(Duration::from_secs(20)).success());
+    }
 }

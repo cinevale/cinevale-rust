@@ -30,8 +30,9 @@ crates/
                    titles), the playback controller (`sync`, pure), sharing and following (`share`: checks, the
                    follower, `party_share`), the app side (`app`: the feature, its room service, the player's
                    `PlaybackSync`, the `RoomShare` service), the dock's panel (`panel`) and Settings ▸ Profile
-                   (`profile`); hook commands `watch-party.create|join|approve|chat|kick|handover|mute|unmute|share|
-                   new-code|close-invites|end|leave` in test builds
+                   (`profile`); hook commands `watch-party.create|join|approve|decline|chat|kick|handover|mute|unmute|
+                   share|new-code|close-invites|end|sync-to-host|leave` in test builds; their state includes the
+                   sync controller's last drift (`followed`) and the free-play catch-up (`catching_up`)
   cv-app           the `cinevale` binary: starts the shared parts and the features, the window, the quit order
 fuzz/              fuzz targets for parsers of untrusted input (`scripts/fuzz.sh`)
 scripts/           check.sh (every check a change passes), fuzz.sh
@@ -83,6 +84,12 @@ A feature implements `cv_app_api::Feature`:
 
 The `demo` feature (`crates/cv-app/src/demo.rs`, development only) uses every part of the contract and is the
 example to copy.
+
+In test builds (`demo` + `test-hooks`), setting `CINEVALE_DEMO_MEDIA=<a clip>` also gives rooms stand-ins for the
+features they share and follow through (`crates/cv-app/src/demo_media.rs`): web videos, live channels, a linked title
+(movie 603) and downloads are all that clip. Hook commands `demo.webvideo <id>`, `demo.channel <id>`, `demo.title`,
+`demo.finish` (downloads count as finished; or `CINEVALE_DEMO_FINISHED=1` at start); `CINEVALE_DEMO_NO_TITLE=1` makes
+this copy not have the title. The end-to-end room tests use them.
 
 ## Adding a feature
 

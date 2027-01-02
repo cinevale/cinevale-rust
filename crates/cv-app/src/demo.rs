@@ -73,6 +73,9 @@ pub struct Demo {
     /// The room stand-in, in test builds with `CINEVALE_DEMO_SYNC` set.
     #[cfg(feature = "test-hooks")]
     room: Option<Rc<DemoRoom>>,
+    /// Stand-ins for web videos, channels, linked titles and downloads, when `CINEVALE_DEMO_MEDIA` names a clip.
+    #[cfg(feature = "test-hooks")]
+    media: Option<Rc<crate::demo_media::DemoMedia>>,
 }
 
 impl Demo {
@@ -82,6 +85,8 @@ impl Demo {
         Self {
             #[cfg(feature = "test-hooks")]
             room: DemoRoom::from_env(),
+            #[cfg(feature = "test-hooks")]
+            media: crate::demo_media::DemoMedia::from_env(),
             ..Self::default()
         }
     }
@@ -208,6 +213,26 @@ impl Feature for Demo {
                 .provide::<dyn cv_app_api::player::PlaybackSync>(room.clone())
                 .map_err(|e| InitError(e.to_string().into()))?;
         }
+        #[cfg(feature = "test-hooks")]
+        if let Some(media) = &self.media {
+            use crate::demo_media::{DemoChannels, DemoDownloads, DemoTitles, DemoVideos};
+            let provided = ctx
+                .services
+                .provide::<dyn cv_app_api::media::TitleLinks>(Rc::new(DemoTitles(media.clone())))
+                .and_then(|()| {
+                    ctx.services
+                        .provide::<dyn cv_app_api::media::DownloadClient>(Rc::new(DemoDownloads(media.clone())))
+                })
+                .and_then(|()| {
+                    ctx.services
+                        .provide::<dyn cv_app_api::media::LiveChannels>(Rc::new(DemoChannels(media.clone())))
+                })
+                .and_then(|()| {
+                    ctx.services
+                        .provide::<dyn cv_app_api::media::WebVideos>(Rc::new(DemoVideos(media.clone())))
+                });
+            provided.map_err(|e| InitError(e.to_string().into()))?;
+        }
         ctx.services
             .provide::<dyn Greeting>(Rc::new(SettingsGreeting(settings.greeting.into())))
             .map_err(|e| InitError(e.to_string().into()))
@@ -217,6 +242,10 @@ impl Feature for Demo {
         #[cfg(feature = "test-hooks")]
         if let Some(room) = &self.room {
             *room.player.borrow_mut() = services.get::<dyn cv_app_api::player::PlayerApi>();
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(media) = &self.media {
+            media.set_player(services.get::<dyn cv_app_api::player::PlayerApi>());
         }
         let Some(greeting) = services.get::<dyn Greeting>() else {
             return UiContributions::default();
@@ -271,6 +300,13 @@ impl Feature for Demo {
             "database": self.db.borrow().is_some(),
             "database_busy": self.test_work.database_busy(),
             "room_calls": self.room.as_ref().map(|r| r.calls.borrow().clone()),
+            "media": self.media.as_ref().map(|m| cv_app_api::serde_json::json!({
+                "opened": m.opened.borrow().clone(),
+                "added": m.added.borrow().clone(),
+                "linked": m.linked.borrow().len(),
+                "finished": m.finished.get(),
+                "size": m.clip_size(),
+            })),
         }))
     }
 
@@ -290,6 +326,34 @@ impl Feature for Demo {
                 self.test_work.busy_database(db, arg(), cx).map(|()| json!(null))
             }
             "hang_net" => self.test_work.hang_request(arg(), cx).map(|()| json!(null)),
+            // The stand-ins: open a web video or a channel by id, the linked title's file; finish the downloads.
+            "webvideo" | "channel" | "title" | "finish" => {
+                let Some(media) = self.media.clone() else {
+                    return Some(Err("set CINEVALE_DEMO_MEDIA to a clip".to_owned()));
+                };
+                let opened = match name {
+                    "webvideo" => arg()
+                        .parse::<cv_core::ids::VideoId>()
+                        .map_err(|e| e.to_string())
+                        .and_then(|id| {
+                            cv_app_api::media::WebVideos::open(&crate::demo_media::DemoVideos(media), &id, cx)
+                                .map_err(|m| m.to_string())
+                        }),
+                    "channel" => arg()
+                        .parse::<cv_core::ids::ChannelId>()
+                        .map_err(|e| e.to_string())
+                        .and_then(|id| {
+                            cv_app_api::media::LiveChannels::open(&crate::demo_media::DemoChannels(media), &id, 0, cx)
+                                .map_err(|m| m.to_string())
+                        }),
+                    "title" => media.open_title(cx).map_err(|m| m.to_string()),
+                    _ => {
+                        media.finished.set(true);
+                        Ok(())
+                    }
+                };
+                opened.map(|()| json!(null))
+            }
             _ => return None,
         })
     }

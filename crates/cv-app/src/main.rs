@@ -6,6 +6,8 @@
 
 #[cfg(feature = "demo")]
 mod demo;
+#[cfg(all(feature = "demo", feature = "test-hooks"))]
+mod demo_media;
 mod features;
 #[cfg(feature = "test-hooks")]
 mod hooks;
